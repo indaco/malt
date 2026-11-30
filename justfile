@@ -66,7 +66,12 @@ regressions-static:
 
 # Run unit tests + cheap static regression guards.
 [group('test')]
-test: regressions-static
+test: regressions-static unit-test
+
+# Run the unit and integration tests only. CI calls this directly because
+# its Lint job already runs the static guards.
+[group('test')]
+unit-test:
     zig build test --summary failures
 
 # Loopback-only regression guards: no network, no GitHub API, no rate limit,
