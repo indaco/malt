@@ -60,13 +60,19 @@ regressions-static:
     @./scripts/regressions/version-update-swap-failure-exits-nonzero-version-update-exits-zero-on-swap-failure.sh
     @MALT_STATIC_ONLY=1 ./scripts/regressions/post-install-steps-live-artefacts.sh
     @./scripts/test/bench_release_resolution_test.sh
+    @./scripts/test/commit_msg_lint_test.sh
     @./scripts/regressions/test-runs-ignore-inherited-malt-cache.sh
     @./scripts/regressions/single-url-interpolator-interpolate-version-is-dead-production-code.sh
 
 # Run unit tests + cheap static regression guards.
 [group('test')]
-test: regressions-static
-    zig build test --summary all
+test: regressions-static unit-test
+
+# Run the unit and integration tests only. CI calls this directly because
+# its Lint job already runs the static guards.
+[group('test')]
+unit-test:
+    zig build test --summary failures
 
 # Loopback-only regression guards: no network, no GitHub API, no rate limit,
 # so they are safe to gate every PR on. The full pool (`just regressions`)
@@ -200,6 +206,8 @@ pre-commit:
         zig fmt "${zig_files[@]}"
         git add "${zig_files[@]}"
         echo "Auto-formatted ${#zig_files[@]} staged .zig file(s)."
+        # Compile check catches type errors before they reach a commit.
+        zig build
     fi
 
     sh_files=()
@@ -241,6 +249,7 @@ pre-push: fmt-check test shell-lint
     else
         echo "▸ Install/extract/download surface untouched — skipping install smoke"
     fi
+    ./scripts/lint-spawn-invariants.sh
     echo "All pre-push checks passed."
 
 # Local-only install smoke. Heavy: ~7-10 min, downloads ~750 MB.
@@ -260,13 +269,21 @@ hooks-install:
     @echo '#!/bin/sh' > .git/hooks/pre-push
     @echo 'just pre-push' >> .git/hooks/pre-push
     @chmod +x .git/hooks/pre-push
-    @echo "pre-commit and pre-push hooks installed."
+    @echo '#!/bin/sh' > .git/hooks/commit-msg
+    @echo 'just commit-msg "$1"' >> .git/hooks/commit-msg
+    @chmod +x .git/hooks/commit-msg
+    @echo "pre-commit, pre-push and commit-msg hooks installed."
 
 # Remove git hooks
 [group('hooks')]
 hooks-uninstall:
-    @rm -f .git/hooks/pre-commit .git/hooks/pre-push
-    @echo "pre-commit and pre-push hooks removed."
+    @rm -f .git/hooks/pre-commit .git/hooks/pre-push .git/hooks/commit-msg
+    @echo "pre-commit, pre-push and commit-msg hooks removed."
+
+# Commit-msg hook: refuse message rules that review used to check by hand.
+[group('hooks')]
+commit-msg file:
+    @./scripts/lint-commit-msg.sh "{{file}}"
 
 # ---------------------------------------------------------------------------
 # Benchmarks
