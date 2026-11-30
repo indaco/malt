@@ -1,0 +1,44 @@
+name: Commit messages
+
+# A squash merge writes main's commit from the PR title and the PR's commit
+# messages. The local commit-msg hook does not run for contributors without
+# `just hooks-install` or for commits made on github.com, so check that text
+# here. No paths filter: a docs-only PR or a title edit must still be checked.
+# release/** is left out: backports copy older main messages as they are.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+# A title edit or a new push makes the older run stale.
+concurrency:
+  group: commit-msg-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: PR title and commits
+    # Bot PRs carry upstream release notes that malt does not write.
+    if: github.event.pull_request.user.type != 'Bot'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check PR title and commit messages
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          dir=$(mktemp -d)
+          printf '%s\n' "$PR_TITLE" >"$dir/title"
+          for sha in $(git rev-list --no-merges "$BASE_SHA..$HEAD_SHA"); do
+            git log -1 --format=%B "$sha" >"$dir/$sha"
+          done
+          ./scripts/lint-commit-msg.sh "$dir"/*

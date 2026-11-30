@@ -60,6 +60,7 @@ regressions-static:
     @./scripts/regressions/version-update-swap-failure-exits-nonzero-version-update-exits-zero-on-swap-failure.sh
     @MALT_STATIC_ONLY=1 ./scripts/regressions/post-install-steps-live-artefacts.sh
     @./scripts/test/bench_release_resolution_test.sh
+    @./scripts/test/commit_msg_lint_test.sh
     @./scripts/regressions/test-runs-ignore-inherited-malt-cache.sh
     @./scripts/regressions/single-url-interpolator-interpolate-version-is-dead-production-code.sh
 
@@ -277,13 +278,7 @@ hooks-uninstall:
 # Commit-msg hook: refuse message rules that review used to check by hand.
 [group('hooks')]
 commit-msg file:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    msg="{{file}}"
-    fail() { echo "commit-msg: $1" >&2; exit 1; }
-    if grep -q '—' "$msg"; then fail "use '-', not an em dash"; fi
-    if grep -qiE '^Co-Authored-By:|Generated with' "$msg"; then fail "no attribution lines"; fi
-    if grep -qE '\b[A-Z]-[0-9]{3}\b' "$msg"; then fail "no bug or document numbers"; fi
+    @./scripts/lint-commit-msg.sh "{{file}}"
 
 # ---------------------------------------------------------------------------
 # Benchmarks
