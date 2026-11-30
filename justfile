@@ -66,7 +66,7 @@ regressions-static:
 # Run unit tests + cheap static regression guards.
 [group('test')]
 test: regressions-static
-    zig build test --summary all
+    zig build test --summary failures
 
 # Loopback-only regression guards: no network, no GitHub API, no rate limit,
 # so they are safe to gate every PR on. The full pool (`just regressions`)
@@ -200,6 +200,8 @@ pre-commit:
         zig fmt "${zig_files[@]}"
         git add "${zig_files[@]}"
         echo "Auto-formatted ${#zig_files[@]} staged .zig file(s)."
+        # Compile check catches type errors before they reach a commit.
+        zig build
     fi
 
     sh_files=()
@@ -241,6 +243,7 @@ pre-push: fmt-check test shell-lint
     else
         echo "▸ Install/extract/download surface untouched — skipping install smoke"
     fi
+    ./scripts/lint-spawn-invariants.sh
     echo "All pre-push checks passed."
 
 # Local-only install smoke. Heavy: ~7-10 min, downloads ~750 MB.
@@ -260,13 +263,27 @@ hooks-install:
     @echo '#!/bin/sh' > .git/hooks/pre-push
     @echo 'just pre-push' >> .git/hooks/pre-push
     @chmod +x .git/hooks/pre-push
-    @echo "pre-commit and pre-push hooks installed."
+    @echo '#!/bin/sh' > .git/hooks/commit-msg
+    @echo 'just commit-msg "$1"' >> .git/hooks/commit-msg
+    @chmod +x .git/hooks/commit-msg
+    @echo "pre-commit, pre-push and commit-msg hooks installed."
 
 # Remove git hooks
 [group('hooks')]
 hooks-uninstall:
-    @rm -f .git/hooks/pre-commit .git/hooks/pre-push
-    @echo "pre-commit and pre-push hooks removed."
+    @rm -f .git/hooks/pre-commit .git/hooks/pre-push .git/hooks/commit-msg
+    @echo "pre-commit, pre-push and commit-msg hooks removed."
+
+# Commit-msg hook: refuse message rules that review used to check by hand.
+[group('hooks')]
+commit-msg file:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    msg="{{file}}"
+    fail() { echo "commit-msg: $1" >&2; exit 1; }
+    if grep -q '—' "$msg"; then fail "use '-', not an em dash"; fi
+    if grep -qiE '^Co-Authored-By:|Generated with' "$msg"; then fail "no attribution lines"; fi
+    if grep -qE '\b[A-Z]-[0-9]{3}\b' "$msg"; then fail "no bug or document numbers"; fi
 
 # ---------------------------------------------------------------------------
 # Benchmarks
