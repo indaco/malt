@@ -59,7 +59,7 @@ jobs:
         run: just build-release
 
       - name: Run unit tests
-        run: zig build test --summary all
+        run: just unit-test
 
       - name: Smoke test — version flag
         run: ./zig-out/bin/malt --version
