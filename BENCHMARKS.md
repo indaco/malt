@@ -18,11 +18,11 @@ This file gives the install times of malt, nanobrew, zerobrew, and Homebrew. The
 
 | Package | malt | nanobrew | zerobrew | Homebrew |
 | ------- | ---- | -------- | -------- | -------- |
-| **tree** (0 deps) | 0.382±0.055s | 0.475±0.041s | 1.031±0.169s | 3.754±1.004s |
-| **wget** (7 deps) | 3.900±1.328s | 12.589±1.872s | 5.436±0.667s | 46.777±4.295s |
-| **ffmpeg** (14 deps) | 5.056±1.069s | 12.620±0.764s | 4.750±0.526s | ⚠️ n/a (>50s) |
-| **openjdk** (29 deps) | 19.673±3.110s | 38.153±2.192s | 12.098±1.931s | ⚠️ n/a (>50s) |
-| **tesseract** (37 deps) | 12.408±1.371s | 38.571±0.649s | 9.368±0.335s | ⚠️ n/a (>50s) |
+| **tree** (0 deps) | 0.543±0.033s | 0.630±0.074s | 1.102±0.306s | 4.170±1.205s |
+| **wget** (7 deps) | 3.802±0.529s | 11.691±1.773s | 5.302±0.477s | 40.856±2.606s |
+| **ffmpeg** (14 deps) | 3.660±0.847s | 12.050±1.212s | 3.730±0.968s | 45.786±1.126s |
+| **openjdk** (29 deps) | 17.964±1.536s | 40.678±1.833s | 14.275±1.994s | ⚠️ n/a (>50s) |
+| **tesseract** (37 deps) | 10.110±0.533s | 33.078±3.398s | 9.448±2.240s | ⚠️ n/a (>50s) |
 
 > ⚠️ = cell omitted. That tool's cold install failed, or exceeded the
 > sanity ceiling (50 s), which reflects a regression in that tool rather
@@ -35,11 +35,11 @@ This file gives the install times of malt, nanobrew, zerobrew, and Homebrew. The
 
 | Package | malt | nanobrew | zerobrew |
 | ------- | ---- | -------- | -------- |
-| **tree** (0 deps) | 0.018s | 0.083s | 0.251s |
-| **wget** (7 deps) | 0.039s | 0.189s | 0.280s |
-| **ffmpeg** (14 deps) | 0.038s | 4.772s | 0.257s |
-| **openjdk** (29 deps) | 0.036s | 7.331s | 0.242s |
-| **tesseract** (37 deps) | 0.025s | 1.341s | 0.280s |
+| **tree** (0 deps) | 0.014s | 0.067s | 0.257s |
+| **wget** (7 deps) | 0.030s | 0.143s | 0.258s |
+| **ffmpeg** (14 deps) | 0.031s | 4.056s | 0.240s |
+| **openjdk** (29 deps) | 0.033s | 7.668s | 0.261s |
+| **tesseract** (37 deps) | 0.017s | 1.114s | 0.257s |
 <!-- BENCH:WARM:END -->
 
 <!-- BENCH:SIZE:START -->
@@ -52,7 +52,7 @@ This file gives the install times of malt, nanobrew, zerobrew, and Homebrew. The
 | zerobrew | 9.3 MB |
 <!-- BENCH:SIZE:END -->
 
-> Apple Silicon (GitHub Actions macos-26), 2026-11-30. Auto-updated weekly via the [benchmark workflow](.github/workflows/benchmark.yml).
+> Apple Silicon (GitHub Actions macos-26), 2026-12-08. Auto-updated weekly via the [benchmark workflow](.github/workflows/benchmark.yml).
 
 ## Methodology
 
