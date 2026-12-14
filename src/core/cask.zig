@@ -1053,6 +1053,35 @@ fn firstArtifactArray(obj: std.json.ObjectMap, key: []const u8) ?std.json.Array 
     return null;
 }
 
+/// The UDIF trailer locates the XML resource fork. LPic makes hdiutil
+/// request a license decision even when its output is being captured.
+fn dmgHasLicense(io: std.Io, path: []const u8) !bool {
+    const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
+    defer file.close(io);
+    const size = (try file.stat(io)).size;
+    var trailer: [512]u8 = undefined;
+    if (size < trailer.len) return false;
+    const end = size - trailer.len;
+    if (try file.readPositionalAll(io, &trailer, end) != trailer.len or
+        !std.mem.eql(u8, trailer[0..4], "koly")) return false;
+    var offset = std.mem.readInt(u64, trailer[216..224], .big);
+    var left = std.mem.readInt(u64, trailer[224..232], .big);
+    if (offset > end or left > end - offset) return false;
+
+    const marker = "<key>LPic</key>";
+    var buf: [8192]u8 = undefined;
+    while (left >= marker.len) {
+        const n: usize = @intCast(@min(left, buf.len));
+        if (try file.readPositionalAll(io, buf[0..n], offset) != n) return false;
+        if (std.mem.indexOf(u8, buf[0..n], marker) != null) return true;
+        // Overlap reads so a key split across two chunks is still found.
+        const step = n - marker.len + 1;
+        left -= step;
+        offset += step;
+    }
+    return false;
+}
+
 /// hdiutil prints this when the disk image service is busy with another
 /// attach. A later attempt can succeed; any other failure repeats.
 const busy_attach_marker = "Resource temporarily unavailable";
@@ -2029,6 +2058,13 @@ pub const CaskInstaller = struct {
         var mount_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const mount_point = try self.freshTempDir(&mount_buf, "mount", cask.token);
 
+        // Like Homebrew, mount a temporary raw copy without answering the
+        // license prompt. Only expand verified images before the volume check.
+        var raw_dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var raw_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var raw_dir: ?[]const u8 = null;
+        defer if (raw_dir) |dir| std.Io.Dir.cwd().deleteTree(self.io, dir) catch {};
+
         // Unmount on any exit, also after a failed attach: hdiutil can exit
         // non-zero with the volume mounted, and the empty directory must go.
         // The kernel reaps stuck mounts on reboot if both fail.
@@ -2037,7 +2073,16 @@ pub const CaskInstaller = struct {
             child_mod.runOrFail(self.io, self.allocator, &detach_argv) catch {};
             std.Io.Dir.deleteDirAbsolute(self.io, mount_point) catch {};
         }
-        attachDmg(self.io, self.allocator, dmg_path, mount_point, self.attach_waits_ms, !self.put_back, child_mod) catch |e|
+        const image = if (artifactIntegrity(cask.sha256) == .digest_pinned and try dmgHasLicense(self.io, dmg_path)) blk: {
+            raw_dir = try self.freshTempDir(&raw_dir_buf, "convert", cask.token);
+            const raw = try std.mem.print(&raw_path_buf, "{s}/image.cdr", .{raw_dir.?});
+            const argv = [_][]const u8{ system_tools.hdiutil, "convert", "-quiet", "-format", "UDTO", "-o", raw, dmg_path };
+            const converted = child_mod.runOrFail(self.io, self.allocator, &argv);
+            if (!self.put_back and signals.isInterrupted()) return error.UserInterrupted;
+            try converted;
+            break :blk raw;
+        } else dmg_path;
+        attachDmg(self.io, self.allocator, image, mount_point, self.attach_waits_ms, !self.put_back, child_mod) catch |e|
             return if (e == error.UserInterrupted) error.UserInterrupted else error.InstallFailed;
 
         // A read-only mount is the staged tree here; a step that writes into
@@ -4215,6 +4260,32 @@ test "attachDmg does not retry an image the service rejects, and leaks no device
     try std.testing.expectEqual(@as(usize, 1), FakeHdiutil.detaches);
     // The user sees why hdiutil refused the image.
     try std.testing.expectEqualStrings("hdiutil: attach failed - image not recognized\n", FakeHdiutil.replayed);
+}
+
+test "dmgHasLicense checks only the bounded resource fork, including split keys" {
+    const io = std.testing.io;
+    var path_buf: [128]u8 = undefined;
+    const path = try std.mem.print(&path_buf, "/tmp/malt_license_{d}_{d}.dmg", .{ std.c.getpid(), dmg_test_seq.fetchAdd(1, .monotonic) });
+    const file = try std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true });
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    defer file.close(io);
+    var image: [8224 + 512]u8 = @splat(0);
+    const trailer = image[8224..];
+    @memcpy(trailer[0..4], "koly");
+    const key = "<key>LPic</key>";
+    @memcpy(image[8188..][0..key.len], key);
+    std.mem.writeInt(u64, trailer[224..232], 8224, .big);
+    try file.writePositionalAll(io, &image, 0);
+    try std.testing.expect(try dmgHasLicense(io, path));
+
+    // The same bytes in the data fork are not a license.
+    std.mem.writeInt(u64, trailer[224..232], 8192, .big);
+    try file.writePositionalAll(io, trailer, 8224);
+    try std.testing.expect(!try dmgHasLicense(io, path));
+
+    std.mem.writeInt(u64, trailer[216..224], std.math.maxInt(u64), .big);
+    try file.writePositionalAll(io, trailer, 8224);
+    try std.testing.expect(!try dmgHasLicense(io, path));
 }
 
 /// Install a file that is not a disk image, so each attach fails at once.
