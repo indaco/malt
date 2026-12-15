@@ -42,11 +42,11 @@ fail() {
   fail 'mt tap --host git.example.org --forge gogs --repo team/tap exited non-zero'
 
 json=$("$MALT_BIN" tap --json)
-printf '%s' "$json" | grep -q '"host":"git.example.org"' || fail 'self-hosted Gogs host not surfaced'
-printf '%s' "$json" | grep -q '"url":"https://git.example.org/team/tap"' ||
+grep -q '"host":"git.example.org"' <<<"$json" || fail 'self-hosted Gogs host not surfaced'
+grep -q '"url":"https://git.example.org/team/tap"' <<<"$json" ||
   fail '--forge gogs did not project the instance-host browse URL'
-printf '%s' "$json" | grep -q '"commit_sha":null' || fail 'Gogs tap should be unpinned'
-printf '%s' "$json" | grep -q 'homebrew-' && fail 'unexpected homebrew- synthesis for a gogs tap'
+grep -q '"commit_sha":null' <<<"$json" || fail 'Gogs tap should be unpinned'
+grep -q 'homebrew-' <<<"$json" && fail 'unexpected homebrew- synthesis for a gogs tap'
 
 # Forge hint persisted on the row (best-effort: only when sqlite3 is present).
 if command -v sqlite3 >/dev/null; then

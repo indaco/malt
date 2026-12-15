@@ -107,7 +107,7 @@ fi
 # ── 5. info command shows the correct path ───────────────────────────
 printf '▸ malt info %s\n' "$TARGET"
 INFO_OUT=$("$BIN" info "$TARGET" 2>&1)
-echo "$INFO_OUT" | grep -q "Cellar/$TARGET/$PKGVER" ||
+grep -q "Cellar/$TARGET/$PKGVER" <<<"$INFO_OUT" ||
   fail "mt info should surface the _<revision> path"
 pass "mt info reports the revisioned path"
 

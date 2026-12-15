@@ -57,7 +57,7 @@ interrupted_run() {
   # A background job starts with SIGINT ignored. Purge opens the lock file
   # only after it installs its handler, so an open lock file means ready.
   for _ in $(seq 1 100); do
-    if lsof -t -- "$lock" 2>/dev/null | grep -qx "$pid"; then
+    if grep -qx "$pid" < <(lsof -t -- "$lock" 2>/dev/null); then
       ready=1
       break
     fi

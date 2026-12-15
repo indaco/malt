@@ -49,14 +49,14 @@ printf '3\n' >"$KEG/.malt-unrelocated"
 
 # ── doctor reports the keg ───────────────────────────────────────────
 HUMAN=$("$BIN" doctor --verbose 2>&1 1>/dev/null || true)
-printf '%s' "$HUMAN" | grep -q 'Relocated prefix paths' ||
+grep -q 'Relocated prefix paths' <<<"$HUMAN" ||
   fail "doctor drew no 'Relocated prefix paths' row for a keg holding the build prefix"
-printf '%s' "$HUMAN" | grep -q 'probe 1.0' ||
+grep -q 'probe 1.0' <<<"$HUMAN" ||
   fail "doctor's relocated-prefix row did not name the affected package"
 pass "doctor reports the package that kept the build prefix"
 
 JSON=$("$BIN" doctor --json 2>/dev/null || true)
-printf '%s' "$JSON" | grep -q '"id":"relocated_prefix_paths","severity":"warn"' ||
+grep -q '"id":"relocated_prefix_paths","severity":"warn"' <<<"$JSON" ||
   fail "doctor --json did not serialize a warn finding for relocated_prefix_paths"
 pass "doctor --json serializes the finding"
 
@@ -66,7 +66,7 @@ pass "doctor --json serializes the finding"
 # prefix is — the earlier heuristic flagged jq and ripgrep here.
 rm -f "$KEG/.malt-unrelocated"
 CLEAN=$("$BIN" doctor --verbose 2>&1 1>/dev/null || true)
-if printf '%s' "$CLEAN" | grep -q 'Relocated prefix paths .*build prefix'; then
+if grep -q 'Relocated prefix paths .*build prefix' <<<"$CLEAN"; then
   fail "a keg with no dropped paths was still reported"
 fi
 pass "a keg relocation handled cleanly stays silent"

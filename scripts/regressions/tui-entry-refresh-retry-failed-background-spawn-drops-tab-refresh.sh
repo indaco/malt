@@ -26,10 +26,10 @@ body=$(awk '/^fn onEntryReload\(/{on=1} on{print} on&&/^}/{exit}' "$f")
 # Only the fetch branch: from fetch_spec up to the blocking refreshCmd branch.
 fetch_branch=$(printf '%s\n' "$body" | awk '/fetch_spec != null/{on=1} /refreshCmd/{exit} on{print}')
 
-if printf '%s\n' "$fetch_branch" | grep -q 'if (takeDirty(app, tag))'; then
+if grep -q 'if (takeDirty(app, tag))' <<<"$fetch_branch"; then
   fail "onEntryReload clears the dirty flag before the background fetch starts"
 fi
-printf '%s\n' "$fetch_branch" | grep -q 'tab_loading.contains(tag)' ||
+grep -q 'tab_loading.contains(tag)' <<<"$fetch_branch" ||
   fail "onEntryReload no longer clears dirty only when the fetch is in flight"
 
 grep -q 'keeps the tab dirty so the next entry retries it' "$f" ||

@@ -36,11 +36,11 @@ hits=$(printf '%s\n' "$out" | wc -l | tr -d ' ')
 ((hits >= MIN_HITS)) || fail "expected ≥$MIN_HITS rows, got $hits"
 pass "$hits rows returned"
 
-printf '%s\n' "$out" | grep -q '^  ▸ go (formula)$' ||
+grep -q '^  ▸ go (formula)$' <<<"$out" ||
   fail "exact match 'go (formula)' missing from output"
 pass "exact formula match present"
 
-printf '%s\n' "$out" | grep -q '(cask)$' ||
+grep -q '(cask)$' <<<"$out" ||
   fail "no cask results — expected at least one"
 pass "cask results present"
 
@@ -49,18 +49,18 @@ json=$("$BIN" --json search wget)
 # Versioned, unified contract: one object with schema_version, the echoed
 # query, and a single typed results array. `installed` is env-dependent
 # (the runner may have wget installed), so match the field, not its value.
-printf '%s\n' "$json" | grep -q '"schema_version":1,"query":"wget","results":\[' ||
+grep -q '"schema_version":1,"query":"wget","results":\[' <<<"$json" ||
   fail "JSON missing versioned root / query echo / results array"
-printf '%s\n' "$json" | grep -qE '"name":"wget","type":"formula","installed":(true|false)' ||
+grep -qE '"name":"wget","type":"formula","installed":(true|false)' <<<"$json" ||
   fail "JSON missing typed, install-aware wget formula entry"
-if printf '%s\n' "$json" | grep -q '"formulae":'; then
+if grep -q '"formulae":' <<<"$json"; then
   fail "JSON still emits the old split formulae key"
 fi
 pass "JSON shape ok ($json)"
 
 printf '\n▸ empty result: mt search xyz-no-such-pkg-abc-123\n'
 miss=$("$BIN" search xyz-no-such-pkg-abc-123 2>&1 || true)
-printf '%s\n' "$miss" | grep -q 'No results found' ||
+grep -q 'No results found' <<<"$miss" ||
   fail "missing 'No results found' line for empty query"
 pass "empty-query message shown"
 
@@ -69,14 +69,14 @@ pass "empty-query message shown"
 # request.
 printf '\n▸ installed scope: mt search --installed zzz-no-such-keg\n'
 inst=$("$BIN" search --installed zzz-no-such-keg 2>&1 || true)
-printf '%s\n' "$inst" | grep -q 'No results found' ||
+grep -q 'No results found' <<<"$inst" ||
   fail "--installed missing 'No results found' line"
 pass "--installed empty-query message shown"
 
 # MALT_OFFLINE mirrors --installed; identical behaviour on a clean miss.
 printf '\n▸ offline env: MALT_OFFLINE=1 mt search zzz-no-such-keg\n'
 off=$(MALT_OFFLINE=1 "$BIN" search zzz-no-such-keg 2>&1 || true)
-printf '%s\n' "$off" | grep -q 'No results found' ||
+grep -q 'No results found' <<<"$off" ||
   fail "MALT_OFFLINE=1 missing 'No results found' line"
 pass "MALT_OFFLINE=1 empty-query message shown"
 

@@ -86,7 +86,7 @@ OUT=$("$BIN" install --local "$FIXTURE" 2>&1)
 RC=$?
 set -e
 
-if [[ "$RC" -eq 0 ]] || printf '%s' "$OUT" | grep -q 'installed'; then
+if [[ "$RC" -eq 0 ]] || grep -q 'installed' <<<"$OUT"; then
   printf '%s\n' "$OUT" >&2
   fail "source-built formula was extracted and recorded as a false success"
 fi
@@ -99,7 +99,7 @@ if [[ -d "$KEG" ]] && [[ -n "$(ls -A "$KEG" 2>/dev/null)" ]]; then
 fi
 pass "no keg materialised — the extracted source tree was unwound"
 
-if ! printf '%s' "$OUT" | grep -qi 'build'; then
+if ! grep -qi 'build' <<<"$OUT"; then
   printf '%s\n' "$OUT" >&2
   fail "refusal message did not explain the source-build cause"
 fi

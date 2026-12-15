@@ -62,7 +62,7 @@ sqlite3 "$DB" "INSERT INTO kegs (name, full_name, version, revision, store_sha25
 printf '{"name":"regfoo","versions":{"stable":"2.0"},"revision":0,"bottle":{"stable":{"files":{"all":{"cellar":":any","url":"u","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}}}' >"$MALT_CACHE/api/formula_regfoo.json"
 
 OUT=$("$BIN" upgrade --dry-run 2>&1 || true)
-echo "$OUT" | grep -q "would upgrade regfoo 1.0 -> 2.0" ||
+grep -q "would upgrade regfoo 1.0 -> 2.0" <<<"$OUT" ||
   fail "dry-run did not see the formula cached under MALT_CACHE; got: $OUT"
 pass "upgrade reads the API cache under MALT_CACHE"
 
@@ -71,7 +71,7 @@ pass "upgrade reads the API cache under MALT_CACHE"
 pass "snapshot lands under MALT_CACHE, not {prefix}/cache"
 
 JSON=$("$BIN" outdated --json 2>/dev/null || true)
-echo "$JSON" | grep -q 'regfoo' ||
+grep -q 'regfoo' <<<"$JSON" ||
   fail "mt outdated --json did not serve the snapshot upgrade just warmed; got: $JSON"
 pass "mt outdated serves what mt upgrade wrote"
 

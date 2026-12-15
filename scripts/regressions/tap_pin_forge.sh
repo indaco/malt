@@ -66,21 +66,21 @@ assert_forge_pin() {
   [[ "$rc" -ne 0 ]] || fail "$host: pinning a bogus SHA must be refused (got exit 0)"
 
   # The core regression: a non-github tap is never validated against GitHub.
-  if printf '%s' "$out" | grep -q 'GitHub has no such commit'; then
+  if grep -q 'GitHub has no such commit' <<<"$out"; then
     printf '%s\n' "$out" | sed 's/^/        /' >&2
     fail "$host: pin refusal wrongly routed through GitHub"
   fi
 
   # A refused pin never lands: the bogus SHA must appear in no row.
-  if "$MALT_BIN" tap --json | grep -q "$BOGUS_SHA"; then
+  if grep -q "$BOGUS_SHA" < <("$MALT_BIN" tap --json); then
     fail "$host: $slug was pinned to the bogus SHA despite a refused pin"
   fi
 
   # Strong leg: when the forge is reachable, the message names its host.
-  if printf '%s' "$out" | grep -qiE 'network|connect|resolve host|timed out'; then
+  if grep -qiE 'network|connect|resolve host|timed out' <<<"$out"; then
     printf '  - SKIP %s host-named-message leg (no network): %s\n' "$host" \
       "$(printf '%s' "$out" | tr '\n' ' ')"
-  elif printf '%s' "$out" | grep -q "$host"; then
+  elif grep -q "$host" <<<"$out"; then
     printf '  \xe2\x9c\x93 %s pin refused and names its own forge host\n' "$host"
   else
     printf '%s\n' "$out" | sed 's/^/        /' >&2
@@ -106,7 +106,7 @@ assert_live_pin() {
 
   out=$("$MALT_BIN" tap --pin "$slug" "$sha" 2>&1) && rc=0 || rc=$?
   if [[ "$rc" -ne 0 ]]; then
-    if printf '%s' "$out" | grep -qiE 'network|connect|rate|timed out|unexpected status'; then
+    if grep -qiE 'network|connect|rate|timed out|unexpected status' <<<"$out"; then
       printf '  - SKIP %s live pin (forge transient: %s)\n' "$host" \
         "$(printf '%s' "$out" | tr '\n' ' ')"
       return 0
@@ -115,8 +115,8 @@ assert_live_pin() {
     fail "$host: live pin of a reachable commit did not land"
   fi
 
-  printf '%s' "$out" | grep -q 'Pinned' || fail "$host: expected a 'Pinned' confirmation"
-  "$MALT_BIN" tap --json | grep -q "$sha" || fail "$host: row not pinned to the reachable sha"
+  grep -q 'Pinned' <<<"$out" || fail "$host: expected a 'Pinned' confirmation"
+  { got=$("$MALT_BIN" tap --json) && grep -q "$sha" <<<"$got"; } || fail "$host: row not pinned to the reachable sha"
   printf '  \xe2\x9c\x93 %s live pin of a reachable commit landed\n' "$host"
 }
 

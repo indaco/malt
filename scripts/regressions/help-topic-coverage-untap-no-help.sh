@@ -60,7 +60,7 @@ for n in "${names[@]}"; do
 done
 
 # The stub is correct behaviour for a genuine typo; it must not be deleted.
-if ! "$BIN" help not-a-real-command 2>&1 | grep -q "$STUB"; then
+if ! { got=$("$BIN" help not-a-real-command 2>&1) && grep -q "$STUB" <<<"$got"; }; then
   echo "FAIL: unknown-topic fallback disappeared" >&2
   exit 1
 fi

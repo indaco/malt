@@ -137,7 +137,7 @@ pass "warmed snapshot omits the version-current tap keg ${NAME}"
 
 # Invariant 4: version-truth outdated also omits the tap keg.
 OUT_JSON=$("$BIN" outdated --json 2>/dev/null || true)
-printf '%s' "$OUT_JSON" | grep -q "\"name\":\"${NAME}\"" &&
+grep -q "\"name\":\"${NAME}\"" <<<"$OUT_JSON" &&
   fail "outdated over-reports the sha-only-moved tap keg ${NAME}"
 pass "outdated omits the version-current tap keg ${NAME}"
 

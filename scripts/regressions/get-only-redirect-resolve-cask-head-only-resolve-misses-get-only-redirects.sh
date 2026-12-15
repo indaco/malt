@@ -43,7 +43,7 @@ grep -Fqs -- 'getResolved closes the terminal hop without reading its body' "$T"
 }
 
 # A plain deinit on the walk's request drains a GET body: the whole artifact.
-if awk '/fn resolveOnce\(/,/^    }$/' "$SRC" | grep -Fqs -- 'req.deinit()'; then
+if grep -Fqs -- 'req.deinit()' < <(awk '/fn resolveOnce\(/,/^    }$/' "$SRC"); then
   echo "FAIL: the classification walk still releases its request with a draining deinit" >&2
   exit 1
 fi

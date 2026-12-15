@@ -67,7 +67,7 @@ for v in pin rollback; do
   grep -q "mutually exclusive" <<<"$out" || fail "$v --cask --formula: $out"
 done
 
-"$BIN" info box 2>&1 >/dev/null | grep -q "Treating box as a formula" || fail "bare info: no collision warning"
+{ got=$("$BIN" info box 2>&1 >/dev/null) && grep -q "Treating box as a formula" <<<"$got"; } || fail "bare info: no collision warning"
 "$BIN" info --json box 2>/dev/null | python3 -m json.tool >/dev/null || fail "info --json stdout is not JSON"
 
 echo "  ✓ pin, unpin and rollback reach a cask shadowed by a formula, and upgrade reads the cask's own pin"

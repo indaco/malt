@@ -61,7 +61,7 @@ send q
 quitwait 1.5
 ACT
 )
-echo "$out" | grep -q "EXIT_STATUS=0" || fail "mt tui did not exit 0 on q ($out)"
+grep -q "EXIT_STATUS=0" <<<"$out" || fail "mt tui did not exit 0 on q ($out)"
 
 # Per-phase frames, split on the marks: PRE (100 cols), POST (56 cols), TINY
 # (12 cols, below the floor), RECOVER (back to 100 cols). For each list frame

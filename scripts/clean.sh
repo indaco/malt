@@ -31,7 +31,7 @@ cd "$(dirname "$0")/.."
 # `gtimeout`, else run uncapped. CLEAN_TIMEOUT overrides the cap (seconds).
 timeout_secs=${CLEAN_TIMEOUT:-120}
 if command -v timeout >/dev/null 2>&1; then
-  timeout_bin=timeout
+  timeout_bin="timeout"
 elif command -v gtimeout >/dev/null 2>&1; then
   timeout_bin=gtimeout
 else

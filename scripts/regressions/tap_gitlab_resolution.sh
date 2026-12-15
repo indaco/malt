@@ -44,19 +44,19 @@ fail() {
   fail 'mt tap --host gitlab.com --repo grp/tap exited non-zero'
 
 json=$("$MALT_BIN" tap --json)
-printf '%s' "$json" | grep -q '"host":"gitlab.com"' || fail 'gitlab.com tap host not surfaced'
-printf '%s' "$json" | grep -q '"url":"https://gitlab.com/grp/tap"' ||
+grep -q '"host":"gitlab.com"' <<<"$json" || fail 'gitlab.com tap host not surfaced'
+grep -q '"url":"https://gitlab.com/grp/tap"' <<<"$json" ||
   fail 'gitlab.com tap did not project a gitlab.com browse URL'
-printf '%s' "$json" | grep -q '"commit_sha":null' || fail 'gitlab.com tap should be unpinned'
-printf '%s' "$json" | grep -q 'homebrew-' && fail 'unexpected homebrew- synthesis for a gitlab tap'
+grep -q '"commit_sha":null' <<<"$json" || fail 'gitlab.com tap should be unpinned'
+grep -q 'homebrew-' <<<"$json" && fail 'unexpected homebrew- synthesis for a gitlab tap'
 
 # 2. custom-domain instance: --forge pins GitLab where the host can't.
 "$MALT_BIN" tap acme/tap --host code.acme.com --forge gitlab --repo acme/tap >/dev/null 2>&1 ||
   fail 'mt tap --host code.acme.com --forge gitlab --repo acme/tap exited non-zero'
 
 json=$("$MALT_BIN" tap --json)
-printf '%s' "$json" | grep -q '"host":"code.acme.com"' || fail 'custom-domain host not surfaced'
-printf '%s' "$json" | grep -q '"url":"https://code.acme.com/acme/tap"' ||
+grep -q '"host":"code.acme.com"' <<<"$json" || fail 'custom-domain host not surfaced'
+grep -q '"url":"https://code.acme.com/acme/tap"' <<<"$json" ||
   fail '--forge gitlab did not project the instance-host GitLab browse URL'
 
 # Forge hint persisted on the row (best-effort: only when sqlite3 is present).

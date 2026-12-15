@@ -43,7 +43,7 @@ quitwait 1.5
 ACT
 )
 
-echo "$out" | grep -q "EXIT_STATUS=0" || fail "mt tui did not exit 0 ($out)"
+grep -q "EXIT_STATUS=0" <<<"$out" || fail "mt tui did not exit 0 ($out)"
 grep -qa '\[y/N\]' "$CAP" || fail "the prompt was never painted"
 kegs=$(sqlite3 "$TUI_PREFIX/db/malt.db" 'SELECT COUNT(*) FROM kegs;')
 [ "$kegs" = 1 ] || fail "a buffered y confirmed the prompt (keg count $kegs)"
@@ -81,10 +81,10 @@ ACT
   echo "tui-uninstall-prompt-paste: driver stalled ${gap}s between keys, retrying" >&2
   [ "$(tui_pty_keg_count)" = 1 ] || tui_pty_seed_keg_real solopkg
 done
-echo "$out" | grep -q "EXIT_STATUS=0" || fail "mt tui did not exit 0 after the trickle ($out)"
+grep -q "EXIT_STATUS=0" <<<"$out" || fail "mt tui did not exit 0 after the trickle ($out)"
 kegs=$(sqlite3 "$TUI_PREFIX/db/malt.db" 'SELECT COUNT(*) FROM kegs;')
 [ "$kegs" = 1 ] || fail "slow input confirmed the prompt (keg count $kegs)"
-sed -n '/^@@kept@@/,/^@@gone@@/p' "$CAP2" | grep -qa 'prompt cancelled' || fail "the cancel banner did not survive the input"
-sed -n '/^@@gone@@/,$p' "$CAP2" | grep -qa 'prompt cancelled' && fail "the cancel banner outlived the next key"
+grep -qa 'prompt cancelled' < <(sed -n '/^@@kept@@/,/^@@gone@@/p' "$CAP2") || fail "the cancel banner did not survive the input"
+grep -qa 'prompt cancelled' < <(sed -n '/^@@gone@@/,$p' "$CAP2") && fail "the cancel banner outlived the next key"
 
 echo "tui-uninstall-prompt-paste: PASS"

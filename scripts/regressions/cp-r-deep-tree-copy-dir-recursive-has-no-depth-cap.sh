@@ -45,7 +45,7 @@ BIN="$ROOT/zig-out/test-bin/lib_tests"
 # judge the guard's own line and reject a crash signature anywhere in the run.
 OUT=$("$BIN" 2>&1 || true)
 
-if printf '%s\n' "$OUT" | grep -Eqi -- 'stack overflow|segmentation fault|SIGSEGV'; then
+if grep -Eqi -- 'stack overflow|segmentation fault|SIGSEGV' <<<"$OUT"; then
   echo "FAIL: the deep-tree copy crashed - the path-length bound went away without a depth cap" >&2
   exit 1
 fi

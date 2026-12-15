@@ -61,10 +61,10 @@ HOUT="$("$BIN" search --installed JQ)"
 n=$(printf '%s\n' "$HOUT" | grep -c '(formula)' || true)
 [ "$n" -eq 1 ] || fail "human: expected 1 formula row, got $n:
 $HOUT"
-printf '%s\n' "$HOUT" | grep -q 'jq (formula)' ||
+grep -q 'jq (formula)' <<<"$HOUT" ||
   fail "human: canonical 'jq (formula)' row missing:
 $HOUT"
-printf '%s\n' "$HOUT" | grep -q 'JQ (formula)' &&
+grep -q 'JQ (formula)' <<<"$HOUT" &&
   fail "human: raw-query echo 'JQ (formula)' present:
 $HOUT"
 pass "human: one canonical 'jq (formula)' row, no raw-query echo"

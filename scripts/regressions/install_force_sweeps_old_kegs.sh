@@ -123,11 +123,11 @@ pass "Cellar/pcre2/$KEEP present (resolved version kept)"
 
 # ── Doctor must NOT flag the package anymore ────────────────────────
 DOCTOR_OUT=$("$BIN" doctor --verbose 2>&1 || true)
-if echo "$DOCTOR_OUT" | grep -qE "pcre2 ${STALE}( |$)"; then
+if grep -qE "pcre2 ${STALE}( |$)" <<<"$DOCTOR_OUT"; then
   echo "$DOCTOR_OUT" >&2
   fail "doctor still flags pcre2 $STALE — sweep slipped through"
 fi
-if echo "$DOCTOR_OUT" | grep -qE "keg\(s\) in DB but missing on disk"; then
+if grep -qE "keg\(s\) in DB but missing on disk" <<<"$DOCTOR_OUT"; then
   echo "$DOCTOR_OUT" >&2
   fail "doctor reports Missing kegs after sweep — DB cleanup did not run"
 fi
@@ -150,7 +150,7 @@ pass "Cellar/pcre2/$KEEP still present after same-version force"
 
 DOCTOR_OUT=$("$BIN" doctor --verbose 2>&1 || true)
 # Match the warn-row body, not the "✓ Broken symlinks" check label.
-if echo "$DOCTOR_OUT" | grep -qE "broken symlink\(s\)"; then
+if grep -qE "broken symlink\(s\)" <<<"$DOCTOR_OUT"; then
   echo "$DOCTOR_OUT" >&2
   fail "doctor reports broken symlinks after same-version force"
 fi

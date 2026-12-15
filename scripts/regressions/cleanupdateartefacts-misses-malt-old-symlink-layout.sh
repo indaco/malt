@@ -45,7 +45,7 @@ fi
 # A clean second run pins the report path: pre-fix it printed
 # "Nothing to clean up." while mt.old was still on disk.
 second=$("$T/mt" version update --cleanup 2>&1)
-if ! printf '%s' "$second" | grep -q "Nothing to clean up"; then
+if ! grep -q "Nothing to clean up" <<<"$second"; then
   echo "FAIL: second cleanup run still reported artefacts" >&2
   exit 1
 fi

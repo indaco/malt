@@ -44,9 +44,9 @@ sqlite3 "$PFX/db/malt.db" \
 out=$("$MALT_BIN" doctor </dev/null 2>&1 || true)
 
 # A panic aborts the process; the run never reaches its own summary line.
-printf '%s' "$out" | grep -q 'reached unreachable code' &&
+grep -q 'reached unreachable code' <<<"$out" &&
   fail 'doctor panicked on a relative cellar_path'
-printf '%s' "$out" | grep -qi 'keg' ||
+grep -qi 'keg' <<<"$out" ||
   fail 'doctor produced no keg check output; it likely died early'
 
 printf 'PASS: doctor reports a relative keg path instead of aborting\n'

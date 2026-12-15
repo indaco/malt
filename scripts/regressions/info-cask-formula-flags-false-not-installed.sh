@@ -69,7 +69,7 @@ grep -q '"installed":true' "$BOTH_JSON" ||
 pass "mt info --cask --formula <pkg> --json pins installed:true"
 
 # 3. Single-flag paths still narrow correctly.
-"$BIN" info --formula wget | grep -q '^wget:' ||
+{ got=$("$BIN" info --formula wget) && grep -q '^wget:' <<<"$got"; } ||
   fail "--formula regressed: installed formula no longer shown"
 pass "mt info --formula <pkg> still resolves the installed formula"
 

@@ -28,10 +28,10 @@ fail() {
 # Static check first, so a return to the guessable name fails in under a second.
 body=$(awk '/^pub fn stripKegMarkers\(/{f=1} f{print} f&&/^}/{exit}' "$CELLAR")
 [[ -n "$body" ]] || fail "stripKegMarkers not found in $CELLAR"
-if printf '%s' "$body" | grep -q 'getpid'; then
+if grep -q 'getpid' <<<"$body"; then
   fail "stripKegMarkers builds the aside name from the pid; an archive can pre-ship it"
 fi
-printf '%s' "$body" | grep -q 'io.random' ||
+grep -q 'io.random' <<<"$body" ||
   fail "stripKegMarkers aside name is not random"
 grep -qF -- "$TEST" "$CELLAR" || fail "guard test missing: $TEST"
 

@@ -42,19 +42,19 @@ fail() {
   fail 'mt tap --host gitlab.com --repo grp/tap exited non-zero'
 
 json=$("$MALT_BIN" tap --json)
-printf '%s' "$json" | grep -q '"name":"grp/tap"' || fail 'gitlab tap missing from --json'
-printf '%s' "$json" | grep -q '"host":"gitlab.com"' || fail 'gitlab tap host not surfaced in --json'
-printf '%s' "$json" | grep -q '"commit_sha":null' || fail 'gitlab tap should be unpinned'
-printf '%s' "$json" | grep -q 'homebrew-' && fail 'unexpected homebrew- synthesis for a gitlab tap'
+grep -q '"name":"grp/tap"' <<<"$json" || fail 'gitlab tap missing from --json'
+grep -q '"host":"gitlab.com"' <<<"$json" || fail 'gitlab tap host not surfaced in --json'
+grep -q '"commit_sha":null' <<<"$json" || fail 'gitlab tap should be unpinned'
+grep -q 'homebrew-' <<<"$json" && fail 'unexpected homebrew- synthesis for a gitlab tap'
 
 # text listing tags the off-github host.
-"$MALT_BIN" tap | grep -q '\[gitlab.com\]' || fail 'text listing does not tag the gitlab host'
+{ got=$("$MALT_BIN" tap) && grep -q '\[gitlab.com\]' <<<"$got"; } || fail 'text listing does not tag the gitlab host'
 
 # 2. --url derives (host, owner, repo).
 "$MALT_BIN" tap mygrp/mytap --url https://codeberg.org/o/r >/dev/null 2>&1 ||
   fail 'mt tap --url https://codeberg.org/o/r exited non-zero'
 json=$("$MALT_BIN" tap --json)
-printf '%s' "$json" | grep -q '"host":"codeberg.org"' || fail 'gitea tap host not surfaced in --json'
+grep -q '"host":"codeberg.org"' <<<"$json" || fail 'gitea tap host not surfaced in --json'
 
 # 4. non-github host without a repo fails with a hint.
 if "$MALT_BIN" tap other/tap --host gitlab.com >/dev/null 2>"$PREFIX/err.log"; then

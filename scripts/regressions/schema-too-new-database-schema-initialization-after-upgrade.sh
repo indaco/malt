@@ -70,7 +70,7 @@ done
 set +e
 doc=$("$BIN" doctor 2>&1)
 set -e
-grep -i "schema" <<<"$doc" | grep -q "v$too_new" ||
+grep -q "v$too_new" < <(grep -i "schema" <<<"$doc") ||
   fail "doctor does not report the v$too_new schema mismatch"
 pass "doctor reports the schema mismatch"
 
