@@ -104,6 +104,8 @@ fn runCappedInDir(
     var child = std.process.spawn(io, .{
         .argv = argv,
         .cwd = cwd,
+        // The user cannot see a captured prompt, so a child must not wait on one.
+        .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
     }) catch return error.SpawnFailed;
