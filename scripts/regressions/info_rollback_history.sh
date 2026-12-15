@@ -81,7 +81,7 @@ grep -q '1.20' "$INFO_OUT" || fail "mt info wget missing 1.20 (see $INFO_OUT)"
 grep -q '1.21' "$INFO_OUT" || fail "mt info wget missing 1.21 (see $INFO_OUT)"
 # Section must skip the current version.
 SECTION_LINE=$(grep -n 'Available rollback versions' "$INFO_OUT" | head -1 | cut -d: -f1)
-tail -n +"$SECTION_LINE" "$INFO_OUT" | grep -q '1.22' &&
+grep -q '1.22' < <(tail -n +"$SECTION_LINE" "$INFO_OUT") &&
   fail "mt info wget should not list the current version in its own history"
 pass "mt info <formula> appends the rollback section (skipping the current version)"
 
@@ -103,7 +103,7 @@ case "$JSON" in
 *'"sha256":"sha_a"'*) ;;
 *) fail "mt --json info wget missing sha_a (see $JSON_OUT)" ;;
 esac
-echo "$JSON" | grep -Eq '"mtime":[0-9]+' ||
+grep -Eq '"mtime":[0-9]+' <<<"$JSON" ||
   fail "mt --json info wget: mtime is not an integer (see $JSON_OUT)"
 pass "mt info <formula> --json carries the rollback entries[] shape"
 
@@ -127,7 +127,7 @@ grep -q 'Available rollback versions for flux-markdown' "$CASK_OUT" ||
 grep -q '1.30.0' "$CASK_OUT" || fail "mt info <cask> missing 1.30.0 (see $CASK_OUT)"
 grep -q '1.31.0' "$CASK_OUT" || fail "mt info <cask> missing 1.31.0 (see $CASK_OUT)"
 SECTION_LINE=$(grep -n 'Available rollback versions' "$CASK_OUT" | head -1 | cut -d: -f1)
-tail -n +"$SECTION_LINE" "$CASK_OUT" | grep -q '1.32.427' &&
+grep -q '1.32.427' < <(tail -n +"$SECTION_LINE" "$CASK_OUT") &&
   fail "mt info <cask> should not list the current version in its own history"
 pass "mt info <cask> appends the rollback section (skipping the current version)"
 

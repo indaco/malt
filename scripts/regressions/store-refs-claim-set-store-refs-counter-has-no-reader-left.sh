@@ -48,7 +48,7 @@ SHA=$(printf 'a%.0s' {1..64})
 mkdir -p "$PFX/db"
 "$BIN" list </dev/null >/dev/null 2>&1 || true
 [[ -f "$PFX/db/malt.db" ]] || fail "no DB was created under $PFX/db"
-! db "PRAGMA table_info(store_refs);" | grep -q refcount ||
+! grep -q refcount < <(db "PRAGMA table_info(store_refs);") ||
   fail "fresh DB still carries store_refs.refcount"
 [[ "$(db 'SELECT MAX(version) FROM schema_version;')" -ge 16 ]] ||
   fail "fresh DB did not reach schema 16"
@@ -61,7 +61,7 @@ db "CREATE TABLE store_refs (store_sha256 TEXT PRIMARY KEY, refcount INTEGER NOT
     INSERT INTO schema_version VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),(12),(13),(14),(15);
     INSERT INTO store_refs VALUES ('$SHA', 3);"
 "$BIN" list </dev/null >/dev/null 2>&1 || true
-! db "PRAGMA table_info(store_refs);" | grep -q refcount ||
+! grep -q refcount < <(db "PRAGMA table_info(store_refs);") ||
   fail "v15 -> v16 left the counter column behind"
 [[ "$(db 'SELECT count(*) FROM store_refs;')" == 1 ]] ||
   fail "v15 -> v16 lost a claim row"
@@ -70,7 +70,7 @@ db "CREATE TABLE store_refs (store_sha256 TEXT PRIMARY KEY, refcount INTEGER NOT
 mkdir -p "$PFX/store/$SHA" "$PFX/Cellar/probe/1.0"
 db "INSERT INTO kegs (name, full_name, version, revision, store_sha256, cellar_path)
      VALUES ('probe','probe','1.0',0,'$SHA','$PFX/Cellar/probe/1.0');"
-! "$BIN" purge --store-orphans --dry-run </dev/null 2>&1 | grep -q "$SHA" ||
+! grep -q "$SHA" < <("$BIN" purge --store-orphans --dry-run </dev/null 2>&1) ||
   fail "a store entry a live keg references was listed as an orphan"
 
 printf 'PASS: store_refs is a claim set on a v16 schema\n'

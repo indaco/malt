@@ -106,12 +106,12 @@ if ! captured=$(run_harness 2>/dev/null); then
   exit 1
 fi
 
-if ! printf '%s' "$captured" | grep -q 'SENTINEL-VISIBLE'; then
+if ! grep -q 'SENTINEL-VISIBLE' <<<"$captured"; then
   echo "FAIL: sanitizing swallowed the step's legitimate output" >&2
   exit 1
 fi
 
-if printf '%s' "$captured" | LC_ALL=C grep -q $'\033'; then
+if LC_ALL=C grep -q $'\033' <<<"$captured"; then
   echo "FAIL: a declarative post-install step leaked a terminal escape" >&2
   exit 1
 fi

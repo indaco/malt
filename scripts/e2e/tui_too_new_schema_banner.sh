@@ -48,7 +48,7 @@ quitwait 1.5
 ACT
 )
 
-echo "$out" | grep -q "EXIT_STATUS=0" || fail "mt tui did not exit 0 on q ($out)"
+grep -q "EXIT_STATUS=0" <<<"$out" || fail "mt tui did not exit 0 on q ($out)"
 grep -qa "error\." "$CAP" && fail "an error.* backtrace leaked into the frame"
 grep -qa "ChildFailed" "$CAP" && fail "banner still says ChildFailed instead of naming the newer database"
 grep -qa "newer" "$CAP" || fail "banner never named the newer database"

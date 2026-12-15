@@ -23,7 +23,7 @@ fail() {
 for head in 'fn relocateKegTree' 'pub fn relocateUnbottledKeg'; do
   body=$(awk -v h="^${head}[(]" '$0 ~ h{f=1} f{print} f&&/^}/{exit}' "$SRC")
   code=$(printf '%s\n' "$body" | grep -vE '^[[:space:]]*//' || true)
-  printf '%s\n' "$code" | grep -qE '^[[:space:]]*stripKegMarkers\(io, cellar_path\);' ||
+  grep -qE '^[[:space:]]*stripKegMarkers\(io, cellar_path\);' <<<"$code" ||
     fail "$head no longer strips keg markers; a shipped .malt-unrelocated survives"
   # The strip must run first, or it deletes the marker malt just wrote.
   strip_at=$(printf '%s\n' "$code" | grep -nE '^[[:space:]]*stripKegMarkers\(io, cellar_path\);' | head -1 | cut -d: -f1)
@@ -64,7 +64,7 @@ for title in \
     /^[0-9]+\/[0-9]+ /{ if (on) exit; on = index($0, t) > 0 }
     on { print }' "$LOG/run")
   [[ -n "$block" ]] || fail "test did not run: $title"
-  printf '%s\n' "$block" | grep -qx 'OK\|.*\.\.\.OK' || fail "test failed: $block"
-  printf '%s\n' "$block" | grep -q 'leaked' && fail "test leaked: $block"
+  grep -qx 'OK\|.*\.\.\.OK' <<<"$block" || fail "test failed: $block"
+  grep -q 'leaked' <<<"$block" && fail "test leaked: $block"
 done
 echo "PASS: relocation never keeps a bottle-supplied unrelocated marker"

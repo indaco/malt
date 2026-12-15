@@ -45,7 +45,7 @@ quitwait 1.5
 ACT
 )
 
-echo "$out" | grep -q "EXIT_STATUS=0" || fail "mt tui did not exit 0 on q ($out)"
+grep -q "EXIT_STATUS=0" <<<"$out" || fail "mt tui did not exit 0 on q ($out)"
 
 grep -qa "8 kegs" "$CAP" || fail "header never showed the seeded keg count at launch"
 # The launch chrome already says "— kegs  •  — outdated"; only a landed audit

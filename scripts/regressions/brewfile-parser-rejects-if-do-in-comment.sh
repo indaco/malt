@@ -47,17 +47,17 @@ out="$("$BIN" --dry-run bundle install "$bf" 2>&1)" || {
   echo "$out" >&2
   exit 1
 }
-echo "$out" | grep -q wget || {
+grep -q wget <<<"$out" || {
   echo "FAIL: wget missing" >&2
   echo "$out" >&2
   exit 1
 }
-echo "$out" | grep -q git || {
+grep -q git <<<"$out" || {
   echo "FAIL: git missing" >&2
   echo "$out" >&2
   exit 1
 }
-echo "$out" | grep -q firefox || {
+grep -q firefox <<<"$out" || {
   echo "FAIL: firefox missing" >&2
   echo "$out" >&2
   exit 1

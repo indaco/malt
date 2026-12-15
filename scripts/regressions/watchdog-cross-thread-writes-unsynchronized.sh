@@ -61,8 +61,7 @@ grep -q 'defer _ = std\.c\.close(sock_fd);' <<<"$BODY" ||
 # 4. The owner is what retires a killed socket now, so both watchdog'd phases
 #    must still do it after joining - otherwise stdlib pools a dead connection.
 for fn in receiveHeadDeadlined streamResponseBody; do
-  awk -v fn="$fn" '$0 ~ "^    fn " fn "\\(", /^    \}$/' "$SRC" |
-    grep -q 'retireIfFired(' ||
+  grep -q 'retireIfFired(' < <(awk -v fn="$fn" '$0 ~ "^    fn " fn "\\(", /^    \}$/' "$SRC") ||
     fail "$fn no longer retires a connection the watchdog shut down"
 done
 

@@ -96,7 +96,7 @@ ver_post=$(sqlite3 "$DB" "SELECT MAX(version) FROM schema_version;")
 }
 printf '  ✓ schema_version reached at least v12 (got %s)\n' "$ver_post"
 
-sqlite3 "$DB" "PRAGMA table_info(taps);" | grep -q '|forge|' || {
+{ got=$(sqlite3 "$DB" "PRAGMA table_info(taps);") && grep -q '|forge|' <<<"$got"; } || {
   printf 'FAIL: taps.forge column missing after v11→v12.\n' >&2
   exit 1
 }

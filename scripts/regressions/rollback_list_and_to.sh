@@ -121,7 +121,7 @@ case "$JSON" in
 *'"sha256":"sha_b"'*) ;;
 *) fail "--list --json missing sha_b entry (see $JSON_OUT)" ;;
 esac
-echo "$JSON" | grep -Eq '"mtime":[0-9]+' ||
+grep -Eq '"mtime":[0-9]+' <<<"$JSON" ||
   fail "--list --json: mtime is not an integer (see $JSON_OUT)"
 pass "mt rollback --list --json emits the documented shape"
 

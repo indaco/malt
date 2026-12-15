@@ -28,7 +28,7 @@ if grep -q 'confirm_uninstall: bool' src/tui/installed_tab.zig; then
 fi
 
 # 2. The shell must not resolve the target live at confirmation time.
-if grep -A2 'fn doUninstall' src/tui/app.zig | grep -q 'selectedPkg'; then
+if grep -q 'selectedPkg' < <(grep -A2 'fn doUninstall' src/tui/app.zig); then
   fail "doUninstall still reads the live selection"
 fi
 

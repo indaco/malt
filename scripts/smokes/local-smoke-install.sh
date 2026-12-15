@@ -177,7 +177,7 @@ pin_cask_round_trip() {
   local tag="smoke.install.cask.pin"
   local cask="$1"
 
-  if ! "$MT_BIN" list --cask -q 2>/dev/null | grep -qx "$cask"; then
+  if ! { got=$("$MT_BIN" list --cask -q 2>/dev/null) && grep -qx "$cask" <<<"$got"; }; then
     printf '  SKIP  [%s] %s not installed; pin round-trip needs a live cask\n' "$tag" "$cask"
     SKIP=$((SKIP + 1))
     SKIPS+=("$tag")
@@ -186,7 +186,7 @@ pin_cask_round_trip() {
 
   if ! run "$tag.pin" "$MT_BIN" pin "$cask"; then return; fi
 
-  if "$MT_BIN" list --pinned -q 2>/dev/null | grep -qx "$cask"; then
+  if { got=$("$MT_BIN" list --pinned -q 2>/dev/null) && grep -qx "$cask" <<<"$got"; }; then
     printf '  PASS  [%s.list] %s visible in mt list --pinned\n' "$tag" "$cask"
     PASS=$((PASS + 1))
   else
@@ -222,7 +222,7 @@ install_python_overflow_fallback() {
     run "$tag" "$MT_BIN" install python@3.14; then
     local libpath
     libpath=$(find "$long_prefix/Cellar/python@3.14" -name 'libpython3.14.dylib' 2>/dev/null | head -1)
-    if [[ -n "$libpath" ]] && otool -L "$libpath" 2>/dev/null | grep -q "$long_prefix"; then
+    if [[ -n "$libpath" ]] && grep -q "$long_prefix" < <(otool -L "$libpath" 2>/dev/null); then
       printf '  PASS  [%s.otool] long prefix in LC_LOAD_DYLIB\n' "$tag"
       PASS=$((PASS + 1))
     else
@@ -270,7 +270,7 @@ install_only_deps_wget() {
     return
   fi
 
-  if "$MT_BIN" list -q 2>/dev/null | grep -qx "$target"; then
+  if grep -qx "$target" < <("$MT_BIN" list -q 2>/dev/null); then
     printf '  FAIL  [%s.absent] %s leaked into mt list\n' "$tag" "$target"
     FAIL=$((FAIL + 1))
     FAILURES+=("$tag.absent")
@@ -279,7 +279,7 @@ install_only_deps_wget() {
     PASS=$((PASS + 1))
   fi
 
-  if "$MT_BIN" list -q 2>/dev/null | grep -qx "$sentinel_dep"; then
+  if { got=$("$MT_BIN" list -q 2>/dev/null) && grep -qx "$sentinel_dep" <<<"$got"; }; then
     printf '  PASS  [%s.dep] %s installed as indirect dep\n' "$tag" "$sentinel_dep"
     PASS=$((PASS + 1))
   else
@@ -293,7 +293,7 @@ install_only_deps_wget() {
   #   - retain items reachable through any direct keg's transitive graph
   #     (ca-certificates, retained via node → openssl@3)
   if run "$tag.purge" "$MT_BIN" purge --unused-deps --yes; then
-    if "$MT_BIN" list -q 2>/dev/null | grep -qx "$sentinel_dep"; then
+    if grep -qx "$sentinel_dep" < <("$MT_BIN" list -q 2>/dev/null); then
       printf '  FAIL  [%s.purge] %s survived purge --unused-deps\n' "$tag" "$sentinel_dep"
       FAIL=$((FAIL + 1))
       FAILURES+=("$tag.purge")
@@ -302,7 +302,7 @@ install_only_deps_wget() {
       PASS=$((PASS + 1))
     fi
 
-    if "$MT_BIN" list -q 2>/dev/null | grep -qx "$retained_dep"; then
+    if { got=$("$MT_BIN" list -q 2>/dev/null) && grep -qx "$retained_dep" <<<"$got"; }; then
       printf '  PASS  [%s.purge.retained] %s retained via transitive closure\n' "$tag" "$retained_dep"
       PASS=$((PASS + 1))
     else

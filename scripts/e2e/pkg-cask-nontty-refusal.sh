@@ -161,11 +161,11 @@ if "$PERL" -MIO::Pty -e 1 >/dev/null 2>&1 && "$PERL" -c "$PTY_DRIVER" >/dev/null
 send n\n
 quitwait 5' >/dev/null
   assert_no_sudo "confirm-decline"
-  tr -d '\r' <"$cap" | grep -qi 'not confirmed' || {
+  grep -qi 'not confirmed' < <(tr -d '\r' <"$cap") || {
     tr -d '\r' <"$cap" >&2
     fail "declining the PKG prompt did not abort at the gate"
   }
-  tr -d '\r' <"$cap" | grep -qi 'reinstall' && {
+  grep -qi 'reinstall' < <(tr -d '\r' <"$cap") && {
     tr -d '\r' <"$cap" >&2
     fail "declining the PKG prompt still proceeded to reinstall"
   }
@@ -179,7 +179,7 @@ quitwait 5' >/dev/null
 send y\n
 quitwait 10' >/dev/null
   assert_no_sudo "confirm-accept"
-  tr -d '\r' <"$cap" | grep -qi 'reinstall' || {
+  grep -qi 'reinstall' < <(tr -d '\r' <"$cap") || {
     tr -d '\r' <"$cap" >&2
     fail "accepting the PKG prompt did not proceed past the gate"
   }

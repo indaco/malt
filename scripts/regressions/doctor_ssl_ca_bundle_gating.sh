@@ -62,10 +62,10 @@ PFX=$(mktemp -d -t mt_doctor_ssl_none.XXXXXX)
 trap 'rm -rf "$PFX"' EXIT
 seed "$PFX" "" ""
 run_doctor "$PFX"
-if printf '%s' "$HUMAN" | grep -q 'SSL CA bundle'; then
+if grep -q 'SSL CA bundle' <<<"$HUMAN"; then
   fail 'uninstalled ca-certificates still drew an SSL row on stderr'
 fi
-if printf '%s' "$JSON" | grep -q '"id":"ssl_ca_bundle"'; then
+if grep -q '"id":"ssl_ca_bundle"' <<<"$JSON"; then
   fail 'uninstalled ca-certificates still emitted an ssl_ca_bundle json finding'
 fi
 rm -rf "$PFX"
@@ -75,9 +75,9 @@ PFX=$(mktemp -d -t mt_doctor_ssl_unlinked.XXXXXX)
 trap 'rm -rf "$PFX"' EXIT
 seed "$PFX" 1 ""
 run_doctor "$PFX"
-printf '%s' "$HUMAN" | grep -q "SSL CA bundle .* isn't linked" ||
+grep -q "SSL CA bundle .* isn't linked" <<<"$HUMAN" ||
   fail 'installed-but-unlinked bundle did not warn about the unlinked cert'
-printf '%s' "$JSON" | grep -q '"id":"ssl_ca_bundle","severity":"warn"' ||
+grep -q '"id":"ssl_ca_bundle","severity":"warn"' <<<"$JSON" ||
   fail 'installed-but-unlinked bundle did not serialize a warn json finding'
 rm -rf "$PFX"
 
@@ -86,12 +86,12 @@ PFX=$(mktemp -d -t mt_doctor_ssl_linked.XXXXXX)
 trap 'rm -rf "$PFX"' EXIT
 seed "$PFX" 1 1
 run_doctor "$PFX"
-printf '%s' "$HUMAN" | grep -q 'SSL CA bundle' ||
+grep -q 'SSL CA bundle' <<<"$HUMAN" ||
   fail 'a healthy bundle dropped its confirming SSL row'
-if printf '%s' "$HUMAN" | grep -q "isn't linked"; then
+if grep -q "isn't linked" <<<"$HUMAN"; then
   fail 'a healthy bundle still rendered the unlinked-cert warning'
 fi
-printf '%s' "$JSON" | grep -q '"id":"ssl_ca_bundle","severity":"ok"' ||
+grep -q '"id":"ssl_ca_bundle","severity":"ok"' <<<"$JSON" ||
   fail 'a healthy bundle did not serialize an ok json finding'
 rm -rf "$PFX"
 
@@ -100,10 +100,10 @@ PFX=$(mktemp -d -t mt_doctor_ssl_v4.XXXXXX)
 trap 'rm -rf "$PFX"' EXIT
 seed "$PFX" 1 1 openssl@4
 run_doctor "$PFX"
-if printf '%s' "$HUMAN" | grep -q "isn't linked"; then
+if grep -q "isn't linked" <<<"$HUMAN"; then
   fail 'a linked openssl@4 bundle still rendered the unlinked-cert warning'
 fi
-printf '%s' "$JSON" | grep -q '"id":"ssl_ca_bundle","severity":"ok"' ||
+grep -q '"id":"ssl_ca_bundle","severity":"ok"' <<<"$JSON" ||
   fail 'a linked openssl@4 bundle did not serialize an ok json finding'
 rm -rf "$PFX"
 

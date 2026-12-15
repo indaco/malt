@@ -52,7 +52,7 @@ send q
 quitwait 3.0
 ACT
 )
-echo "$out" | grep -q "EXIT_STATUS=0" || fail "mt tui did not exit 0 on q ($out)"
+grep -q "EXIT_STATUS=0" <<<"$out" || fail "mt tui did not exit 0 on q ($out)"
 
 # The real subcommand ran inline (its output landed in the captured stream).
 grep -qa "uninstalled" "$CAP" || fail "no 'uninstalled' output — mt uninstall was not delegated"

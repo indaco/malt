@@ -114,7 +114,7 @@ trap cleanup EXIT
 wait_for() {
   local re="$1" i
   for ((i = 0; i < 150; i++)); do
-    tmux capture-pane -p -t shot 2>/dev/null | grep -qE "$re" && return 0
+    grep -qE "$re" < <(tmux capture-pane -p -t shot 2>/dev/null) && return 0
     sleep 0.2
   done
   return 1

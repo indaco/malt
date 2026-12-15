@@ -90,7 +90,7 @@ for KEG in openssl@3 openssl@4; do
   pass "etc/$KEG/cert.pem reaches the ca-certificates bundle (sha256 match)"
 
   # The user-facing contract: shellenv hands this keg's bundle to the shell.
-  "$BIN" shellenv bash | grep -qF "export SSL_CERT_FILE=\"$OSSL_CERT\";" ||
+  { got=$("$BIN" shellenv bash) && grep -qF "export SSL_CERT_FILE=\"$OSSL_CERT\";" <<<"$got"; } ||
     fail "mt shellenv did not export SSL_CERT_FILE=$OSSL_CERT"
   pass "mt shellenv exports SSL_CERT_FILE → etc/$KEG/cert.pem"
 done

@@ -78,7 +78,7 @@ grep -q '"checks"' "$OUT" ||
 
 # ── 3. human path still renders rows on stderr ─────────────────────────
 human_err=$("$MALT_BIN" doctor 2>&1 1>/dev/null || true)
-printf '%s' "$human_err" | grep -q 'MALT_PREFIX' ||
+grep -q 'MALT_PREFIX' <<<"$human_err" ||
   fail 'human doctor stopped rendering check rows on stderr'
 
 printf 'PASS: doctor --json keeps stderr silent while preserving the exit code\n'

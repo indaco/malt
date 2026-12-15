@@ -92,10 +92,10 @@ PINS=(
 for name in "${PINS[@]}"; do
   grep -qF -- "test \"$name\"" "$T" || fail "missing pin test: $name"
 done
-awk '/pub fn reinstallFromHistory\(/,/^    }/' "$SRC" | grep -q 'binary_entries_override' ||
+grep -q 'binary_entries_override' < <(awk '/pub fn reinstallFromHistory\(/,/^    }/' "$SRC") ||
   fail "reinstallFromHistory no longer re-sources the binary stanzas"
 grep -qF "appdir_var = \"\$APPDIR/\"" "$SRC" || fail "the \$APPDIR source prefix is no longer named"
-awk '/fn resolveCaskBinaryPath\(/,/^    }/' "$SRC" | grep -q 'appdir_var' ||
+grep -q 'appdir_var' < <(awk '/fn resolveCaskBinaryPath\(/,/^    }/' "$SRC") ||
   fail "resolveCaskBinaryPath has no \$APPDIR arm"
 
 echo "PASS: a binary cask rolls back to a linked executable and app casks link their declared binaries"

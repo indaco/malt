@@ -87,7 +87,7 @@ if [[ "${MALT_LIVE_RPATH_CHECK:-0}" == "1" ]]; then
 
   # gh token dodges the anonymous GitHub API cap; harmless if gh is absent.
   MALT_GITHUB_TOKEN="$(gh auth token 2>/dev/null || true)" \
-  MALT_PREFIX="$live" "$MT" install fastfetch >/dev/null 2>&1 ||
+    MALT_PREFIX="$live" "$MT" install fastfetch >/dev/null 2>&1 ||
     {
       echo "FAIL: live install of fastfetch failed" >&2
       exit 1

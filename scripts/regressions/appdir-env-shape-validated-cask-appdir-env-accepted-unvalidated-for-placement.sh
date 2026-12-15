@@ -29,7 +29,7 @@ PINS=(
 for name in "${PINS[@]}"; do
   grep -qF -- "test \"$name\"" "$T" || fail "missing pin test: $name"
 done
-awk '/pub fn resolveAppDir\(/,/^}/' "$SRC" | grep -q 'validateShape' ||
+grep -q 'validateShape' < <(awk '/pub fn resolveAppDir\(/,/^}/' "$SRC") ||
   fail "resolveAppDir no longer shape-validates MALT_APPDIR"
 
 # 2. Behaviour: run the integration binary that carries the pins.

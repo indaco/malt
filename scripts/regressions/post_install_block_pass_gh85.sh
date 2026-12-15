@@ -68,7 +68,7 @@ pass "$TARGET install completed"
 
 # ── 4. Follow-up commands see the keg. ───────────────────────────────
 INFO_OUT=$("$BIN" info "$TARGET" 2>&1)
-echo "$INFO_OUT" | grep -q "Cellar/$TARGET/" ||
+grep -q "Cellar/$TARGET/" <<<"$INFO_OUT" ||
   fail "mt info $TARGET does not surface a Cellar path"
 pass "mt info $TARGET reports the installed keg"
 

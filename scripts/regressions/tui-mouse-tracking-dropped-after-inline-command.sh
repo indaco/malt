@@ -57,7 +57,7 @@ send q
 quitwait 3.0
 ACT
 )
-echo "$out" | grep -q "EXIT_STATUS=0" || fail "mt tui did not exit 0 on q ($out)"
+grep -q "EXIT_STATUS=0" <<<"$out" || fail "mt tui did not exit 0 on q ($out)"
 
 # Guard against a vacuous pass: the delegation must actually have happened, or
 # the counts below would prove nothing. A second alt-screen enter is the marker.

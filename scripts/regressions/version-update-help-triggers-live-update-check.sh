@@ -26,7 +26,7 @@ status=0
 for argv in "version update --help" "version --help" "version update -h"; do
   # shellcheck disable=SC2086 # intentional word splitting of the argv string
   out=$("$BIN" --offline $argv 2>&1) || true
-  if ! printf '%s' "$out" | grep -q "Usage: malt version"; then
+  if ! grep -q "Usage: malt version" <<<"$out"; then
     echo "FAIL: 'malt $argv' did not print the version help" >&2
     status=1
   fi

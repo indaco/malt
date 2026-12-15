@@ -79,7 +79,7 @@ if [ -x "$HOOK" ]; then
     ko "hook exited $rc on the success path"
   fi
 
-  if printf '%s' "$out" | grep -q '"success"[[:space:]]*:[[:space:]]*true'; then
+  if grep -q '"success"[[:space:]]*:[[:space:]]*true' <<<"$out"; then
     ok "hook prints success:true JSON"
   else
     ko "hook did not print success:true (got: $out)"
@@ -117,7 +117,7 @@ if [ -x "$HOOK" ]; then
     ko "hook exited 0 despite a failed generation"
   fi
 
-  if printf '%s' "$out" | grep -q '"success"[[:space:]]*:[[:space:]]*false'; then
+  if grep -q '"success"[[:space:]]*:[[:space:]]*false' <<<"$out"; then
     ok "hook prints success:false JSON on failure"
   else
     ko "hook did not print success:false (got: $out)"

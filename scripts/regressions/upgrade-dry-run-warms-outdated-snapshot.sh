@@ -90,7 +90,7 @@ seed_keg regfoo 1.0
 seed_formula_cache regfoo 2.0
 
 OUT=$("$BIN" upgrade --dry-run 2>&1 || true)
-echo "$OUT" | grep -q "would upgrade regfoo 1.0 -> 2.0" ||
+grep -q "would upgrade regfoo 1.0 -> 2.0" <<<"$OUT" ||
   fail "dry-run did not report the expected would-upgrade line; got:\n$OUT"
 [[ -f "$SNAP" ]] || fail "full dry-run wrote no outdated.json (warm dropped)"
 grep -q '"version":2' "$SNAP" || fail "warmed snapshot is not version 2; got: $(cat "$SNAP")"
@@ -101,7 +101,7 @@ pass "full dry-run warms a version-2 snapshot matching the would-upgrade set"
 
 # --- 2. A subsequent `mt outdated --json` serves the warmed snapshot ---
 JSON=$("$BIN" outdated --json 2>/dev/null || true)
-echo "$JSON" | grep -q 'regfoo' ||
+grep -q 'regfoo' <<<"$JSON" ||
   fail "mt outdated --json did not serve the warmed snapshot; got: $JSON"
 pass "mt outdated --json serves the warmed snapshot"
 
@@ -137,7 +137,7 @@ seed_keg regrev 1.2.3 2
 seed_formula_cache regrev 1.2.3 1
 
 OUT=$("$BIN" upgrade --dry-run 2>&1 || true)
-echo "$OUT" | grep -q "would upgrade regrev 1.2.3_2 -> 1.2.3_1" ||
+grep -q "would upgrade regrev 1.2.3_2 -> 1.2.3_1" <<<"$OUT" ||
   fail "dry-run hid the installed revision (a downgrade rendered as an upgrade); got:\n$OUT"
 pass "would-upgrade line qualifies the installed version with its revision"
 

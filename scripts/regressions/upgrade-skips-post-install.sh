@@ -72,7 +72,7 @@ OUT=$("$BIN" upgrade "$SEED" 2>&1) || {
   printf '%s\n' "$OUT" >&2
   fail "upgrade failed"
 }
-printf '%s\n' "$OUT" | grep -q "post_install" ||
+grep -q "post_install" <<<"$OUT" ||
   fail "upgrade swapped the keg without any post_install routing output"
 [[ -d "$PREFIX/etc/service" ]] ||
   fail "post-install artifact missing after upgrade — the step never ran"

@@ -45,7 +45,7 @@ done
 # The refusal must name the cause, not leak an error tag.
 printf '{"name": "../../escape", "version": 1, "formulas": []}\n' >"$TMP/wd/Maltfile.json"
 msg=$(cd "$TMP/wd" && MALT_PREFIX="$TMP/px" "$MT" bundle install Maltfile.json 2>&1 || true)
-if ! printf '%s' "$msg" | grep -Fq 'bundle name is not a valid path component'; then
+if ! grep -Fq 'bundle name is not a valid path component' <<<"$msg"; then
   echo "FAIL: refusal did not explain why the bundle name was rejected" >&2
   fail=1
 fi

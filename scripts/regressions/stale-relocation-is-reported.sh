@@ -57,7 +57,7 @@ json() { "$BIN" doctor --json 2>/dev/null || true; }
 
 # ── 1. current stamp → silent ────────────────────────────────────────
 printf '%s\n' "$CUR" >"$KEG/$MARKER"
-if row | grep -q 'Relocation freshness .*older malt'; then
+if grep -q 'Relocation freshness .*older malt' < <(row); then
   fail "a keg stamped with the current version was still reported"
 fi
 pass "a keg relocated by the current logic is silent"
@@ -65,11 +65,11 @@ pass "a keg relocated by the current logic is silent"
 # ── 2. older stamp → reported by name ────────────────────────────────
 printf '%s\n' "$((CUR - 1))" >"$KEG/$MARKER"
 HUMAN=$(row)
-printf '%s' "$HUMAN" | grep -q 'Relocation freshness .*older malt' ||
+grep -q 'Relocation freshness .*older malt' <<<"$HUMAN" ||
   fail "a keg stamped with an older version drew no warning"
-printf '%s' "$HUMAN" | grep -q 'probe 1.0' ||
+grep -q 'probe 1.0' <<<"$HUMAN" ||
   fail "the relocation-freshness row did not name the affected keg"
-json | grep -q '"id":"relocation_freshness","severity":"warn"' ||
+grep -q '"id":"relocation_freshness","severity":"warn"' < <(json) ||
   fail "doctor --json did not serialize a warn finding for relocation_freshness"
 pass "a keg relocated by older logic is reported by name"
 
@@ -78,7 +78,7 @@ pass "a keg relocated by older logic is reported by name"
 # leave them behind. Stamping that positively keeps them out of the row
 # instead of relying on the absent-stamp case below.
 printf 'n/a\n' >"$KEG/$MARKER"
-if row | grep -q 'Relocation freshness .*older malt'; then
+if grep -q 'Relocation freshness .*older malt' < <(row); then
   fail "a keg marked as never-relocated was reported as stale"
 fi
 pass "a keg relocation never applied to is silent"
@@ -87,7 +87,7 @@ pass "a keg relocation never applied to is silent"
 # Every keg installed before this shipped is unstamped. Reporting them would
 # recommend reinstalling the whole prefix on the strength of a guess.
 rm -f "$KEG/$MARKER"
-if row | grep -q 'Relocation freshness .*older malt'; then
+if grep -q 'Relocation freshness .*older malt' < <(row); then
   fail "an unstamped keg was reported as stale"
 fi
 pass "a keg predating the stamp is silent"

@@ -60,7 +60,7 @@ done
 pass "install succeeded"
 
 for f in $SLOTS; do
-  readlink "$MALT_PREFIX/$f" | grep -q 'Cellar/openssl@4/' ||
+  grep -q 'Cellar/openssl@4/' < <(readlink "$MALT_PREFIX/$f") ||
     fail "$f not taken over by openssl@4"
 done
 pass "slots point into openssl@4"

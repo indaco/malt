@@ -206,10 +206,10 @@ bad_count=0
 first_bad=""
 
 while IFS= read -r -d '' f; do
-  if ! file "$f" 2>/dev/null | grep -q 'Mach-O'; then
+  if ! grep -q 'Mach-O' < <(file "$f" 2>/dev/null); then
     continue
   fi
-  if otool -l "$f" 2>/dev/null | grep -q '@@HOMEBREW_'; then
+  if grep -q '@@HOMEBREW_' < <(otool -l "$f" 2>/dev/null); then
     bad_count=$((bad_count + 1))
     [ -z "$first_bad" ] && first_bad="$f"
   fi

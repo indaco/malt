@@ -58,11 +58,11 @@ mkdir -p "$PFX/db" "$PFX/store/$SHA"
 
 out1=$("$MALT_BIN" doctor </dev/null 2>&1 || true)
 
-if printf '%s' "$out1" | grep -qF "$REMEDIATION"; then
+if grep -qF "$REMEDIATION" <<<"$out1"; then
   # Doctor routed the no-row entry to purge. Take it at its word.
   "$MALT_BIN" purge --store-orphans </dev/null >/dev/null 2>&1 || true
   out2=$("$MALT_BIN" doctor </dev/null 2>&1 || true)
-  if printf '%s' "$out2" | grep -qF "$REMEDIATION" && [[ -d "$PFX/store/$SHA" ]]; then
+  if grep -qF "$REMEDIATION" <<<"$out2" && [[ -d "$PFX/store/$SHA" ]]; then
     fail "doctor recommends 'purge --store-orphans' for a no-row entry that command cannot remove"
   fi
 fi

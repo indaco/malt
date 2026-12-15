@@ -105,7 +105,7 @@ jq -e ".generated_at_ms == $G" "$SNAP" >/dev/null || fail "uninstall re-stamped 
 pass "uninstall drops only its own entry and keeps the lease"
 
 # (3) reader agreement: the CLI must not list wget either.
-"$BIN" outdated 2>/dev/null | grep -q wget && fail "mt outdated lists an uninstalled keg"
+grep -q wget < <("$BIN" outdated 2>/dev/null) && fail "mt outdated lists an uninstalled keg"
 pass "mt outdated agrees with the reconciled file"
 
 echo "uninstall reconciles the outdated snapshot: OK"

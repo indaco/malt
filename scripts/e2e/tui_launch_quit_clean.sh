@@ -52,7 +52,7 @@ quitwait 1.5
 ACT
 )
 
-echo "$out" | grep -q "EXIT_STATUS=0" || fail "mt tui did not exit 0 on q ($out)"
+grep -q "EXIT_STATUS=0" <<<"$out" || fail "mt tui did not exit 0 on q ($out)"
 
 # The tab bar renders (its 'Installed' label is always present) and, once the
 # Installed tab is entered during the cycle, a seeded row appears.
@@ -94,7 +94,7 @@ send \x03
 quitwait 1.5
 ACT
 )
-echo "$outc" | grep -q "EXIT_STATUS=0" || fail "Ctrl-C did not quit mt tui cleanly ($outc)"
+grep -q "EXIT_STATUS=0" <<<"$outc" || fail "Ctrl-C did not quit mt tui cleanly ($outc)"
 [[ "$(count "$CAPC" $'\x1b[?1049l')" -ge 1 ]] || fail "Ctrl-C left the alt-screen active (terminal not restored)"
 [[ "$(count "$CAPC" $'\x1b[?25h')" -ge 1 ]] || fail "Ctrl-C did not restore the cursor"
 

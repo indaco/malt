@@ -52,7 +52,7 @@ quitwait 1.5
 ACT
 )
 
-echo "$out" | grep -q "EXIT_STATUS=0" || fail "mt tui did not launch+quit 0 on a fresh prefix ($out)"
+grep -q "EXIT_STATUS=0" <<<"$out" || fail "mt tui did not launch+quit 0 on a fresh prefix ($out)"
 
 # The boot/lazy loads must not have crashed: no error backtrace in the stream.
 grep -qa "EmptyOutput" "$CAP" && fail "EmptyOutput leaked into the frame — the fresh-prefix load still crashes"

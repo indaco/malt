@@ -79,7 +79,7 @@ code=$?
 set -e
 [[ "$code" -ne 0 ]] ||
   fail 'unknown --fix id exited zero (expected a non-zero usage error)'
-printf '%s' "$out" | grep -q "unknown --fix id 'not_a_real_id'" ||
+grep -q "unknown --fix id 'not_a_real_id'" <<<"$out" ||
   fail 'unknown --fix id did not surface a clear error naming the id'
 [[ -f "$PFX/db/malt.lock" ]] ||
   fail 'unknown --fix id removed the stale lock (must mutate nothing)'
@@ -93,7 +93,7 @@ export MALT_PREFIX="$PFX"
 seed_prefix "$PFX"
 
 out=$("$MALT_BIN" doctor --fix stale_lock --dry-run 2>&1 || true)
-printf '%s' "$out" | grep -qi 'would clear stale lock file' ||
+grep -qi 'would clear stale lock file' <<<"$out" ||
   fail '--fix stale_lock --dry-run did not print the planned action'
 [[ -f "$PFX/db/malt.lock" ]] ||
   fail '--fix stale_lock --dry-run removed the lock (dry-run must mutate nothing)'

@@ -122,7 +122,7 @@ ZIG
 
 if OUT=$(cd "$ROOT" && MALT_COSIGN_PIN_TMP="$TMP" zig test -lc -OReleaseSafe "$HARNESS" 2>&1); then
   echo "PASS: the cosign spawn is pinned to the vetted resolution"
-elif printf '%s' "$OUT" | grep -q 'UnvettedCosignRan'; then
+elif grep -q 'UnvettedCosignRan' <<<"$OUT"; then
   echo "FAIL: the guard vetted a PATH entry the spawn did not run; a prefix-resident cosign rubber-stamped the update" >&2
   exit 1
 else

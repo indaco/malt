@@ -109,11 +109,11 @@ pass "stale kegs row dropped"
 
 # ── 4. Doctor must be clean ──────────────────────────────────────────
 DOCTOR_OUT=$("$BIN" doctor --verbose 2>&1 || true)
-if echo "$DOCTOR_OUT" | grep -qE "keg\(s\) in DB but missing on disk"; then
+if grep -qE "keg\(s\) in DB but missing on disk" <<<"$DOCTOR_OUT"; then
   echo "$DOCTOR_OUT" >&2
   fail "doctor reports Missing kegs after tap-path force-sweep"
 fi
-if echo "$DOCTOR_OUT" | grep -qE "package\(s\) ship file\(s\) with unpatched @@HOMEBREW"; then
+if grep -qE "package\(s\) ship file\(s\) with unpatched @@HOMEBREW" <<<"$DOCTOR_OUT"; then
   echo "$DOCTOR_OUT" >&2
   fail "doctor reports relocation placeholders after tap-path force-sweep"
 fi
