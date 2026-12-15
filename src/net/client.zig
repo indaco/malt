@@ -1220,13 +1220,19 @@ pub const HttpClient = struct {
             wake.deinit();
             retireIfFired(req, &fired);
         }
-        _ = body_reader.streamRemaining(&counting.writer) catch |e| switch (e) {
-            error.WriteFailed => {
+        // The plain-socket reader needs a buffered writer. `counting` has
+        // none, so read through the reader's buffer.
+        while (true) {
+            const chunk = body_reader.peekGreedy(1) catch |e| switch (e) {
+                error.EndOfStream => break,
+                error.ReadFailed => return error.ReadFailed,
+            };
+            counting.writer.writeAll(chunk) catch {
                 if (counting.limit_exceeded) return error.ResponseTooLarge;
                 return error.ReadFailed;
-            },
-            error.ReadFailed => return error.ReadFailed,
-        };
+            };
+            body_reader.toss(chunk.len);
+        }
 
         if (counting.limit_exceeded) return error.ResponseTooLarge;
     }
@@ -3582,4 +3588,225 @@ test "non-transient error status keeps its keep-alive connection pooled" {
 
     try std.testing.expectEqual(@as(u16, 404), try result);
     try std.testing.expectEqual(@as(usize, 1), peer.accepts);
+}
+
+// Sends the head, waits, then sends the body. `std.http.Server` flushes both
+// together, so it cannot leave the body on the wire.
+const LatePeer = struct {
+    io: std.Io,
+    listener: *std.Io.net.Server,
+    status_line: []const u8 = "200 OK",
+    body: []const u8,
+    /// Bytes per write; each piece is flushed alone.
+    piece: usize = 0,
+    chunked: bool = false,
+    /// Value of the `content-encoding` header, when set.
+    encoding: ?[]const u8 = null,
+    /// Closes a chunked body without the final chunk.
+    truncate: bool = false,
+
+    fn pause(self: *LatePeer, ms: u64) void {
+        std.Io.sleep(self.io, std.Io.Duration.fromNanoseconds(@intCast(ms * std.time.ns_per_ms)), .awake) catch {};
+    }
+
+    fn serve(self: *LatePeer) void {
+        const stream = self.listener.accept(self.io) catch return;
+        defer stream.close(self.io);
+        var rbuf: [4 * 1024]u8 = undefined;
+        var wbuf: [4 * 1024]u8 = undefined;
+        var reader = stream.reader(self.io, &rbuf);
+        var writer = stream.writer(self.io, &wbuf);
+        var srv = std.http.Server.init(&reader.interface, &writer.interface);
+        _ = srv.receiveHead() catch return;
+        const w = &writer.interface;
+        w.print("HTTP/1.1 {s}\r\n", .{self.status_line}) catch return;
+        if (self.encoding) |enc| w.print("content-encoding: {s}\r\n", .{enc}) catch return;
+        if (self.chunked)
+            w.writeAll("transfer-encoding: chunked\r\n\r\n") catch return
+        else
+            w.print("content-length: {d}\r\n\r\n", .{self.body.len}) catch return;
+        w.flush() catch return;
+        self.pause(50);
+
+        const step = if (self.piece == 0) self.body.len else self.piece;
+        var off: usize = 0;
+        while (off < self.body.len) {
+            const part = self.body[off..@min(off + step, self.body.len)];
+            if (self.chunked) w.print("{x}\r\n", .{part.len}) catch return;
+            w.writeAll(part) catch return;
+            if (self.chunked) w.writeAll("\r\n") catch return;
+            w.flush() catch return;
+            off += part.len;
+            if (self.piece != 0) self.pause(1);
+        }
+        if (self.chunked and !self.truncate) w.writeAll("0\r\n\r\n") catch return;
+        w.flush() catch return;
+        if (self.truncate) return;
+        // Keep the socket open until the client has read the body.
+        _ = reader.interface.peekByte() catch {};
+    }
+
+    // Frees `serve` when the client never connected, so `join` cannot hang.
+    fn knock(self: *LatePeer) void {
+        const stream = self.listener.socket.address.connect(self.io, .{ .mode = .stream }) catch return;
+        stream.close(self.io);
+    }
+};
+
+fn patternBody(allocator: std.mem.Allocator, len: usize) ![]u8 {
+    const buf = try allocator.alloc(u8, len);
+    for (buf, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+    return buf;
+}
+
+const LateResult = struct {
+    status: u16,
+    body: []u8,
+    last_progress: u64,
+};
+
+const ProgressSpy = struct {
+    last: u64 = 0,
+
+    fn report(ctx: *anyopaque, so_far: u64, _: ?u64) void {
+        const self: *ProgressSpy = @ptrCast(@alignCast(ctx));
+        self.last = so_far;
+    }
+};
+
+// One buffered GET against a LatePeer under `cap`; the caller frees `body`.
+fn lateGet(peer_cfg: LatePeer, cap: usize) GetError!LateResult {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", 0) catch unreachable;
+    var listener = addr.listen(io, .{ .reuse_address = true }) catch unreachable;
+    defer listener.deinit(io);
+    var peer = peer_cfg;
+    peer.io = io;
+    peer.listener = &listener;
+    const t = std.Thread.spawn(.{}, LatePeer.serve, .{&peer}) catch unreachable;
+
+    var url_buf: [64]u8 = undefined;
+    const url = poolTestUrl(&url_buf, &listener, "/late") catch unreachable;
+
+    var inner: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    var http = HttpClient.initWith(&inner, io, std.process.Environ.empty, std.testing.allocator);
+    http.retry_backoff_ms = &.{};
+    var spy = ProgressSpy{};
+    const progress = ProgressCallback{ .context = &spy, .func = ProgressSpy.report };
+
+    const result = http.doGetWithRetry(url, &.{}, cap, progress);
+    http.deinit();
+    peer.knock();
+    t.join();
+
+    var resp = try result;
+    defer resp.deinit();
+    return .{
+        .status = resp.status,
+        .body = try std.testing.allocator.dupe(u8, resp.body),
+        .last_progress = spy.last,
+    };
+}
+
+test "plain http body that arrives after the head is delivered intact" {
+    const body = try patternBody(std.testing.allocator, 100_000);
+    defer std.testing.allocator.free(body);
+    const got = try lateGet(.{ .io = undefined, .listener = undefined, .body = body }, 1 << 20);
+    defer std.testing.allocator.free(got.body);
+    try std.testing.expectEqual(@as(u16, 200), got.status);
+    try std.testing.expectEqualSlices(u8, body, got.body);
+}
+
+test "plain http body that arrives in one-byte pieces is delivered intact" {
+    const body = try patternBody(std.testing.allocator, 64);
+    defer std.testing.allocator.free(body);
+    const got = try lateGet(.{ .io = undefined, .listener = undefined, .body = body, .piece = 1 }, 1 << 20);
+    defer std.testing.allocator.free(got.body);
+    try std.testing.expectEqualSlices(u8, body, got.body);
+}
+
+test "plain http chunked body larger than the reader buffer is delivered intact" {
+    const body = try patternBody(std.testing.allocator, 100_000);
+    defer std.testing.allocator.free(body);
+    const got = try lateGet(.{ .io = undefined, .listener = undefined, .body = body, .piece = 9000, .chunked = true }, 1 << 20);
+    defer std.testing.allocator.free(got.body);
+    try std.testing.expectEqualSlices(u8, body, got.body);
+}
+
+test "plain http late body ending exactly at the cap is accepted" {
+    const body = try patternBody(std.testing.allocator, 50_000);
+    defer std.testing.allocator.free(body);
+    const got = try lateGet(.{ .io = undefined, .listener = undefined, .body = body }, body.len);
+    defer std.testing.allocator.free(got.body);
+    try std.testing.expectEqualSlices(u8, body, got.body);
+}
+
+test "plain http late body one byte over the cap is refused" {
+    const body = try patternBody(std.testing.allocator, 50_000);
+    defer std.testing.allocator.free(body);
+    try std.testing.expectError(
+        error.ResponseTooLarge,
+        lateGet(.{ .io = undefined, .listener = undefined, .body = body }, body.len - 1),
+    );
+}
+
+test "plain http late body reports progress up to the full length" {
+    const body = try patternBody(std.testing.allocator, 100_000);
+    defer std.testing.allocator.free(body);
+    const got = try lateGet(.{ .io = undefined, .listener = undefined, .body = body }, 1 << 20);
+    defer std.testing.allocator.free(got.body);
+    try std.testing.expectEqual(@as(u64, body.len), got.last_progress);
+}
+
+test "plain http late body on a non-200 status is drained and the status returned" {
+    const body = try patternBody(std.testing.allocator, 100);
+    defer std.testing.allocator.free(body);
+    const got = try lateGet(.{ .io = undefined, .listener = undefined, .status_line = "404 Not Found", .body = body }, 1 << 20);
+    defer std.testing.allocator.free(got.body);
+    try std.testing.expectEqual(@as(u16, 404), got.status);
+}
+
+test "plain http empty body after the head ends cleanly with no bytes" {
+    const got = try lateGet(.{ .io = undefined, .listener = undefined, .body = "" }, 1 << 20);
+    defer std.testing.allocator.free(got.body);
+    try std.testing.expectEqual(@as(u16, 200), got.status);
+    try std.testing.expectEqual(@as(usize, 0), got.body.len);
+}
+
+// Stored-block gzip: no compressor needed, and the reader still takes the
+// decompressing path.
+fn gzipStored(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    std.debug.assert(raw.len <= std.math.maxInt(u16));
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll(&.{ 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff });
+    const n: u16 = @intCast(raw.len);
+    try w.writeAll(&.{ 1, @truncate(n), @truncate(n >> 8), @truncate(~n), @truncate(~n >> 8) });
+    try w.writeAll(raw);
+    try w.writeInt(u32, std.hash.Crc32.hash(raw), .little);
+    try w.writeInt(u32, @intCast(raw.len), .little);
+    return out.toOwnedSlice();
+}
+
+test "plain http gzip body that arrives after the head is decompressed intact" {
+    const raw = try patternBody(std.testing.allocator, 30_000);
+    defer std.testing.allocator.free(raw);
+    const wire = try gzipStored(std.testing.allocator, raw);
+    defer std.testing.allocator.free(wire);
+    const got = try lateGet(.{ .io = undefined, .listener = undefined, .body = wire, .encoding = "gzip" }, 1 << 20);
+    defer std.testing.allocator.free(got.body);
+    try std.testing.expectEqualSlices(u8, raw, got.body);
+}
+
+test "plain http chunked body cut off before the final chunk is a read failure" {
+    const body = try patternBody(std.testing.allocator, 20_000);
+    defer std.testing.allocator.free(body);
+    try std.testing.expectError(
+        error.ReadFailed,
+        lateGet(.{ .io = undefined, .listener = undefined, .body = body, .piece = 5000, .chunked = true, .truncate = true }, 1 << 20),
+    );
 }
