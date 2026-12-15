@@ -41,6 +41,9 @@ pub const GetError = error{
     /// The peer accepted the connection and then said nothing for the whole
     /// head budget. Silence that long is a diagnosis, not a blip.
     HeadTimeout,
+    /// The watchdog cut a body that had started: a stall, not a peer fault.
+    /// Terminal for the same reason as `HeadTimeout`.
+    BodyTimeout,
     Canceled,
     OutOfMemory,
 };
@@ -1188,7 +1191,8 @@ pub const HttpClient = struct {
             std.process.Environ.getPosix(self.environ, "MALT_HTTP_IDLE_TIMEOUT_SECS"),
         );
         const sock_fd = try dupRequestSocket(req);
-        // Local to this hop: the caller's retry classification must not see it.
+        // Local to this hop: it is read below, after the socket is cut, to
+        // tell the watchdog's cut from the peer's.
         var fired = std.atomic.Value(bool).init(false);
         var wake = Wake.init() catch {
             _ = std.c.close(sock_fd);
@@ -1238,13 +1242,17 @@ pub const HttpClient = struct {
         };
     }
 
-    /// The error for a body that did not arrive whole. A cut the user asked
-    /// for is `Canceled`, which no retry policy re-dials.
+    /// The error for a body that did not arrive whole. Only a cut by the peer
+    /// is a fault a second walk may clear; the watchdog's cut is terminal, and
+    /// the user's is `Canceled`.
     fn bodyFault(
         cancel: ?*const fn () bool,
         fired: *const std.atomic.Value(bool),
-    ) error{ Canceled, ReadFailed } {
-        if (fired.load(.acquire)) if (cancel) |cancelled| if (cancelled()) return error.Canceled;
+    ) error{ Canceled, BodyTimeout, ReadFailed } {
+        if (fired.load(.acquire)) {
+            if (cancel) |cancelled| if (cancelled()) return error.Canceled;
+            return error.BodyTimeout;
+        }
         return error.ReadFailed;
     }
 
@@ -1278,6 +1286,8 @@ pub const HttpClient = struct {
         /// A peer that went silent for the whole budget has answered; re-dialling
         /// it three more times only lengthens the wait under `db/malt.lock`.
         HeadTimeout,
+        /// A stalled body would stall again, from byte 0, under the lock.
+        BodyTimeout,
         /// The user's answer, not a fault to sleep off.
         Canceled,
     };
@@ -1802,9 +1812,8 @@ pub const HttpClient = struct {
     /// itself once it has joined this thread. Do not restore the write.
     ///
     /// `fired` reports back that this thread, not the peer, ended the transfer.
-    /// The head path hands in the caller's flag because retry classification
-    /// turns on it; the body path keeps its own, which never reaches that
-    /// decision. Either way the owner reads it only after joining.
+    /// The head path hands in the caller's flag. The body path keeps its own
+    /// and reads it when the read fails, which is ordered after the store.
     fn watchdogFn(
         io: std.Io,
         wake_fd: std.posix.fd_t,
@@ -2214,6 +2223,7 @@ test "a collapsed redirect tag is still retriable exactly as before" {
     try std.testing.expect(!HttpClient.isRetriableWalkError(error.TlsDowngradeRefused));
     try std.testing.expect(!HttpClient.isRetriableWalkError(error.TooManyHttpRedirects));
     try std.testing.expect(!HttpClient.isRetriableWalkError(error.HttpRedirectInvalid));
+    try std.testing.expect(!HttpClient.isRetriableWalkError(error.BodyTimeout));
     try std.testing.expect(!HttpClient.isRetriableWalkError(error.OutOfMemory));
     // ...while a transport failure still earns a second walk.
     try std.testing.expect(HttpClient.isRetriableWalkError(error.RequestFailed));
@@ -3622,12 +3632,20 @@ const LatePeer = struct {
     close_delimited: bool = false,
     /// Sends only half the body, then goes silent until the client leaves.
     stall: bool = false,
+    /// Serves two connections: a body cut short, then the whole body.
+    short_then_whole: bool = false,
 
     fn pause(self: *LatePeer, ms: u64) void {
         std.Io.sleep(self.io, std.Io.Duration.fromNanoseconds(@intCast(ms * std.time.ns_per_ms)), .awake) catch {};
     }
 
     fn serve(self: *LatePeer) void {
+        if (!self.short_then_whole) return self.serveOne(self.declared_extra, self.truncate);
+        self.serveOne(1, true);
+        self.serveOne(0, false);
+    }
+
+    fn serveOne(self: *LatePeer, declared_extra: usize, truncate: bool) void {
         const stream = self.listener.accept(self.io) catch return;
         defer stream.close(self.io);
         var rbuf: [4 * 1024]u8 = undefined;
@@ -3644,7 +3662,7 @@ const LatePeer = struct {
         else if (self.close_delimited)
             w.writeAll("connection: close\r\n\r\n") catch return
         else
-            w.print("content-length: {d}\r\n\r\n", .{self.body.len + self.declared_extra}) catch return;
+            w.print("content-length: {d}\r\n\r\n", .{self.body.len + declared_extra}) catch return;
         w.flush() catch return;
         self.pause(50);
 
@@ -3660,9 +3678,9 @@ const LatePeer = struct {
             off += part.len;
             if (self.piece != 0) self.pause(1);
         }
-        if (self.chunked and !self.truncate) w.writeAll("0\r\n\r\n") catch return;
+        if (self.chunked and !truncate) w.writeAll("0\r\n\r\n") catch return;
         w.flush() catch return;
-        if (self.truncate) return;
+        if (truncate) return;
         // Keep the socket open until the client has read the body.
         _ = reader.interface.peekByte() catch {};
     }
@@ -3703,6 +3721,9 @@ const LateOpts = struct {
     cancel: ?*const fn () bool = null,
     /// Total deadline of the body read; the watchdog ticks at a quarter of it.
     timeout_ns: ?u64 = null,
+    /// A non-empty retry schedule, with a head deadline short enough that a
+    /// wrongly retried stall fails fast.
+    retry: bool = false,
 };
 
 // One buffered GET against a LatePeer under `cap`; the caller frees `body`.
@@ -3725,6 +3746,10 @@ fn lateGetWith(peer_cfg: LatePeer, cap: usize, opts: LateOpts) GetError!LateResu
     var inner: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
     var http = HttpClient.initWith(&inner, io, std.process.Environ.empty, std.testing.allocator);
     http.retry_backoff_ms = &.{};
+    if (opts.retry) {
+        http.retry_backoff_ms = &.{1};
+        http.head_timeout_ns = 500 * std.time.ns_per_ms;
+    }
     if (opts.cancel) |c| http.cancel = c;
     if (opts.timeout_ns) |ns| http.timeout_ns = ns;
     var spy = ProgressSpy{};
@@ -3883,7 +3908,7 @@ test "plain http body stalled mid-body and cancelled reports the cancel, not a s
         lateGetWith(
             .{ .io = undefined, .listener = undefined, .body = body, .stall = true },
             1 << 20,
-            .{ .cancel = &AlwaysCancel.cancel },
+            .{ .cancel = &AlwaysCancel.cancel, .timeout_ns = 400 * std.time.ns_per_ms },
         ),
     );
 }
@@ -3896,16 +3921,16 @@ test "plain http close-delimited body stalled and cancelled reports the cancel" 
         lateGetWith(
             .{ .io = undefined, .listener = undefined, .body = body, .close_delimited = true, .stall = true },
             1 << 20,
-            .{ .cancel = &AlwaysCancel.cancel },
+            .{ .cancel = &AlwaysCancel.cancel, .timeout_ns = 400 * std.time.ns_per_ms },
         ),
     );
 }
 
-test "plain http body stalled past the total deadline is a read failure, not a short 200" {
+test "plain http body stalled past the total deadline is terminal, not a short 200" {
     const body = try patternBody(std.testing.allocator, 20_000);
     defer std.testing.allocator.free(body);
     try std.testing.expectError(
-        error.ReadFailed,
+        error.BodyTimeout,
         lateGetWith(
             .{ .io = undefined, .listener = undefined, .body = body, .stall = true },
             1 << 20,
@@ -3914,15 +3939,42 @@ test "plain http body stalled past the total deadline is a read failure, not a s
     );
 }
 
-test "plain http close-delimited body stalled past the total deadline is a read failure" {
+test "plain http close-delimited body stalled past the total deadline is terminal" {
     const body = try patternBody(std.testing.allocator, 20_000);
     defer std.testing.allocator.free(body);
     try std.testing.expectError(
-        error.ReadFailed,
+        error.BodyTimeout,
         lateGetWith(
             .{ .io = undefined, .listener = undefined, .body = body, .close_delimited = true, .stall = true },
             1 << 20,
             .{ .timeout_ns = 400 * std.time.ns_per_ms },
         ),
     );
+}
+
+// The peer serves one connection, so a retry would wait for a head that never
+// comes and fail as `HeadTimeout`, not as `BodyTimeout`.
+test "plain http stalled body is not downloaded again from byte 0" {
+    const body = try patternBody(std.testing.allocator, 20_000);
+    defer std.testing.allocator.free(body);
+    try std.testing.expectError(
+        error.BodyTimeout,
+        lateGetWith(
+            .{ .io = undefined, .listener = undefined, .body = body, .stall = true },
+            1 << 20,
+            .{ .timeout_ns = 400 * std.time.ns_per_ms, .retry = true },
+        ),
+    );
+}
+
+test "plain http body cut short by the peer is downloaded again and arrives whole" {
+    const body = try patternBody(std.testing.allocator, 20_000);
+    defer std.testing.allocator.free(body);
+    const got = try lateGetWith(
+        .{ .io = undefined, .listener = undefined, .body = body, .short_then_whole = true },
+        1 << 20,
+        .{ .retry = true },
+    );
+    defer std.testing.allocator.free(got.body);
+    try std.testing.expectEqualSlices(u8, body, got.body);
 }

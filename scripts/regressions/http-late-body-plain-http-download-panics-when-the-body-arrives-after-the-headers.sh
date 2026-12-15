@@ -22,6 +22,11 @@ fail() {
   printf 'FAIL: %s\n' "$*" >&2
   exit 1
 }
+# The hermetic CI job runs no build step, and `zig build test-bin` installs
+# no binary.
+if [[ -z "${MALT_BIN:-}" ]]; then
+  (cd "$ROOT" && zig build >/dev/null 2>&1) || fail "could not build malt"
+fi
 [[ -x "$BIN" ]] || fail "malt binary not found at $BIN - run \"zig build\" first."
 command -v python3 >/dev/null || fail "python3 not on PATH"
 
@@ -68,7 +73,7 @@ for size in 100 5000000; do
 
   rc=0
   # A proxy variable would route the loopback fetch away from the peer.
-  env -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+  env -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY -u all_proxy -u ALL_PROXY -u MALT_OFFLINE \
     MALT_PREFIX="$P" MALT_CACHE="$P/cache" NO_COLOR=1 \
     timeout 25 "$BIN" install --cask --download-only t >"$P/out" 2>&1 || rc=$?
   case $rc in
