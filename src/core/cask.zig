@@ -4478,6 +4478,13 @@ test "maskEmbeddedLicense leaves a file that is no disk image alone" {
     try std.testing.expectEqualStrings(license_key, &buf);
 }
 
+test "maskEmbeddedLicense fails on a missing image instead of passing it on" {
+    // A swallowed error here would attach the unmasked image and hang on the prompt.
+    var path_buf: [128]u8 = undefined;
+    const path = try licenseTestPath(&path_buf);
+    try std.testing.expectError(error.FileNotFound, maskEmbeddedLicense(std.testing.io, path));
+}
+
 test "copyWithoutLicense masks a read-only copy and keeps the source" {
     // The cache can hold an image with no write bit; the private copy must
     // still take the mask.
