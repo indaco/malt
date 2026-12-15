@@ -364,4 +364,6 @@ test "cloneFile falls back to a copy on a non-APFS volume" {
     test_io.deleteTreeAbsolute(std.Options.debug_io, dst) catch {};
     defer test_io.deleteTreeAbsolute(std.Options.debug_io, dst) catch {};
     try clonefile.cloneFile(std.Options.debug_io, src, dst);
+    // The copy path must refuse a planted destination like the clone path does.
+    try testing.expectError(error.AlreadyExists, clonefile.cloneFile(std.Options.debug_io, src, dst));
 }

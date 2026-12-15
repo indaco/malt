@@ -2068,10 +2068,10 @@ test "an upgrade to a licensed image says so, and clears what a killed run left"
     // A run killed between its attach and its teardown leaves the copy, and
     // the image stays attached from it.
     const stale_mount = fx.p("tmp/cask_mount_box_0");
-    const stale_raw = fx.p("tmp/cask_convert_box_0");
+    const stale_copy = fx.p("tmp/cask_convert_box_0");
     try test_io.cwd().createDirPath(io, stale_mount);
-    try test_io.cwd().createDirPath(io, stale_raw);
-    const stale_image = try a.print("{s}/image.cdr", .{stale_raw});
+    try test_io.cwd().createDirPath(io, stale_copy);
+    const stale_image = try a.print("{s}/image.dmg", .{stale_copy});
     try std.Io.Dir.copyFileAbsolute(fx.p("plain.dmg"), stale_image, io, .{});
     try malt.child.runOrFail(io, a, &.{ "/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-readonly", "-mountpoint", stale_mount, stale_image });
     defer if (malt.child.run(io, a, &.{ "/usr/bin/hdiutil", "detach", stale_mount, "-quiet", "-force" })) |_| {} else |_| {};
@@ -2091,7 +2091,7 @@ test "an upgrade to a licensed image says so, and clears what a killed run left"
 }
 
 test "a failed upgrade puts back an old version whose own image is licensed" {
-    // The put-back attaches with no terminal too, so it needs its own raw copy.
+    // The put-back attaches with no terminal too, so it needs its own image copy.
     if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
     var fx = try Fixture.init("put_back_licensed");
     defer fx.deinit();
