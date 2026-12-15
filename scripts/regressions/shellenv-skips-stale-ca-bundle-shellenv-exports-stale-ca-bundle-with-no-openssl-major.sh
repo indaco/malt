@@ -32,7 +32,7 @@ ln -s ../ca-certificates/cert.pem "$P/etc/openssl@3/cert.pem"
 
 # ca-certificates uninstalled: the link is orphaned.
 for sh in bash fish; do
-  if "$MALT_BIN" shellenv "$sh" | grep -qF SSL_CERT_FILE; then
+  if grep -qF SSL_CERT_FILE < <("$MALT_BIN" shellenv "$sh"); then
     fail "$sh: exported an orphaned bundle"
   fi
 done
@@ -40,14 +40,14 @@ done
 # ca-certificates installed: the link is live and must still export.
 mkdir -p "$P/opt/ca-certificates"
 for sh in bash fish; do
-  "$MALT_BIN" shellenv "$sh" | grep -qF "$P/etc/openssl@3/cert.pem" ||
+  { got=$("$MALT_BIN" shellenv "$sh") && grep -qF "$P/etc/openssl@3/cert.pem" <<<"$got"; } ||
     fail "$sh: dropped a live leftover link"
 done
 
 # A plain copy can hold stale roots, whatever is installed.
 rm "$P/etc/openssl@3/cert.pem"
 : >"$P/etc/openssl@3/cert.pem"
-if "$MALT_BIN" shellenv bash | grep -qF SSL_CERT_FILE; then
+if grep -qF SSL_CERT_FILE < <("$MALT_BIN" shellenv bash); then
   fail "exported a plain-file copy with no major installed"
 fi
 

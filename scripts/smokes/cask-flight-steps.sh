@@ -41,7 +41,7 @@ if [[ "${1:-}" != "--sweep-only" ]]; then
     echo "$out" >&2
     fail "install failed"
   }
-  echo "$out" | grep -q "preflight steps completed for 86box" || fail "no preflight report in: $out"
+  grep -q "preflight steps completed for 86box" <<<"$out" || fail "no preflight report in: $out"
   [[ -d "$HOME_DIR/Library/Application Support/net.86box.86Box/roms" ]] || fail "roms directory missing"
   pass "roms directory created"
 

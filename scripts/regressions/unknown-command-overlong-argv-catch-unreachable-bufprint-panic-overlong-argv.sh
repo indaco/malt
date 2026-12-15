@@ -26,10 +26,10 @@ fail() {
 }
 
 check_no_panic() { # $1=label $2=output
-  if printf '%s' "$2" | grep -qi 'panic'; then
+  if grep -qi 'panic' <<<"$2"; then
     fail "$1: panicked instead of reporting a clean error"
   fi
-  if ! printf '%s' "$2" | grep -q 'is not a malt command'; then
+  if ! grep -q 'is not a malt command' <<<"$2"; then
     fail "$1: expected hint/notice missing from output"
   fi
 }

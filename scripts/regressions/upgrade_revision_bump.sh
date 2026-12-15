@@ -75,14 +75,14 @@ pass "schema_version = $SCHEMA_VER (≥5)"
 # The UNIQUE shape is preserved verbatim in sqlite_master.sql by SQLite,
 # so a substring probe is exact.
 KEGS_SQL=$(sqlite3 "$DB" "SELECT sql FROM sqlite_master WHERE type='table' AND name='kegs';")
-echo "$KEGS_SQL" | grep -q "UNIQUE(name, version, revision)" ||
+grep -q "UNIQUE(name, version, revision)" <<<"$KEGS_SQL" ||
   fail "kegs UNIQUE shape is not (name, version, revision); got:\n$KEGS_SQL"
 pass "kegs UNIQUE = (name, version, revision)"
 
 # Negative: the old (name, version) two-column shape must NOT linger.
 # The trailing `[^,]` rules out a substring match against the new
 # three-column shape `UNIQUE(name, version, revision)`.
-if echo "$KEGS_SQL" | grep -qE "UNIQUE\(name, version\)[^,]"; then
+if grep -qE "UNIQUE\(name, version\)[^,]" <<<"$KEGS_SQL"; then
   fail "kegs still carries old UNIQUE(name, version); migration was a no-op"
 fi
 pass "old UNIQUE(name, version) is gone"
@@ -106,7 +106,7 @@ INSERT INTO kegs (name, full_name, version, revision, store_sha256, cellar_path)
 VALUES ('regtest_libgit2', 'regtest_libgit2', '1.9.2', 2, 'sha-dup', '/tmp/c/regtest_libgit2/dup');
 SQL
 )
-echo "$DUP_OUT" | grep -qi "UNIQUE constraint failed" ||
+grep -qi "UNIQUE constraint failed" <<<"$DUP_OUT" ||
   fail "exact (name, version, revision) duplicate slipped through; got: $DUP_OUT"
 pass "exact (name, version, revision) duplicate rejected"
 

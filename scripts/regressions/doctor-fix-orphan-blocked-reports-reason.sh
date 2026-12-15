@@ -66,7 +66,7 @@ out=$("$MALT_BIN" doctor --fix </dev/null 2>&1 || true)
 # Bug present (pre-fix): the blocked entry is silently skipped — no "swept"
 # line, no diagnostic — so the run looks identical to a clean prefix.
 # Bug absent (post-fix): the run names the blocker.
-printf '%s' "$out" | grep -qi "could not sweep" ||
+grep -qi "could not sweep" <<<"$out" ||
   fail "doctor --fix did not explain why it could not sweep the blocked orphan"
 
 # Sanity: the undeletable entry is in fact still present.

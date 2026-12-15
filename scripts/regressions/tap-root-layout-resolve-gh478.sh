@@ -50,12 +50,12 @@ fi
 
 out=$("$BIN" install "$FORMULA" --dry-run 2>&1 || true)
 
-if printf '%s' "$out" | grep -qiE 'Tap formula/cask not found|FormulaNotFound'; then
+if grep -qiE 'Tap formula/cask not found|FormulaNotFound' <<<"$out"; then
   printf 'FAIL: root-layout tap formula did not resolve\n%s\n' "$out" >&2
   exit 1
 fi
 
-if ! printf '%s' "$out" | grep -q 'Dry run: would install'; then
+if ! grep -q 'Dry run: would install' <<<"$out"; then
   printf 'FAIL: dry-run breadcrumb missing — resolve path changed\n%s\n' "$out" >&2
   exit 1
 fi

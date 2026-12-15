@@ -84,7 +84,7 @@ pass 'the orphan sweep leaves a referenced entry alone'
   fail "forced reinstall of $PKG failed"
 [[ "$(claim "$SHA")" == row ]] ||
   fail "forced reinstall left no store_refs row"
-"$BIN" purge --store-orphans --dry-run </dev/null 2>&1 | grep -q "$SHA" &&
+grep -q "$SHA" < <("$BIN" purge --store-orphans --dry-run </dev/null 2>&1) &&
   fail 'the orphan sweep lists an entry a forced reinstall still holds'
 pass 'a forced reinstall keeps the entry claimed'
 

@@ -116,30 +116,30 @@ for pkg in "${ALL_FORMULAE[@]}"; do
   fi
 
   # Classify result
-  if echo "$OUTPUT" | grep -q "post_install completed"; then
+  if grep -q "post_install completed" <<<"$OUTPUT"; then
     pass "$pkg"
     PASSED=$((PASSED + 1))
     RESULTS+=("PASS:$pkg")
-  elif echo "$OUTPUT" | grep -q "post_install partially skipped"; then
+  elif grep -q "post_install partially skipped" <<<"$OUTPUT"; then
     skip "$pkg (DSL hit unsupported construct — expected for Phase 3/4)"
     SKIPPED=$((SKIPPED + 1))
     RESULTS+=("SKIP:$pkg")
-  elif echo "$OUTPUT" | grep -q "post_install DSL failed"; then
+  elif grep -q "post_install DSL failed" <<<"$OUTPUT"; then
     skip "$pkg (DSL fatal — needs Phase 4 constructs)"
     SKIPPED=$((SKIPPED + 1))
     RESULTS+=("SKIP:$pkg")
-  elif echo "$OUTPUT" | grep -q "post_install skipped (formula source"; then
+  elif grep -q "post_install skipped (formula source" <<<"$OUTPUT"; then
     skip "$pkg (no .rb source found)"
     SKIPPED=$((SKIPPED + 1))
     RESULTS+=("SKIP:$pkg")
-  elif echo "$OUTPUT" | grep -q "panic"; then
+  elif grep -q "panic" <<<"$OUTPUT"; then
     fail "$pkg (PANIC — interpreter bug)"
     FAILED=$((FAILED + 1))
     RESULTS+=("FAIL:$pkg")
     if [ "$VERBOSE" != "1" ]; then
       echo "$OUTPUT" | grep -A 5 "panic" | sed "s/^/    /"
     fi
-  elif echo "$OUTPUT" | grep -qi "error"; then
+  elif grep -qi "error" <<<"$OUTPUT"; then
     fail "$pkg"
     FAILED=$((FAILED + 1))
     RESULTS+=("FAIL:$pkg")

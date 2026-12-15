@@ -76,7 +76,7 @@ pass "sibling nested share/man linked"
 pass "nested lib/pkgconfig linked"
 
 # The recorded link_path must be the full nested path so unlink removes it.
-sqlite3 "$DB" "SELECT link_path FROM links;" | grep -q "share/tessdata/eng.traineddata" ||
+{ got=$(sqlite3 "$DB" "SELECT link_path FROM links;") && grep -q "share/tessdata/eng.traineddata" <<<"$got"; } ||
   fail "nested leaf missing a links row"
 pass "nested leaf recorded in links table"
 

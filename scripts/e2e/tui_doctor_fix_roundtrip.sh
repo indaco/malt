@@ -71,7 +71,7 @@ send q
 quitwait 1.5
 ACT
 )
-echo "$out" | grep -q "EXIT_STATUS=0" || fail "mt tui did not exit 0 on q ($out)"
+grep -q "EXIT_STATUS=0" <<<"$out" || fail "mt tui did not exit 0 on q ($out)"
 
 # The real subcommand ran inline (its output landed in the captured stream).
 grep -qa "swept .* orphaned store entr" "$CAP" || fail "no 'swept' output — mt doctor --fix was not delegated"

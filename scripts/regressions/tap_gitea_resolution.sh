@@ -44,19 +44,19 @@ fail() {
   fail 'mt tap --host codeberg.org --repo grp/tap exited non-zero'
 
 json=$("$MALT_BIN" tap --json)
-printf '%s' "$json" | grep -q '"host":"codeberg.org"' || fail 'codeberg.org tap host not surfaced'
-printf '%s' "$json" | grep -q '"url":"https://codeberg.org/grp/tap"' ||
+grep -q '"host":"codeberg.org"' <<<"$json" || fail 'codeberg.org tap host not surfaced'
+grep -q '"url":"https://codeberg.org/grp/tap"' <<<"$json" ||
   fail 'codeberg.org tap did not project a codeberg.org browse URL'
-printf '%s' "$json" | grep -q '"commit_sha":null' || fail 'codeberg.org tap should be unpinned'
-printf '%s' "$json" | grep -q 'homebrew-' && fail 'unexpected homebrew- synthesis for a gitea tap'
+grep -q '"commit_sha":null' <<<"$json" || fail 'codeberg.org tap should be unpinned'
+grep -q 'homebrew-' <<<"$json" && fail 'unexpected homebrew- synthesis for a gitea tap'
 
 # 2. self-hosted Forgejo: --forge gitea pins Gitea where the host can't.
 "$MALT_BIN" tap team/tap --host git.example.org --forge gitea --repo team/tap >/dev/null 2>&1 ||
   fail 'mt tap --host git.example.org --forge gitea --repo team/tap exited non-zero'
 
 json=$("$MALT_BIN" tap --json)
-printf '%s' "$json" | grep -q '"host":"git.example.org"' || fail 'self-hosted Forgejo host not surfaced'
-printf '%s' "$json" | grep -q '"url":"https://git.example.org/team/tap"' ||
+grep -q '"host":"git.example.org"' <<<"$json" || fail 'self-hosted Forgejo host not surfaced'
+grep -q '"url":"https://git.example.org/team/tap"' <<<"$json" ||
   fail '--forge gitea did not project the instance-host browse URL'
 
 # Forge hint persisted on the row (best-effort: only when sqlite3 is present).

@@ -46,7 +46,7 @@ grep -q "openssl@4's cert.pem isn't linked" <<<"$doc" ||
 # A copied file can hold stale roots, so it must not be exported.
 mv "$P/etc/openssl@3/cert.pem" "$P/etc/openssl@3/link.pem"
 cp "$P/etc/ca-certificates/cert.pem" "$P/etc/openssl@3/cert.pem"
-if "$MALT_BIN" shellenv bash | grep -q SSL_CERT_FILE; then
+if grep -q SSL_CERT_FILE < <("$MALT_BIN" shellenv bash); then
   fail "exported a plain-file leftover"
 fi
 rm "$P/etc/openssl@3/cert.pem"
@@ -54,7 +54,7 @@ mv "$P/etc/openssl@3/link.pem" "$P/etc/openssl@3/cert.pem"
 
 # A dangling leftover must still export nothing.
 rm "$P/etc/ca-certificates/cert.pem"
-if "$MALT_BIN" shellenv bash | grep -q SSL_CERT_FILE; then
+if grep -q SSL_CERT_FILE < <("$MALT_BIN" shellenv bash); then
   fail "exported a dangling bundle"
 fi
 

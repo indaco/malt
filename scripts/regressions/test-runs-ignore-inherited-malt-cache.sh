@@ -39,11 +39,11 @@ scrubs() {
   grep -qE '^unset MALT_CACHE[[:space:]]*$|env -u MALT_CACHE' <<<"$code" && return 0
   # shortcut: a per-command `MALT_CACHE=x cmd` counts for the whole script.
   # An echo line or a value that reads the inherited one does not count.
-  grep -E '(^|[[:space:];])(export[[:space:]]+)?MALT_CACHE=' <<<"$code" |
-    grep -vE '^[[:space:]]*(echo|printf)|[$][{]?MALT_CACHE' | grep -q .
+  grep -q . < <(grep -E '(^|[[:space:];])(export[[:space:]]+)?MALT_CACHE=' <<<"$code" |
+    grep -vE '^[[:space:]]*(echo|printf)|[$][{]?MALT_CACHE')
 }
 touches_cache() {
-  code_of "$1" | grep -qE '("?[$][{]?[A-Za-z_]+[}]?"?|mt|malt)([[:space:]]+-[A-Za-z-]+(=[^[:space:]]*)?)*[[:space:]]+(purge|cleanup|uninstall)([[:space:]]|$)|cache/(Cask|Tap)'
+  grep -qE '("?[$][{]?[A-Za-z_]+[}]?"?|mt|malt)([[:space:]]+-[A-Za-z-]+(=[^[:space:]]*)?)*[[:space:]]+(purge|cleanup|uninstall)([[:space:]]|$)|cache/(Cask|Tap)' < <(code_of "$1")
 }
 cd "$ROOT"
 for f in scripts/coverage.sh scripts/test-concurrent.sh scripts/run-regressions.sh \
@@ -61,11 +61,11 @@ done
 # 4. Scripts that run test binaries also pin the prefix: an inherited
 # MALT_PREFIX would otherwise decide where the cache resolves.
 for f in scripts/coverage.sh scripts/test-concurrent.sh; do
-  grep -v '^[[:space:]]*#' "$f" | grep -qx 'export MALT_PREFIX=/tmp/malt-test-prefix' ||
+  grep -qx 'export MALT_PREFIX=/tmp/malt-test-prefix' < <(grep -v '^[[:space:]]*#' "$f") ||
     fail "$f does not pin MALT_PREFIX"
 done
 for f in scripts/regressions/{appdir-env-shape,cellar-scan-error-cap,outdated_test_concurrent,vulns-scans-tap-kegs}*.sh; do
-  grep -v '^[[:space:]]*#' "$f" | grep -q 'env -u MALT_CACHE MALT_PREFIX=/tmp/malt-test-prefix' ||
+  grep -q 'env -u MALT_CACHE MALT_PREFIX=/tmp/malt-test-prefix' < <(grep -v '^[[:space:]]*#' "$f") ||
     fail "$f does not pin MALT_PREFIX"
 done
 

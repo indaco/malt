@@ -54,7 +54,7 @@ grep -q "could not register service" <<<"$install_log" && {
 echo "  ✓ install registered the service without warning"
 
 # The human table prints to stderr; stdout is reserved for `--json`.
-MALT_PREFIX="$IPREFIX" "$BIN" services list 2>&1 | grep -q "$SVC_FORMULA" || {
+{ got=$(MALT_PREFIX="$IPREFIX" "$BIN" services list 2>&1) && grep -q "$SVC_FORMULA" <<<"$got"; } || {
   echo "FAIL: $SVC_FORMULA absent from services list after install"
   exit 1
 }

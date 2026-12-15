@@ -60,7 +60,7 @@ if "$TUI_PERL" -MIO::Pty -e 1 >/dev/null 2>&1 && "$TUI_PERL" -c "$TUI_PTY_DRIVER
     export NO_COLOR=1
     tui_pty_drive "$cap" 90 24 <<<'quitwait 1.5'
   )
-  echo "$out" | grep -q "EXIT_STATUS=2" || fail "NO_COLOR on a tty did not exit 2 ($out)"
+  grep -q "EXIT_STATUS=2" <<<"$out" || fail "NO_COLOR on a tty did not exit 2 ($out)"
   grep -qa "NO_COLOR" "$cap" || fail "no NO_COLOR refusal message under a tty"
 
   # CI detected on a tty: refused.
@@ -69,7 +69,7 @@ if "$TUI_PERL" -MIO::Pty -e 1 >/dev/null 2>&1 && "$TUI_PERL" -c "$TUI_PTY_DRIVER
     export CI=1
     tui_pty_drive "$cap" 90 24 <<<'quitwait 1.5'
   )
-  echo "$out" | grep -q "EXIT_STATUS=2" || fail "CI on a tty did not exit 2 ($out)"
+  grep -q "EXIT_STATUS=2" <<<"$out" || fail "CI on a tty did not exit 2 ($out)"
   grep -qa "CI environment" "$cap" || fail "no CI refusal message under a tty"
 
   echo "tui-refusal: OK — non-tty, NO_COLOR, and CI invocations all refused with exit 2"

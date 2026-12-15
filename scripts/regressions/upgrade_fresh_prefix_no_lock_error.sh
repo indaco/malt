@@ -57,7 +57,7 @@ OUT=$("$BIN" upgrade 2>&1) && RC=0 || RC=$?
 pass "exit 0 (nothing installed = nothing to upgrade)"
 
 # --- 2. No phantom contention message ----------------------------------
-if echo "$OUT" | grep -qi "Another malt process"; then
+if grep -qi "Another malt process" <<<"$OUT"; then
   fail "reported phantom lock contention; output: $OUT"
 fi
 pass "no 'Another malt process' message"

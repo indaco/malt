@@ -56,7 +56,7 @@ CASK="${CASK:-copilot-cli}"
 
 assert_pinned() {
   local kind="$1" name="$2"
-  if "$BIN" list --pinned --quiet 2>/dev/null | grep -qx "$name"; then
+  if { got=$("$BIN" list --pinned --quiet 2>/dev/null) && grep -qx "$name" <<<"$got"; }; then
     pass "$kind $name still appears in mt list --pinned"
   else
     "$BIN" list --pinned 2>&1 | sed 's|^|        | |' >&2

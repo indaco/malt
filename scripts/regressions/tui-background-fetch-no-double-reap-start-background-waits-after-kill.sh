@@ -29,7 +29,7 @@ HIT=$(grep -n '\.wait(' "$SRC" || true)
 [[ -n "$HIT" ]] && fail "perform.zig waits on a child; kill already reaps it: ${HIT%%:*}"
 
 # Catch a reintroduction under a different receiver name.
-grep -n -A3 'kill(' "$SRC" | grep -q 'wait(' &&
+grep -q 'wait(' < <(grep -n -A3 'kill(' "$SRC") &&
   fail "perform.zig waits within three lines of a kill - double reap"
 
 grep -q 'test "startBackground never waits after a kill"' "$SRC" ||

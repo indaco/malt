@@ -111,6 +111,6 @@ for name in "${PINS[@]}"; do
   grep -qF -- "test \"$name\"" "$T" || fail "missing pin test: $name"
 done
 grep -q 'appdir_var) != (root_kind == .bundle)' "$SRC" && fail "the link pass filters to a single root again"
-awk '/fn keepStageCopy\(/,/^    }/' "$SRC" | grep -q 'deleteTree' && fail "keepStageCopy deletes inside the copy again"
+grep -q 'deleteTree' < <(awk '/fn keepStageCopy\(/,/^    }/' "$SRC") && fail "keepStageCopy deletes inside the copy again"
 
 echo "PASS: an app cask links the helpers it ships beside its bundle, from every container"

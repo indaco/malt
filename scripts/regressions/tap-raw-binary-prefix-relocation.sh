@@ -57,7 +57,7 @@ fail() {
 SUBJECT=""
 for cand in /opt/homebrew/bin/*; do
   [[ -f "$cand" && -x "$cand" ]] || continue
-  if otool -L "$cand" 2>/dev/null | grep -q "^	/opt/homebrew/"; then
+  if grep -q "^	/opt/homebrew/" < <(otool -L "$cand" 2>/dev/null); then
     SUBJECT="$cand"
     break
   fi
@@ -104,11 +104,11 @@ DEST="$PREFIX/Cellar/reloctool/1.0.0/bin/reloctool"
   fail "expected the asset at $DEST"
 }
 
-if otool -L "$DEST" 2>/dev/null | grep -q "^	/opt/homebrew/"; then
+if grep -q "^	/opt/homebrew/" < <(otool -L "$DEST" 2>/dev/null); then
   otool -L "$DEST" >&2
   fail "installed binary still links the build prefix"
 fi
-otool -L "$DEST" 2>/dev/null | grep -q "	$PREFIX/" || {
+grep -q "	$PREFIX/" < <(otool -L "$DEST" 2>/dev/null) || {
   otool -L "$DEST" >&2
   fail "installed binary does not link anything under the malt prefix"
 }

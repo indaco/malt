@@ -190,7 +190,7 @@ if [[ -n "${MALT_REGRESSION_SLOW:-}" ]]; then
   real=$(find "$PREFIX/Cellar/bazel" -name 'bazel-real' -type f 2>/dev/null | head -1)
   [[ -n "$real" ]] || fail "bazel: bazel-real was never unpacked"
   [[ "$(stat -f '%Lp' "$real")" == "755" ]] || fail "bazel: bazel-real is not 0755"
-  if find "$PREFIX/Cellar/bazel" -name 'bazel-real.gz' | grep -q .; then
+  if grep -q . < <(find "$PREFIX/Cellar/bazel" -name 'bazel-real.gz'); then
     fail "bazel: the gzipped source survived — it must be unlinked"
   fi
   pass "bazel: executable unpacked 0755 and the archive consumed"

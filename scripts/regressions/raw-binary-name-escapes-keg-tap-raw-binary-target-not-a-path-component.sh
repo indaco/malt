@@ -25,7 +25,7 @@ fail() {
 
 grep -Fqs -- "fn screenRawBinaryName" "$SRC" ||
   fail "the raw binary name screen is gone - a tap binary name can escape the keg"
-grep -A12 -- "fn screenRawBinaryName" "$SRC" | grep -Fqs -- "isPathComponent" ||
+grep -Fqs -- "isPathComponent" < <(grep -A12 -- "fn screenRawBinaryName" "$SRC") ||
   fail "the raw binary name screen no longer uses isPathComponent"
 
 # The screen must run before --force prunes the old keg, or a refusal

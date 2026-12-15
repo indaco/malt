@@ -60,17 +60,17 @@ printf '%s' '{"name":"regbar","full_name":"regbar","versions":{"stable":"1.0"},"
   >"$MALT_CACHE/api/formula_regbar.json"
 
 OUT=$("$BIN" install --dry-run regfoo 2>&1 || true)
-echo "$OUT" | grep -q 'No bottle available for regfoo' ||
+grep -q 'No bottle available for regfoo' <<<"$OUT" ||
   fail "install read {prefix}/cache, not MALT_CACHE; got: $OUT"
 pass "install resolves the formula cached under MALT_CACHE"
 
 OUT=$("$BIN" run regfoo -- true 2>&1 || true)
-echo "$OUT" | grep -q 'No bottle available for regfoo' ||
+grep -q 'No bottle available for regfoo' <<<"$OUT" ||
   fail "run read {prefix}/cache, not MALT_CACHE; got: $OUT"
 pass "run resolves the formula cached under MALT_CACHE"
 
 OUT=$("$BIN" doctor --post-install-status 2>&1 || true)
-echo "$OUT" | grep -q '1 with post_install' ||
+grep -q '1 with post_install' <<<"$OUT" ||
   fail "doctor probe read {prefix}/cache, not MALT_CACHE; got: $OUT"
 pass "doctor probe resolves the formula cached under MALT_CACHE"
 
@@ -79,7 +79,7 @@ pass "no {prefix}/cache/api created while MALT_CACHE is set"
 
 "$BIN" update >/dev/null 2>&1 || true
 OUT=$("$BIN" install --dry-run regfoo 2>&1 || true)
-echo "$OUT" | grep -q 'not cached' ||
+grep -q 'not cached' <<<"$OUT" ||
   fail "mt update did not clear the formula install resolves against; got: $OUT"
 pass "mt update clears what install resolves against"
 

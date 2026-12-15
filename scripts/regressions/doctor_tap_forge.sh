@@ -40,17 +40,17 @@ export MALT_PREFIX="$PREFIX"
   fail 'mt tap --host gitlab.com --repo grp/tap exited non-zero'
 
 human=$("$MALT_BIN" doctor 2>&1 || true)
-printf '%s' "$human" | grep -q '> Registered taps:' ||
+grep -q '> Registered taps:' <<<"$human" ||
   fail 'doctor human output missing the "Registered taps" block'
-printf '%s' "$human" | grep -q 'zach/ast \[github.com\]' ||
+grep -q 'zach/ast \[github.com\]' <<<"$human" ||
   fail 'doctor did not list the github tap with its host'
-printf '%s' "$human" | grep -q 'grp/tap \[gitlab.com\]' ||
+grep -q 'grp/tap \[gitlab.com\]' <<<"$human" ||
   fail 'doctor did not list the gitlab tap with its host'
 
 json=$("$MALT_BIN" doctor --json 2>/dev/null || true)
-printf '%s' "$json" | grep -q '"taps":\[' ||
+grep -q '"taps":\[' <<<"$json" ||
   fail 'doctor --json missing the taps payload'
-printf '%s' "$json" | grep -q '"name":"grp/tap","host":"gitlab.com"' ||
+grep -q '"name":"grp/tap","host":"gitlab.com"' <<<"$json" ||
   fail 'doctor --json did not carry the gitlab tap name+host'
 
 rm -rf "$PREFIX"
@@ -61,7 +61,7 @@ mkdir -p "$EMPTY/db"
 export MALT_PREFIX="$EMPTY"
 
 empty_out=$("$MALT_BIN" doctor 2>&1 || true)
-if printf '%s' "$empty_out" | grep -q 'Registered taps:'; then
+if grep -q 'Registered taps:' <<<"$empty_out"; then
   fail 'doctor printed a "Registered taps" block on a prefix with no taps'
 fi
 
