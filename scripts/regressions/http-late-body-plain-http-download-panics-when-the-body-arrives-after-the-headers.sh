@@ -67,7 +67,9 @@ for size in 100 5000000; do
     "$(cat "$P/port")" "$sha" >"$P/cache/api/cask_t.json"
 
   rc=0
-  MALT_PREFIX=$P MALT_CACHE=$P/cache NO_COLOR=1 \
+  # A proxy variable would route the loopback fetch away from the peer.
+  env -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+    MALT_PREFIX="$P" MALT_CACHE="$P/cache" NO_COLOR=1 \
     timeout 25 "$BIN" install --cask --download-only t >"$P/out" 2>&1 || rc=$?
   case $rc in
   133 | 134) fail "malt trapped (rc=$rc) on a $size-byte body that came after the headers" ;;

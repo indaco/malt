@@ -921,7 +921,6 @@ pub const HttpClient = struct {
                 .drain = drain,
                 .sendFile = sendFile,
                 .flush = flush,
-                .rebase = rebase,
             },
         },
 
@@ -968,11 +967,6 @@ pub const HttpClient = struct {
         fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {
             const self: *CountingWriter = @fieldParentPtr("writer", w);
             return self.inner.vtable.flush(self.inner);
-        }
-
-        fn rebase(w: *std.Io.Writer, preserve: usize, capacity: usize) std.Io.Writer.Error!void {
-            const self: *CountingWriter = @fieldParentPtr("writer", w);
-            return self.inner.vtable.rebase(self.inner, preserve, capacity);
         }
     };
 
@@ -1225,16 +1219,33 @@ pub const HttpClient = struct {
         while (true) {
             const chunk = body_reader.peekGreedy(1) catch |e| switch (e) {
                 error.EndOfStream => break,
-                error.ReadFailed => return error.ReadFailed,
+                error.ReadFailed => return bodyFault(self.cancel, &fired),
             };
             counting.writer.writeAll(chunk) catch {
                 if (counting.limit_exceeded) return error.ResponseTooLarge;
-                return error.ReadFailed;
+                return bodyFault(self.cancel, &fired);
             };
             body_reader.toss(chunk.len);
         }
 
         if (counting.limit_exceeded) return error.ResponseTooLarge;
+        // std reports a short body as a clean end of stream. A compressed
+        // body checks itself, and its framing is not the wire length.
+        if (response.head.content_encoding == .identity) switch (req.reader.state) {
+            .body_remaining_content_length => return bodyFault(self.cancel, &fired),
+            .body_none => if (fired.load(.acquire)) return bodyFault(self.cancel, &fired),
+            else => {},
+        };
+    }
+
+    /// The error for a body that did not arrive whole. A cut the user asked
+    /// for is `Canceled`, which no retry policy re-dials.
+    fn bodyFault(
+        cancel: ?*const fn () bool,
+        fired: *const std.atomic.Value(bool),
+    ) error{ Canceled, ReadFailed } {
+        if (fired.load(.acquire)) if (cancel) |cancelled| if (cancelled()) return error.Canceled;
+        return error.ReadFailed;
     }
 
     /// Buffer wrapper over `streamResponseBody`: supplies its own `Allocating`
@@ -3602,8 +3613,15 @@ const LatePeer = struct {
     chunked: bool = false,
     /// Value of the `content-encoding` header, when set.
     encoding: ?[]const u8 = null,
-    /// Closes a chunked body without the final chunk.
+    /// Closes the connection right after the last piece, without waiting
+    /// for the client. For a chunked body it also drops the final chunk.
     truncate: bool = false,
+    /// Bytes promised in `content-length` beyond what the peer sends.
+    declared_extra: usize = 0,
+    /// Sends no `content-length`: the body ends when the peer closes.
+    close_delimited: bool = false,
+    /// Sends only half the body, then goes silent until the client leaves.
+    stall: bool = false,
 
     fn pause(self: *LatePeer, ms: u64) void {
         std.Io.sleep(self.io, std.Io.Duration.fromNanoseconds(@intCast(ms * std.time.ns_per_ms)), .awake) catch {};
@@ -3623,15 +3641,18 @@ const LatePeer = struct {
         if (self.encoding) |enc| w.print("content-encoding: {s}\r\n", .{enc}) catch return;
         if (self.chunked)
             w.writeAll("transfer-encoding: chunked\r\n\r\n") catch return
+        else if (self.close_delimited)
+            w.writeAll("connection: close\r\n\r\n") catch return
         else
-            w.print("content-length: {d}\r\n\r\n", .{self.body.len}) catch return;
+            w.print("content-length: {d}\r\n\r\n", .{self.body.len + self.declared_extra}) catch return;
         w.flush() catch return;
         self.pause(50);
 
-        const step = if (self.piece == 0) self.body.len else self.piece;
+        const sent = if (self.stall) self.body.len / 2 else self.body.len;
+        const step = if (self.piece == 0) @max(sent, 1) else self.piece;
         var off: usize = 0;
-        while (off < self.body.len) {
-            const part = self.body[off..@min(off + step, self.body.len)];
+        while (off < sent) {
+            const part = self.body[off..@min(off + step, sent)];
             if (self.chunked) w.print("{x}\r\n", .{part.len}) catch return;
             w.writeAll(part) catch return;
             if (self.chunked) w.writeAll("\r\n") catch return;
@@ -3674,8 +3695,18 @@ const ProgressSpy = struct {
     }
 };
 
-// One buffered GET against a LatePeer under `cap`; the caller frees `body`.
 fn lateGet(peer_cfg: LatePeer, cap: usize) GetError!LateResult {
+    return lateGetWith(peer_cfg, cap, .{});
+}
+
+const LateOpts = struct {
+    cancel: ?*const fn () bool = null,
+    /// Total deadline of the body read; the watchdog ticks at a quarter of it.
+    timeout_ns: ?u64 = null,
+};
+
+// One buffered GET against a LatePeer under `cap`; the caller frees `body`.
+fn lateGetWith(peer_cfg: LatePeer, cap: usize, opts: LateOpts) GetError!LateResult {
     var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -3694,6 +3725,8 @@ fn lateGet(peer_cfg: LatePeer, cap: usize) GetError!LateResult {
     var inner: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
     var http = HttpClient.initWith(&inner, io, std.process.Environ.empty, std.testing.allocator);
     http.retry_backoff_ms = &.{};
+    if (opts.cancel) |c| http.cancel = c;
+    if (opts.timeout_ns) |ns| http.timeout_ns = ns;
     var spy = ProgressSpy{};
     const progress = ProgressCallback{ .context = &spy, .func = ProgressSpy.report };
 
@@ -3777,23 +3810,30 @@ test "plain http empty body after the head ends cleanly with no bytes" {
 }
 
 // Stored-block gzip: no compressor needed, and the reader still takes the
-// decompressing path.
+// decompressing path. Blocks of at most 64 KiB - 1, as the format requires.
 fn gzipStored(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
-    std.debug.assert(raw.len <= std.math.maxInt(u16));
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const w = &out.writer;
     try w.writeAll(&.{ 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff });
-    const n: u16 = @intCast(raw.len);
-    try w.writeAll(&.{ 1, @truncate(n), @truncate(n >> 8), @truncate(~n), @truncate(~n >> 8) });
-    try w.writeAll(raw);
+    var off: usize = 0;
+    while (true) {
+        const part = raw[off..@min(off + std.math.maxInt(u16), raw.len)];
+        off += part.len;
+        const n: u16 = @intCast(part.len);
+        const final: u8 = if (off == raw.len) 1 else 0;
+        try w.writeAll(&.{ final, @truncate(n), @truncate(n >> 8), @truncate(~n), @truncate(~n >> 8) });
+        try w.writeAll(part);
+        if (final == 1) break;
+    }
     try w.writeInt(u32, std.hash.Crc32.hash(raw), .little);
-    try w.writeInt(u32, @intCast(raw.len), .little);
+    try w.writeInt(u32, @truncate(raw.len), .little);
     return out.toOwnedSlice();
 }
 
 test "plain http gzip body that arrives after the head is decompressed intact" {
-    const raw = try patternBody(std.testing.allocator, 30_000);
+    // Past the 64 KiB window, over several stored blocks.
+    const raw = try patternBody(std.testing.allocator, 150_000);
     defer std.testing.allocator.free(raw);
     const wire = try gzipStored(std.testing.allocator, raw);
     defer std.testing.allocator.free(wire);
@@ -3808,5 +3848,81 @@ test "plain http chunked body cut off before the final chunk is a read failure" 
     try std.testing.expectError(
         error.ReadFailed,
         lateGet(.{ .io = undefined, .listener = undefined, .body = body, .piece = 5000, .chunked = true, .truncate = true }, 1 << 20),
+    );
+}
+
+test "plain http body cut short of its content-length is a read failure" {
+    const body = try patternBody(std.testing.allocator, 20_000);
+    defer std.testing.allocator.free(body);
+    try std.testing.expectError(
+        error.ReadFailed,
+        lateGet(.{ .io = undefined, .listener = undefined, .body = body, .declared_extra = 1, .truncate = true }, 1 << 20),
+    );
+}
+
+test "plain http body that ends with no bytes of its content-length is a read failure" {
+    try std.testing.expectError(
+        error.ReadFailed,
+        lateGet(.{ .io = undefined, .listener = undefined, .body = "", .declared_extra = 10, .truncate = true }, 1 << 20),
+    );
+}
+
+test "plain http body closed by the peer without a content-length is delivered intact" {
+    const body = try patternBody(std.testing.allocator, 20_000);
+    defer std.testing.allocator.free(body);
+    const got = try lateGet(.{ .io = undefined, .listener = undefined, .body = body, .close_delimited = true, .truncate = true }, 1 << 20);
+    defer std.testing.allocator.free(got.body);
+    try std.testing.expectEqualSlices(u8, body, got.body);
+}
+
+test "plain http body stalled mid-body and cancelled reports the cancel, not a short 200" {
+    const body = try patternBody(std.testing.allocator, 20_000);
+    defer std.testing.allocator.free(body);
+    try std.testing.expectError(
+        error.Canceled,
+        lateGetWith(
+            .{ .io = undefined, .listener = undefined, .body = body, .stall = true },
+            1 << 20,
+            .{ .cancel = &AlwaysCancel.cancel },
+        ),
+    );
+}
+
+test "plain http close-delimited body stalled and cancelled reports the cancel" {
+    const body = try patternBody(std.testing.allocator, 20_000);
+    defer std.testing.allocator.free(body);
+    try std.testing.expectError(
+        error.Canceled,
+        lateGetWith(
+            .{ .io = undefined, .listener = undefined, .body = body, .close_delimited = true, .stall = true },
+            1 << 20,
+            .{ .cancel = &AlwaysCancel.cancel },
+        ),
+    );
+}
+
+test "plain http body stalled past the total deadline is a read failure, not a short 200" {
+    const body = try patternBody(std.testing.allocator, 20_000);
+    defer std.testing.allocator.free(body);
+    try std.testing.expectError(
+        error.ReadFailed,
+        lateGetWith(
+            .{ .io = undefined, .listener = undefined, .body = body, .stall = true },
+            1 << 20,
+            .{ .timeout_ns = 400 * std.time.ns_per_ms },
+        ),
+    );
+}
+
+test "plain http close-delimited body stalled past the total deadline is a read failure" {
+    const body = try patternBody(std.testing.allocator, 20_000);
+    defer std.testing.allocator.free(body);
+    try std.testing.expectError(
+        error.ReadFailed,
+        lateGetWith(
+            .{ .io = undefined, .listener = undefined, .body = body, .close_delimited = true, .stall = true },
+            1 << 20,
+            .{ .timeout_ns = 400 * std.time.ns_per_ms },
+        ),
     );
 }
