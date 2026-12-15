@@ -2115,6 +2115,38 @@ test "a failed upgrade puts back an old version whose own image is licensed" {
     try expectNoDmgLeftovers(io, &fx);
 }
 
+test "a rollback to a licensed image says so" {
+    // The put-back mounts a copy without the license, as an install does.
+    if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
+    var fx = try Fixture.init("rollback_licensed");
+    defer fx.deinit();
+    try enterPrefix(&fx);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    try seedBoxToBrokenDmg(io, &fx);
+    try seedDmgHistory(io, &fx, "box", "1.0", try licensedDmg(io, &fx, "Box.app", "box", "1.0"));
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    const prior_quiet = malt.output.isQuiet();
+    malt.output.setQuiet(false);
+    malt.output.beginStderrCapture(testing.allocator, &captured);
+    defer {
+        malt.output.endStderrCapture();
+        malt.output.setQuiet(prior_quiet);
+    }
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = fx.environ, .offline = true };
+    try malt.cli_rollback.execute(&ctx, testing.allocator, &.{ "box", "--to", "1.0" });
+    testing.expect(std.mem.find(u8, captured.items, "box" ++ license_text) != null) catch |e| {
+        std.debug.print("{s}\n", .{captured.items});
+        return e;
+    };
+    try expectVersion(io, &fx, "box", fx.p("Applications/Box.app/Contents/MacOS/box"), "1.0");
+    try expectNoDmgLeftovers(io, &fx);
+}
+
 test "a tap-routed upgrade to a licensed image says so" {
     if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
     const rig = try TapUpgradeRig.init("tap_licensed", plain_rb, "Plain.app");
