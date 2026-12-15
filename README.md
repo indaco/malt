@@ -726,11 +726,11 @@ malt verifies the SHA256 of each download before extraction. It installs atomica
 
 | Package | malt | nanobrew | zerobrew | Homebrew |
 | ------- | ---- | -------- | -------- | -------- |
-| **tree** (0 deps) | 0.543±0.033s | 0.630±0.074s | 1.102±0.306s | 4.170±1.205s |
-| **wget** (7 deps) | 3.802±0.529s | 11.691±1.773s | 5.302±0.477s | 40.856±2.606s |
-| **ffmpeg** (14 deps) | 3.660±0.847s | 12.050±1.212s | 3.730±0.968s | 45.786±1.126s |
-| **openjdk** (29 deps) | 17.964±1.536s | 40.678±1.833s | 14.275±1.994s | ⚠️ n/a (>50s) |
-| **tesseract** (37 deps) | 10.110±0.533s | 33.078±3.398s | 9.448±2.240s | ⚠️ n/a (>50s) |
+| **tree** (0 deps) | 0.562±0.172s | 0.639±0.043s | 1.095±0.129s | 3.979±0.267s |
+| **wget** (7 deps) | 4.115±0.830s | 11.819±0.913s | 4.500±0.744s | 39.589±6.056s |
+| **ffmpeg** (14 deps) | 4.177±0.708s | 12.037±0.959s | 3.935±0.623s | 45.171±4.787s |
+| **openjdk** (29 deps) | 16.235±1.332s | 32.121±2.636s | 10.468±0.658s | ⚠️ n/a (>50s) |
+| **tesseract** (37 deps) | 10.778±0.659s | 30.660±2.605s | 8.695±1.468s | ⚠️ n/a (>50s) |
 
 > ⚠️ = cell omitted. That tool's cold install failed, or exceeded the
 > sanity ceiling (50 s), which reflects a regression in that tool rather
@@ -745,14 +745,14 @@ malt verifies the SHA256 of each download before extraction. It installs atomica
 
 | Package | malt | nanobrew | zerobrew |
 | ------- | ---- | -------- | -------- |
-| **tree** (0 deps) | 0.014s | 0.067s | 0.257s |
-| **wget** (7 deps) | 0.030s | 0.143s | 0.258s |
-| **ffmpeg** (14 deps) | 0.031s | 4.056s | 0.240s |
-| **openjdk** (29 deps) | 0.033s | 7.668s | 0.261s |
-| **tesseract** (37 deps) | 0.017s | 1.114s | 0.257s |
+| **tree** (0 deps) | 0.016s | 0.073s | 0.240s |
+| **wget** (7 deps) | 0.028s | 0.155s | 0.280s |
+| **ffmpeg** (14 deps) | 0.034s | 4.171s | 0.220s |
+| **openjdk** (29 deps) | 0.017s | 6.157s | 0.187s |
+| **tesseract** (37 deps) | 0.021s | 1.307s | 0.242s |
 <!-- BENCH:WARM:END -->
 
-> Apple Silicon (GitHub Actions macos-26), 2026-12-08. Auto-updated weekly via the [benchmark workflow](.github/workflows/benchmark.yml).
+> Apple Silicon (GitHub Actions macos-26), 2026-12-15. Auto-updated weekly via the [benchmark workflow](.github/workflows/benchmark.yml).
 
 Binary sizes and the methodology are in [BENCHMARKS.md](BENCHMARKS.md).
 
