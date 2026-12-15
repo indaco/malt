@@ -34,6 +34,22 @@ pub fn cloneTree(io: std.Io, allocator: std.mem.Allocator, src_path: []const u8,
     }
 }
 
+/// Clone one regular file. The cache and the prefix can sit on different
+/// volumes, so a cross-device or non-COW target gets a plain copy.
+pub fn cloneFile(io: std.Io, src_path: []const u8, dst_path: []const u8) CloneError!void {
+    const src_z = std.posix.toPosixPath(src_path) catch return error.IoError;
+    const dst_z = std.posix.toPosixPath(dst_path) catch return error.IoError;
+    if (c.clonefile(&src_z, &dst_z, 0) == 0) return;
+
+    const e: std.c.E = @fromBackingInt(@intCast(std.c._errno().*));
+    switch (e) {
+        .OPNOTSUPP, .XDEV => std.Io.Dir.copyFileAbsolute(src_path, dst_path, io, .{}) catch return error.IoError,
+        .EXIST => return error.AlreadyExists,
+        .ACCES, .PERM => return error.PermissionDenied,
+        else => return error.IoError,
+    }
+}
+
 /// Check whether the volume at `path` is APFS using statfs(2).
 pub fn isApfs(path: []const u8) bool {
     const posix_path = std.posix.toPosixPath(path) catch return true;
@@ -44,15 +60,6 @@ pub fn isApfs(path: []const u8) bool {
     // f_fstypename is a fixed-size array; compare the leading bytes
     const fs_name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&stat_buf.f_fstypename)), 0);
     return std.mem.eql(u8, fs_name, "apfs");
-}
-
-/// The bytes a normal user can still write on the volume at `path`; null when
-/// statfs(2) cannot tell.
-pub fn freeBytes(path: []const u8) ?u64 {
-    const posix_path = std.posix.toPosixPath(path) catch return null;
-    var stat_buf: statfs_c.struct_statfs = undefined;
-    if (statfs_c.statfs(&posix_path, &stat_buf) != 0) return null;
-    return @as(u64, @intCast(stat_buf.f_bavail)) *| @as(u64, @intCast(stat_buf.f_bsize));
 }
 
 pub fn copyTreeFallback(io: std.Io, allocator: std.mem.Allocator, src_path: []const u8, dst_path: []const u8) !void {

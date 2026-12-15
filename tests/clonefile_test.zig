@@ -304,3 +304,64 @@ test "cloneTree falls back to copyTree on a non-APFS volume" {
     const n = try f.readPositionalAll(std.Options.debug_io, &contents, 0);
     try testing.expectEqualStrings("hi\n", contents[0..n]);
 }
+
+test "cloneFile copies the bytes and leaves the source unchanged" {
+    const root = try tmpRoot(testing.allocator, "file_ok");
+    defer testing.allocator.free(root);
+    try setupSourceTree(root);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, root) catch {};
+
+    var src_buf: [512]u8 = undefined;
+    const src = try std.mem.print(&src_buf, "{s}/src/hello.txt", .{root});
+    var dst_buf: [512]u8 = undefined;
+    const dst = try std.mem.print(&dst_buf, "{s}/copy.txt", .{root});
+    try clonefile.cloneFile(std.Options.debug_io, src, dst);
+
+    // A write to the copy must not reach the source: a clone shares blocks.
+    const f = try test_io.cwd().openFile(std.Options.debug_io, dst, .{ .mode = .read_write });
+    try f.writePositionalAll(std.Options.debug_io, "XX", 0);
+    f.close(std.Options.debug_io);
+    var out: [8]u8 = undefined;
+    const sf = try test_io.cwd().openFile(std.Options.debug_io, src, .{});
+    defer sf.close(std.Options.debug_io);
+    const n = try sf.readPositionalAll(std.Options.debug_io, &out, 0);
+    try testing.expectEqualStrings("hi\n", out[0..n]);
+}
+
+test "cloneFile refuses an existing destination and a missing source" {
+    const root = try tmpRoot(testing.allocator, "file_err");
+    defer testing.allocator.free(root);
+    try setupSourceTree(root);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, root) catch {};
+
+    var src_buf: [512]u8 = undefined;
+    const src = try std.mem.print(&src_buf, "{s}/src/hello.txt", .{root});
+    var dst_buf: [512]u8 = undefined;
+    const dst = try std.mem.print(&dst_buf, "{s}/copy.txt", .{root});
+    try clonefile.cloneFile(std.Options.debug_io, src, dst);
+    // A planted destination must not be written through.
+    try testing.expectError(error.AlreadyExists, clonefile.cloneFile(std.Options.debug_io, src, dst));
+
+    var gone_buf: [512]u8 = undefined;
+    const gone = try std.mem.print(&gone_buf, "{s}/nope.txt", .{root});
+    var dst2_buf: [512]u8 = undefined;
+    const dst2 = try std.mem.print(&dst2_buf, "{s}/copy2.txt", .{root});
+    try testing.expectError(error.IoError, clonefile.cloneFile(std.Options.debug_io, gone, dst2));
+}
+
+test "cloneFile falls back to a copy on a non-APFS volume" {
+    const non_apfs_dir = test_io.getenv("MALT_TEST_NON_APFS_DIR") orelse return error.SkipZigTest;
+    if (clonefile.isApfs(non_apfs_dir)) return error.SkipZigTest;
+
+    const root = try tmpRoot(testing.allocator, "file_nonapfs");
+    defer testing.allocator.free(root);
+    try setupSourceTree(root);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, root) catch {};
+    var src_buf: [512]u8 = undefined;
+    const src = try std.mem.print(&src_buf, "{s}/src/hello.txt", .{root});
+    var dst_buf: [512]u8 = undefined;
+    const dst = try std.mem.print(&dst_buf, "{s}/malt_clonefile_nonapfs_file", .{non_apfs_dir});
+    test_io.deleteTreeAbsolute(std.Options.debug_io, dst) catch {};
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, dst) catch {};
+    try clonefile.cloneFile(std.Options.debug_io, src, dst);
+}
