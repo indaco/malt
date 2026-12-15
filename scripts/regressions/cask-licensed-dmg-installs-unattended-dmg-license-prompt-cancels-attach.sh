@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
-# A DMG with a license resource must install offline without reading answers.
+# A DMG with a license agreement must install with no terminal to answer it.
+# `hdiutil attach` shows the agreement and cancels when nothing accepts it.
+# The install must also say that the agreement was not shown.
 set -euo pipefail
+
+fail() {
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 bin="${MALT_BIN:-$ROOT/zig-out/bin/malt}"
 prefix=$(mktemp -d /tmp/mt.XXXXXXXX)
@@ -25,7 +33,12 @@ sha=$(shasum -a 256 "$image" | cut -d' ' -f1)
 cat >"$MALT_CACHE/api/cask_test-license.json" <<JSON
 {"token":"test-license","version":"1","url":"https://example.invalid/test.dmg","sha256":"$sha","artifacts":[{"app":["Test.app"]}]}
 JSON
-"$bin" --offline install --cask test-license </dev/null
-[[ $(cat "$MALT_APPDIR/Test.app/marker") == payload ]]
-[[ $(shasum -a 256 "$image" | cut -d' ' -f1) == "$sha" ]]
-[[ -z $(find "$prefix/tmp" -name 'cask_*' -print) ]]
+rc=0
+out=$("$bin" --offline install --cask test-license </dev/null 2>&1) || rc=$?
+[[ $rc -eq 0 ]] || fail "the install exited $rc: $out"
+[[ $(cat "$MALT_APPDIR/Test.app/marker") == payload ]] || fail "the app was not installed"
+[[ $(shasum -a 256 "$image" | cut -d' ' -f1) == "$sha" ]] || fail "the cached image changed"
+[[ -z $(find "$prefix/tmp" -name 'cask_*' -print) ]] || fail "scratch files stayed in the prefix"
+[[ $out == *"test-license comes with a license agreement that malt did not show"* ]] ||
+  fail "the install did not name the agreement it skipped: $out"
+echo "PASS: a licensed DMG installs unattended and the install names the skipped agreement"

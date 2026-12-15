@@ -8,6 +8,7 @@ const system_tools = @import("../system_tools.zig");
 const sqlite = @import("../db/sqlite.zig");
 const client_mod = @import("../net/client.zig");
 const archive_mod = @import("../fs/archive.zig");
+const clonefile = @import("../fs/clonefile.zig");
 const atomic = @import("../fs/atomic.zig");
 const path_component = @import("../fs/path_component.zig");
 const tap_slug = @import("../tap_slug.zig");
@@ -1053,33 +1054,77 @@ fn firstArtifactArray(obj: std.json.ObjectMap, key: []const u8) ?std.json.Array 
     return null;
 }
 
-/// The UDIF trailer locates the XML resource fork. LPic makes hdiutil
-/// request a license decision even when its output is being captured.
-fn dmgHasLicense(io: std.Io, path: []const u8) !bool {
+/// The size of the raw copy of a DMG that embeds a license; null when it
+/// embeds none. An attach of such an image asks for a decision that a captured
+/// run cannot give, so malt must know before it attaches.
+fn licensedDmgRawSize(io: std.Io, path: []const u8) !?u64 {
     const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
     defer file.close(io);
     const size = (try file.stat(io)).size;
     var trailer: [512]u8 = undefined;
-    if (size < trailer.len) return false;
+    if (size < trailer.len) return null;
     const end = size - trailer.len;
     if (try file.readPositionalAll(io, &trailer, end) != trailer.len or
-        !std.mem.eql(u8, trailer[0..4], "koly")) return false;
+        !std.mem.eql(u8, trailer[0..4], "koly")) return null;
+    // The trailer is untrusted: its XML region must end before it starts.
     var offset = std.mem.readInt(u64, trailer[216..224], .big);
     var left = std.mem.readInt(u64, trailer[224..232], .big);
-    if (offset > end or left > end - offset) return false;
+    if (offset > end or left > end - offset) return null;
 
     const marker = "<key>LPic</key>";
     var buf: [8192]u8 = undefined;
     while (left >= marker.len) {
         const n: usize = @intCast(@min(left, buf.len));
-        if (try file.readPositionalAll(io, buf[0..n], offset) != n) return false;
-        if (std.mem.indexOf(u8, buf[0..n], marker) != null) return true;
+        if (try file.readPositionalAll(io, buf[0..n], offset) != n) return null;
+        if (std.mem.indexOf(u8, buf[0..n], marker) != null)
+            return std.mem.readInt(u64, trailer[492..500], .big) *| 512;
         // Overlap reads so a key split across two chunks is still found.
         const step = n - marker.len + 1;
         left -= step;
         offset += step;
     }
-    return false;
+    return null;
+}
+
+/// Write the raw copy of `dmg_path` to `raw`, which drops the license.
+/// With `stop_on_interrupt` false a Ctrl-C does not end a put-back, as in
+/// `attachDmg`: it also reaches hdiutil, so the convert runs once more.
+fn convertDmg(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    dmg_path: []const u8,
+    raw: []const u8,
+    stop_on_interrupt: bool,
+    comptime Runner: type,
+) (child_mod.ChildError || error{UserInterrupted})!void {
+    // No `-quiet`: it also drops the reason a convert failed, such as a full disk.
+    const argv = [_][]const u8{ system_tools.hdiutil, "convert", "-format", "UDTO", "-o", raw, dmg_path };
+    var retried = false;
+    while (true) : (retried = true) {
+        const report = try Runner.run(io, allocator, &argv);
+        defer report.deinit(allocator);
+        if (stop_on_interrupt and signals.isInterrupted()) return error.UserInterrupted;
+        if (report.code == 0) return;
+        if (!retried and signals.isInterrupted()) {
+            // hdiutil refuses an output that exists.
+            std.Io.Dir.deleteFileAbsolute(io, raw) catch {};
+            continue;
+        }
+        Runner.replay(io, report);
+        return error.NonZeroExit;
+    }
+}
+
+/// Unmount `mount_point` and report nothing: this is teardown, and a failed
+/// attach left nothing to unmount. A volume that another process still reads
+/// is forced, because an image that stays attached holds its file's blocks.
+fn detachMount(io: std.Io, allocator: std.mem.Allocator, mount_point: []const u8, comptime Runner: type) void {
+    const argv = [_][]const u8{ system_tools.hdiutil, "detach", mount_point, "-quiet", "-force" };
+    for ([_]usize{ argv.len - 1, argv.len }) |len| {
+        const report = Runner.run(io, allocator, argv[0..len]) catch return;
+        defer report.deinit(allocator);
+        if (report.code == 0) return;
+    }
 }
 
 /// hdiutil prints this when the disk image service is busy with another
@@ -1327,6 +1372,9 @@ pub const CaskInstaller = struct {
     /// Set once `install` reaches the preflight, so a caller reports that
     /// phase only when it ran: a download that failed first has no phase.
     preflight_ran: bool = false,
+    /// Set when `install` placed an image without showing the license it
+    /// embeds, so the caller can tell the user.
+    license_skipped: bool = false,
 
     /// The log borrows every detail from `allocator`, so both must outlive
     /// the caller's routing of the outcome.
@@ -1444,11 +1492,58 @@ pub const CaskInstaller = struct {
         return cache_path;
     }
 
+    pub const SpaceShortfall = struct { needed: u64, free: u64 };
+
+    /// Whether the raw copy `install` makes of a licensed image fits on the
+    /// disk; null when it fits, when no copy is made, or when the free space
+    /// is not known. An upgrade asks before it removes the old version.
+    pub fn rawCopyShortfall(self: *CaskInstaller, path: []const u8, digest_pinned: bool) ?SpaceShortfall {
+        if (!digest_pinned) return null;
+        const needed = (licensedDmgRawSize(self.io, path) catch return null) orelse return null;
+        // A copy a killed run left can be what fills the disk.
+        self.sweepStaleImages();
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const tmp = std.mem.print(&buf, "{s}/tmp", .{self.prefix}) catch return null;
+        const free = clonefile.freeBytes(tmp) orelse return null;
+        return if (free < needed) .{ .needed = needed, .free = free } else null;
+    }
+
+    /// Remove the mounts and raw copies a killed run left under
+    /// `<prefix>/tmp`. The caller holds the malt lock, so no live install owns
+    /// them. Mounts go first, because an attached image holds its copy.
+    fn sweepStaleImages(self: *CaskInstaller) void {
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = std.mem.print(&buf, "{s}/tmp", .{self.prefix}) catch return;
+        for ([_]enum { mount, convert }{ .mount, .convert }) |kind| {
+            var tmp = std.Io.Dir.openDirAbsolute(self.io, path, .{ .iterate = true }) catch return;
+            defer tmp.close(self.io);
+            var it = tmp.iterate();
+            while (it.next(self.io) catch return) |entry| {
+                if (entry.kind != .directory) continue;
+                switch (kind) {
+                    // Never a tree delete: the directory can be a mounted volume.
+                    .mount => if (std.mem.startsWith(u8, entry.name, "cask_mount_")) {
+                        tmp.deleteDir(self.io, entry.name) catch {
+                            var mount_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                            const mount = std.mem.print(&mount_buf, "{s}/{s}", .{ path, entry.name }) catch continue;
+                            detachMount(self.io, self.allocator, mount, child_mod);
+                            tmp.deleteDir(self.io, entry.name) catch {};
+                        };
+                    },
+                    .convert => if (std.mem.startsWith(u8, entry.name, "cask_convert_"))
+                        tmp.deleteTree(self.io, entry.name) catch {},
+                }
+            }
+        }
+    }
+
     /// Install a cask. Downloads, verifies SHA256, and installs based on artifact type.
     /// Returns the installed app path on success.
     pub fn install(self: *CaskInstaller, cask: *const Cask) CaskError![]const u8 {
         const artifact_type = self.artifact_type_override orelse cask.artifactType();
         if (artifact_type == .unknown) return CaskError.InstallFailed;
+
+        self.sweepStaleImages();
 
         // Determine target: prefix-aware sandbox / /Applications / ~/Applications.
         var app_dir_buf: AppDirBuf = undefined;
@@ -2058,8 +2153,6 @@ pub const CaskInstaller = struct {
         var mount_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const mount_point = try self.freshTempDir(&mount_buf, "mount", cask.token);
 
-        // Like Homebrew, mount a temporary raw copy without answering the
-        // license prompt. Only expand verified images before the volume check.
         var raw_dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var raw_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var raw_dir: ?[]const u8 = null;
@@ -2069,17 +2162,18 @@ pub const CaskInstaller = struct {
         // non-zero with the volume mounted, and the empty directory must go.
         // The kernel reaps stuck mounts on reboot if both fail.
         defer {
-            const detach_argv = [_][]const u8{ system_tools.hdiutil, "detach", mount_point, "-quiet" };
-            child_mod.runOrFail(self.io, self.allocator, &detach_argv) catch {};
+            detachMount(self.io, self.allocator, mount_point, child_mod);
             std.Io.Dir.deleteDirAbsolute(self.io, mount_point) catch {};
         }
-        const image = if (artifactIntegrity(cask.sha256) == .digest_pinned and try dmgHasLicense(self.io, dmg_path)) blk: {
+        // As Homebrew does, mount a copy without the license: malt must not
+        // agree to it for the user. Only pinned images, because nothing limits
+        // what unpinned bytes unpack to.
+        const licensed = artifactIntegrity(cask.sha256) == .digest_pinned and try licensedDmgRawSize(self.io, dmg_path) != null;
+        const image = if (licensed) blk: {
             raw_dir = try self.freshTempDir(&raw_dir_buf, "convert", cask.token);
             const raw = try std.mem.print(&raw_path_buf, "{s}/image.cdr", .{raw_dir.?});
-            const argv = [_][]const u8{ system_tools.hdiutil, "convert", "-quiet", "-format", "UDTO", "-o", raw, dmg_path };
-            const converted = child_mod.runOrFail(self.io, self.allocator, &argv);
-            if (!self.put_back and signals.isInterrupted()) return error.UserInterrupted;
-            try converted;
+            try convertDmg(self.io, self.allocator, dmg_path, raw, !self.put_back, child_mod);
+            self.license_skipped = true;
             break :blk raw;
         } else dmg_path;
         attachDmg(self.io, self.allocator, image, mount_point, self.attach_waits_ms, !self.put_back, child_mod) catch |e|
@@ -4034,6 +4128,10 @@ const FakeHdiutil = struct {
     var detaches: usize = 0;
     var last_detach_buf: [64]u8 = undefined;
     var last_detach: []const u8 = "";
+    /// How many detaches answer "Resource busy"; a forced one never does.
+    var busy_detaches: usize = 0;
+    var convert_outcomes: []const Outcome = &.{};
+    var converts: usize = 0;
     var replayed_buf: [256]u8 = undefined;
     var replayed: []const u8 = "";
 
@@ -4045,10 +4143,35 @@ const FakeHdiutil = struct {
         infos = 0;
         detaches = 0;
         last_detach = "";
+        busy_detaches = 0;
+        convert_outcomes = &.{};
+        converts = 0;
         replayed = "";
     }
 
-    pub fn run(_: std.Io, allocator: std.mem.Allocator, argv: []const []const u8) child_mod.ChildError!child_mod.RunReport {
+    fn scriptConvert(outcomes: []const Outcome) void {
+        script(&.{}, "");
+        convert_outcomes = outcomes;
+    }
+
+    /// A convert refuses an output that exists, and a failed one leaves a
+    /// partial output. `-quiet` drops the reason.
+    fn convert(io: std.Io, argv: []const []const u8) Outcome {
+        var out: []const u8 = "";
+        var quiet = false;
+        for (argv, 0..) |arg, i| {
+            if (std.mem.eql(u8, arg, "-o")) out = argv[i + 1];
+            if (std.mem.eql(u8, arg, "-quiet")) quiet = true;
+        }
+        const file = std.Io.Dir.createFileAbsolute(io, out, .{ .exclusive = true }) catch
+            return .{ .code = 1, .stderr = if (quiet) "" else "hdiutil: convert failed - File exists\n" };
+        file.close(io);
+        const o = convert_outcomes[converts];
+        converts += 1;
+        return .{ .code = o.code, .stderr = if (quiet) "" else o.stderr };
+    }
+
+    pub fn run(io: std.Io, allocator: std.mem.Allocator, argv: []const []const u8) child_mod.ChildError!child_mod.RunReport {
         const verb = argv[1];
         if (std.mem.eql(u8, verb, "info")) {
             infos += 1;
@@ -4063,11 +4186,18 @@ const FakeHdiutil = struct {
             attaches += 1;
             return .{ .code = o.code, .stdout = empty, .stderr = try allocator.dupe(u8, o.stderr) };
         }
+        if (std.mem.eql(u8, verb, "convert")) {
+            const o = convert(io, argv);
+            return .{ .code = o.code, .stdout = empty, .stderr = try allocator.dupe(u8, o.stderr) };
+        }
         std.debug.assert(std.mem.eql(u8, verb, "detach"));
         detaches += 1;
         @memcpy(last_detach_buf[0..argv[2].len], argv[2]);
         last_detach = last_detach_buf[0..argv[2].len];
-        return .{ .code = 0, .stdout = empty, .stderr = try allocator.alloc(u8, 0) };
+        const forced = std.mem.eql(u8, argv[argv.len - 1], "-force");
+        const busy = !forced and busy_detaches > 0;
+        if (busy) busy_detaches -= 1;
+        return .{ .code = if (busy) 16 else 0, .stdout = empty, .stderr = try allocator.alloc(u8, 0) };
     }
 
     pub fn replay(_: std.Io, report: child_mod.RunReport) void {
@@ -4262,30 +4392,242 @@ test "attachDmg does not retry an image the service rejects, and leaks no device
     try std.testing.expectEqualStrings("hdiutil: attach failed - image not recognized\n", FakeHdiutil.replayed);
 }
 
-test "dmgHasLicense checks only the bounded resource fork, including split keys" {
+/// Write `data`, an XML region and a UDIF trailer that points at the region.
+fn writeUdif(io: std.Io, path: []const u8, data: []const u8, xml: []const u8, sectors: u64) !void {
+    var trailer: [512]u8 = @splat(0);
+    @memcpy(trailer[0..4], "koly");
+    std.mem.writeInt(u64, trailer[216..224], data.len, .big);
+    std.mem.writeInt(u64, trailer[224..232], xml.len, .big);
+    std.mem.writeInt(u64, trailer[492..500], sectors, .big);
+    const file = try std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = true });
+    defer file.close(io);
+    for ([_][]const u8{ data, xml, &trailer }) |part| try file.writeStreamingAll(io, part);
+}
+
+fn licenseTestPath(buf: []u8) ![]const u8 {
+    return std.mem.print(buf, "/tmp/malt_license_{d}_{d}.dmg", .{ std.c.getpid(), dmg_test_seq.fetchAdd(1, .monotonic) });
+}
+
+test "licensedDmgRawSize reads the resource fork the trailer names, including split keys" {
     const io = std.testing.io;
     var path_buf: [128]u8 = undefined;
-    const path = try std.mem.print(&path_buf, "/tmp/malt_license_{d}_{d}.dmg", .{ std.c.getpid(), dmg_test_seq.fetchAdd(1, .monotonic) });
-    const file = try std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true });
+    const path = try licenseTestPath(&path_buf);
     defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
-    defer file.close(io);
-    var image: [8224 + 512]u8 = @splat(0);
-    const trailer = image[8224..];
-    @memcpy(trailer[0..4], "koly");
     const key = "<key>LPic</key>";
-    @memcpy(image[8188..][0..key.len], key);
-    std.mem.writeInt(u64, trailer[224..232], 8224, .big);
-    try file.writePositionalAll(io, &image, 0);
-    try std.testing.expect(try dmgHasLicense(io, path));
+    const data: [8192]u8 = @splat(0);
+
+    // A real image keeps its data before the XML, so the offset is not 0.
+    try writeUdif(io, path, &data, key, 3);
+    try std.testing.expectEqual(@as(?u64, 3 * 512), try licensedDmgRawSize(io, path));
+
+    // The key crosses the end of the first read.
+    var split: [8224]u8 = @splat(0);
+    @memcpy(split[8188..][0..key.len], key);
+    try writeUdif(io, path, &data, &split, 3);
+    try std.testing.expectEqual(@as(?u64, 3 * 512), try licensedDmgRawSize(io, path));
 
     // The same bytes in the data fork are not a license.
-    std.mem.writeInt(u64, trailer[224..232], 8192, .big);
-    try file.writePositionalAll(io, trailer, 8224);
-    try std.testing.expect(!try dmgHasLicense(io, path));
+    try writeUdif(io, path, &split, "<plist/>", 3);
+    try std.testing.expectEqual(@as(?u64, null), try licensedDmgRawSize(io, path));
 
-    std.mem.writeInt(u64, trailer[216..224], std.math.maxInt(u64), .big);
-    try file.writePositionalAll(io, trailer, 8224);
-    try std.testing.expect(!try dmgHasLicense(io, path));
+    // A sector count from a hostile trailer must not overflow.
+    try writeUdif(io, path, &data, key, std.math.maxInt(u64));
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), try licensedDmgRawSize(io, path));
+}
+
+test "licensedDmgRawSize ignores a trailer that points outside the image" {
+    const io = std.testing.io;
+    var path_buf: [128]u8 = undefined;
+    const path = try licenseTestPath(&path_buf);
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    const key = "<key>LPic</key>";
+    const end = 64 + key.len;
+    const data: [64]u8 = @splat(0);
+
+    for ([_][2]u64{
+        // Starts inside and ends one byte into the trailer.
+        .{ 64, key.len + 1 },
+        .{ end + 1, key.len },
+        .{ std.math.maxInt(u64), key.len },
+        .{ 64, std.math.maxInt(u64) },
+    }) |row| {
+        try writeUdif(io, path, &data, key, 3);
+        const file = try std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_write });
+        defer file.close(io);
+        var raw: [16]u8 = undefined;
+        std.mem.writeInt(u64, raw[0..8], row[0], .big);
+        std.mem.writeInt(u64, raw[8..16], row[1], .big);
+        try file.writePositionalAll(io, &raw, end + 216);
+        std.testing.expectEqual(@as(?u64, null), try licensedDmgRawSize(io, path)) catch |e| {
+            std.debug.print("offset {d} length {d}\n", .{ row[0], row[1] });
+            return e;
+        };
+    }
+
+    // Too short for a trailer, and a trailer without the magic.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "koly" });
+    try std.testing.expectEqual(@as(?u64, null), try licensedDmgRawSize(io, path));
+    const zeros: [1024]u8 = @splat(0);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = &zeros });
+    try std.testing.expectEqual(@as(?u64, null), try licensedDmgRawSize(io, path));
+}
+
+const full_disk_stderr = "hdiutil: convert failed - No space left on device\n";
+
+test "convertDmg shows the reason hdiutil gives, and does not try again" {
+    // Without the reason a full disk reads as a broken cask.
+    var raw_buf: [128]u8 = undefined;
+    const raw = try licenseTestPath(&raw_buf);
+    defer std.Io.Dir.deleteFileAbsolute(std.testing.io, raw) catch {};
+    FakeHdiutil.scriptConvert(&.{ .{ .code = 1, .stderr = full_disk_stderr }, .{ .code = 0, .stderr = "" } });
+    try std.testing.expectError(error.NonZeroExit, convertDmg(std.testing.io, std.testing.allocator, fake_dmg, raw, true, FakeHdiutil));
+    try std.testing.expectEqualStrings(full_disk_stderr, FakeHdiutil.replayed);
+    try std.testing.expectEqual(@as(usize, 1), FakeHdiutil.converts);
+}
+
+test "convertDmg reports a Ctrl-C, not hdiutil's text" {
+    defer signals.setInterruptedForTest(false);
+    var raw_buf: [128]u8 = undefined;
+    const raw = try licenseTestPath(&raw_buf);
+    defer std.Io.Dir.deleteFileAbsolute(std.testing.io, raw) catch {};
+    FakeHdiutil.scriptConvert(&.{.{ .code = 130, .stderr = "hdiutil: convert canceled\n" }});
+    signals.setInterruptedForTest(true);
+    try std.testing.expectError(error.UserInterrupted, convertDmg(std.testing.io, std.testing.allocator, fake_dmg, raw, true, FakeHdiutil));
+    try std.testing.expectEqualStrings("", FakeHdiutil.replayed);
+}
+
+test "convertDmg converts again when a Ctrl-C ends the convert of a put-back" {
+    // The old version is already gone; a stopped put-back leaves none.
+    defer signals.setInterruptedForTest(false);
+    var raw_buf: [128]u8 = undefined;
+    const raw = try licenseTestPath(&raw_buf);
+    defer std.Io.Dir.deleteFileAbsolute(std.testing.io, raw) catch {};
+    FakeHdiutil.scriptConvert(&.{ .{ .code = 130, .stderr = "" }, .{ .code = 0, .stderr = "" } });
+    signals.setInterruptedForTest(true);
+    try convertDmg(std.testing.io, std.testing.allocator, fake_dmg, raw, false, FakeHdiutil);
+    try std.testing.expectEqual(@as(usize, 2), FakeHdiutil.converts);
+}
+
+test "convertDmg gives up on a put-back that fails twice" {
+    // The interrupt flag stays set, so a retry rule without a bound never ends.
+    defer signals.setInterruptedForTest(false);
+    var raw_buf: [128]u8 = undefined;
+    const raw = try licenseTestPath(&raw_buf);
+    defer std.Io.Dir.deleteFileAbsolute(std.testing.io, raw) catch {};
+    FakeHdiutil.scriptConvert(&.{ .{ .code = 130, .stderr = "" }, .{ .code = 1, .stderr = full_disk_stderr }, .{ .code = 0, .stderr = "" } });
+    signals.setInterruptedForTest(true);
+    try std.testing.expectError(error.NonZeroExit, convertDmg(std.testing.io, std.testing.allocator, fake_dmg, raw, false, FakeHdiutil));
+    try std.testing.expectEqual(@as(usize, 2), FakeHdiutil.converts);
+    try std.testing.expectEqualStrings(full_disk_stderr, FakeHdiutil.replayed);
+}
+
+test "detachMount forces a volume that stays busy" {
+    // The raw copy is deleted next; an image that stays attached keeps its
+    // blocks allocated until a reboot.
+    FakeHdiutil.script(&.{}, "");
+    FakeHdiutil.busy_detaches = 1;
+    detachMount(std.testing.io, std.testing.allocator, fake_mount, FakeHdiutil);
+    try std.testing.expectEqual(@as(usize, 2), FakeHdiutil.detaches);
+    try std.testing.expectEqualStrings(fake_mount, FakeHdiutil.last_detach);
+
+    FakeHdiutil.script(&.{}, "");
+    detachMount(std.testing.io, std.testing.allocator, fake_mount, FakeHdiutil);
+    try std.testing.expectEqual(@as(usize, 1), FakeHdiutil.detaches);
+}
+
+/// An installer over `<base>/prefix` for tests that need only its temp tree.
+fn tempTreeInstaller(io: std.Io, a: std.mem.Allocator, base: []const u8) !CaskInstaller {
+    const prefix = try a.printSentinel("{s}/prefix", .{base}, 0);
+    try std.Io.Dir.cwd().createDirPath(io, try a.print("{s}/tmp", .{prefix}));
+    return .{ .allocator = a, .io = io, .environ = .empty, .prefix = prefix, .cache_dir = unused_cache_dir, .db = undefined, .progress = null };
+}
+
+test "sweepStaleImages removes a killed run's copies and nothing else" {
+    // A raw copy can hold gigabytes, and nothing else ever deletes it.
+    if (builtin.target.os.tag != .macos) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init(std.heap.c_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try a.print("/tmp/malt_cask_sweep_{d}_{d}", .{ std.c.getpid(), dmg_test_seq.fetchAdd(1, .monotonic) });
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    var installer = try tempTreeInstaller(io, a, base);
+
+    const tmp = try a.print("{s}/tmp", .{installer.prefix});
+    const keep = try a.print("{s}/keep", .{base});
+    for ([_][]const u8{
+        try a.print("{s}/cask_convert_a_0", .{tmp}),
+        try a.print("{s}/cask_convert_b_0", .{tmp}),
+        try a.print("{s}/cask_mount_a_0", .{tmp}),
+        try a.print("{s}/other_0", .{tmp}),
+        keep,
+    }) |dir| {
+        try std.Io.Dir.cwd().createDirPath(io, dir);
+        if (std.mem.find(u8, dir, "cask_mount_") == null)
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try a.print("{s}/image.cdr", .{dir}), .data = "raw" });
+    }
+    // A planted link must not lead the delete out of the temp tree.
+    try std.Io.Dir.symLinkAbsolute(io, keep, try a.print("{s}/cask_convert_link", .{tmp}), .{});
+
+    installer.sweepStaleImages();
+
+    for ([_][]const u8{ "cask_convert_a_0", "cask_convert_b_0", "cask_mount_a_0" }) |name|
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, try a.print("{s}/{s}", .{ tmp, name }), .{}));
+    try std.Io.Dir.accessAbsolute(io, try a.print("{s}/other_0/image.cdr", .{tmp}), .{});
+    try std.Io.Dir.accessAbsolute(io, try a.print("{s}/image.cdr", .{keep}), .{});
+    var link_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    _ = try std.Io.Dir.readLinkAbsolute(io, try a.print("{s}/cask_convert_link", .{tmp}), &link_buf);
+
+    // Every install clears them, also one that then fails.
+    const again = try a.print("{s}/cask_convert_a_1", .{tmp});
+    try std.Io.Dir.cwd().createDirPath(io, again);
+    var cask = try parseCask(a,
+        \\{"token":"sweeper","name":["Sweeper"],"version":"1.0","url":"https://example.invalid/s.dmg","sha256":"no_check","artifacts":[{"app":["S.app"]}]}
+    );
+    defer cask.deinit();
+    installer.offline = true;
+    if (installer.install(&cask)) |_| return error.TestUnexpectedResult else |_| {}
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, again, .{}));
+
+    // A prefix with no temp tree has nothing to sweep.
+    try std.Io.Dir.cwd().deleteTree(io, tmp);
+    installer.sweepStaleImages();
+}
+
+test "rawCopyShortfall refuses only a pinned licensed image that cannot fit" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try a.print("/tmp/malt_cask_space_{d}_{d}", .{ std.c.getpid(), dmg_test_seq.fetchAdd(1, .monotonic) });
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    var installer = try tempTreeInstaller(io, a, base);
+    const path = try a.print("{s}/app.dmg", .{base});
+
+    // 4 EiB fits on no disk. A killed run's copy goes before the count.
+    const stale = try a.print("{s}/tmp/cask_convert_a_0", .{installer.prefix});
+    try std.Io.Dir.cwd().createDirPath(io, stale);
+    const huge: u64 = 1 << 53;
+    try writeUdif(io, path, "", "<key>LPic</key>", huge);
+    const short = installer.rawCopyShortfall(path, true) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(huge * 512, short.needed);
+    try std.testing.expect(short.free > 0 and short.free < short.needed);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, stale, .{}));
+    // An image with no digest is never copied.
+    try std.testing.expect(installer.rawCopyShortfall(path, false) == null);
+
+    try writeUdif(io, path, "", "<key>LPic</key>", 1);
+    try std.testing.expect(installer.rawCopyShortfall(path, true) == null);
+    // No license, so no copy, whatever the size.
+    try writeUdif(io, path, "", "<plist/>", huge);
+    try std.testing.expect(installer.rawCopyShortfall(path, true) == null);
+
+    // Free space that cannot be read must not block an upgrade.
+    try writeUdif(io, path, "", "<key>LPic</key>", huge);
+    try std.Io.Dir.cwd().deleteTree(io, try a.print("{s}/tmp", .{installer.prefix}));
+    try std.testing.expect(installer.rawCopyShortfall(path, true) == null);
 }
 
 /// Install a file that is not a disk image, so each attach fails at once.
