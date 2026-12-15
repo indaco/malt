@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # A quiet child must receive trickled keys within the uninstall guard's window,
-# even when the host coalesces short sleeps into much longer waits.
+# even when the host coalesces short sleeps into much longer waits. A stall in a
+# paste must show in the gap the driver reports, so a caller can retry that run.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -44,6 +45,8 @@ out=$(
       while (sysread(STDIN, my $buf, 64)) { last if index($buf, "q") >= 0 }
     ' <<'ACTIONS'
 trickle 1 0.03 x
+paste 0.4 x x
+paste 0 x x
 put q
 quitwait 1.5
 ACTIONS
@@ -60,6 +63,12 @@ grep -q '^EXIT_STATUS=0$' <<<"$out" || {
 gap=$(sed -n 's/^TRICKLE_MAX_GAP=//p' <<<"$out")
 if ! awk -v g="$gap" 'BEGIN { exit !(g != "" && g < 0.25) }'; then
   echo "FAIL: completed PTY writes introduced a quiet window (${gap}s)" >&2
+  exit 1
+fi
+# A hidden stall makes a correct confirm look like a guard that failed.
+paste_gaps=$(sed -n 's/^PASTE_MAX_GAP=//p' <<<"$out" | xargs)
+if ! awk -v g="$paste_gaps" 'BEGIN { exit !(split(g, v, " ") == 2 && v[1] >= 0.4 && v[2] < 0.25) }'; then
+  echo "FAIL: the driver must report the gap of each paste, want >=0.4 then <0.25 (got '$paste_gaps')" >&2
   exit 1
 fi
 echo "PASS: trickled PTY input stays continuous with coalesced sleeps (${gap}s)"
