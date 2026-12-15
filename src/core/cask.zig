@@ -1501,7 +1501,7 @@ pub const CaskInstaller = struct {
         return cache_path;
     }
 
-    /// Remove the mounts and raw copies a killed run left under
+    /// Remove the mounts and image copies a killed run left under
     /// `<prefix>/tmp`. The caller holds the malt lock, so no live install owns
     /// them. Mounts go first, because an attached image holds its copy.
     fn sweepStaleImages(self: *CaskInstaller) void {
@@ -2146,10 +2146,10 @@ pub const CaskInstaller = struct {
         var mount_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const mount_point = try self.freshTempDir(&mount_buf, "mount", cask.token);
 
-        var raw_dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        var raw_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        var raw_dir: ?[]const u8 = null;
-        defer if (raw_dir) |dir| std.Io.Dir.cwd().deleteTree(self.io, dir) catch {};
+        var copy_dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var copy_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var copy_dir: ?[]const u8 = null;
+        defer if (copy_dir) |dir| std.Io.Dir.cwd().deleteTree(self.io, dir) catch {};
 
         // Unmount on any exit, also after a failed attach: hdiutil can exit
         // non-zero with the volume mounted, and the empty directory must go.
@@ -2162,8 +2162,8 @@ pub const CaskInstaller = struct {
         // agree to it for the user. The copy holds the same bytes, so it
         // does not change what the volume can hold.
         const image = if (try hasEmbeddedLicense(self.io, dmg_path)) blk: {
-            raw_dir = try self.freshTempDir(&raw_dir_buf, "convert", cask.token);
-            const copy = try std.mem.print(&raw_path_buf, "{s}/image.dmg", .{raw_dir.?});
+            copy_dir = try self.freshTempDir(&copy_dir_buf, "convert", cask.token);
+            const copy = try std.mem.print(&copy_path_buf, "{s}/image.dmg", .{copy_dir.?});
             copyWithoutLicense(self.io, dmg_path, copy) catch return error.InstallFailed;
             self.license_skipped = true;
             break :blk copy;
@@ -4504,7 +4504,7 @@ test "copyWithoutLicense masks a read-only copy and keeps the source" {
 }
 
 test "detachMount forces a volume that stays busy" {
-    // The raw copy is deleted next; an image that stays attached keeps its
+    // The image copy is deleted next; an image that stays attached keeps its
     // blocks allocated until a reboot.
     FakeHdiutil.script(&.{}, "");
     FakeHdiutil.busy_detaches = 1;
@@ -4525,7 +4525,7 @@ fn tempTreeInstaller(io: std.Io, a: std.mem.Allocator, base: []const u8) !CaskIn
 }
 
 test "sweepStaleImages removes a killed run's copies and nothing else" {
-    // A raw copy can hold gigabytes, and nothing else ever deletes it.
+    // A copy a killed run left can fill the disk, and nothing else deletes it.
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
     var threaded: std.Io.Threaded = .init(std.heap.c_allocator, .{});
     defer threaded.deinit();

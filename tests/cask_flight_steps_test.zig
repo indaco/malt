@@ -2125,7 +2125,21 @@ test "a rollback to a licensed image says so" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
     defer threaded.deinit();
     const io = threaded.io();
-    try seedBoxToBrokenDmg(io, &fx);
+    try test_io.cwd().createDirPath(io, fx.p("cache/Cask"));
+    try test_io.cwd().createDirPath(io, fx.p("tmp"));
+    // 2.0 is installed; 1.0 is in history as a licensed disk image.
+    const app_path = fx.p("Applications/Box.app");
+    try putFile(io, fx.p("Applications/Box.app/Contents/MacOS/box"), "2.0");
+    {
+        var db = try sqlite.Database.open(fx.p("db/malt.db"));
+        defer db.close();
+        try schema.initSchema(&db);
+        var c2 = try cask.parseCaskWithMajor(testing.allocator,
+            \\{"token":"box","name":["Box"],"version":"2.0","url":"https://example.invalid/box-2.0.zip","sha256":"no_check","artifacts":[{"app":["Box.app"]}]}
+        , null);
+        defer c2.deinit();
+        try cask.recordInstall(&db, &c2, app_path, null);
+    }
     try seedDmgHistory(io, &fx, "box", "1.0", try licensedDmg(io, &fx, "Box.app", "box", "1.0"));
 
     var captured: std.ArrayList(u8) = .empty;
