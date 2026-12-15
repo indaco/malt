@@ -3640,30 +3640,35 @@ const LatePeer = struct {
     }
 
     fn serve(self: *LatePeer) void {
-        if (!self.short_then_whole) return self.serveOne(self.declared_extra, self.truncate);
-        self.serveOne(1, true);
-        self.serveOne(0, false);
+        if (!self.short_then_whole) {
+            _ = self.serveOne(self.declared_extra, self.truncate);
+            return;
+        }
+        if (!self.serveOne(1, true)) return;
+        _ = self.serveOne(0, false);
     }
 
-    fn serveOne(self: *LatePeer, declared_extra: usize, truncate: bool) void {
-        const stream = self.listener.accept(self.io) catch return;
+    /// Whether a request arrived. A bare connect (`knock`) carries none, so a
+    /// peer that saw none must not wait for a second connection.
+    fn serveOne(self: *LatePeer, declared_extra: usize, truncate: bool) bool {
+        const stream = self.listener.accept(self.io) catch return false;
         defer stream.close(self.io);
         var rbuf: [4 * 1024]u8 = undefined;
         var wbuf: [4 * 1024]u8 = undefined;
         var reader = stream.reader(self.io, &rbuf);
         var writer = stream.writer(self.io, &wbuf);
         var srv = std.http.Server.init(&reader.interface, &writer.interface);
-        _ = srv.receiveHead() catch return;
+        _ = srv.receiveHead() catch return false;
         const w = &writer.interface;
-        w.print("HTTP/1.1 {s}\r\n", .{self.status_line}) catch return;
-        if (self.encoding) |enc| w.print("content-encoding: {s}\r\n", .{enc}) catch return;
+        w.print("HTTP/1.1 {s}\r\n", .{self.status_line}) catch return true;
+        if (self.encoding) |enc| w.print("content-encoding: {s}\r\n", .{enc}) catch return true;
         if (self.chunked)
-            w.writeAll("transfer-encoding: chunked\r\n\r\n") catch return
+            w.writeAll("transfer-encoding: chunked\r\n\r\n") catch return true
         else if (self.close_delimited)
-            w.writeAll("connection: close\r\n\r\n") catch return
+            w.writeAll("connection: close\r\n\r\n") catch return true
         else
-            w.print("content-length: {d}\r\n\r\n", .{self.body.len + declared_extra}) catch return;
-        w.flush() catch return;
+            w.print("content-length: {d}\r\n\r\n", .{self.body.len + declared_extra}) catch return true;
+        w.flush() catch return true;
         self.pause(50);
 
         const sent = if (self.stall) self.body.len / 2 else self.body.len;
@@ -3671,18 +3676,19 @@ const LatePeer = struct {
         var off: usize = 0;
         while (off < sent) {
             const part = self.body[off..@min(off + step, sent)];
-            if (self.chunked) w.print("{x}\r\n", .{part.len}) catch return;
-            w.writeAll(part) catch return;
-            if (self.chunked) w.writeAll("\r\n") catch return;
-            w.flush() catch return;
+            if (self.chunked) w.print("{x}\r\n", .{part.len}) catch return true;
+            w.writeAll(part) catch return true;
+            if (self.chunked) w.writeAll("\r\n") catch return true;
+            w.flush() catch return true;
             off += part.len;
             if (self.piece != 0) self.pause(1);
         }
-        if (self.chunked and !truncate) w.writeAll("0\r\n\r\n") catch return;
-        w.flush() catch return;
-        if (truncate) return;
+        if (self.chunked and !truncate) w.writeAll("0\r\n\r\n") catch return true;
+        w.flush() catch return true;
+        if (truncate) return true;
         // Keep the socket open until the client has read the body.
         _ = reader.interface.peekByte() catch {};
+        return true;
     }
 
     // Frees `serve` when the client never connected, so `join` cannot hang.
@@ -3721,8 +3727,9 @@ const LateOpts = struct {
     cancel: ?*const fn () bool = null,
     /// Total deadline of the body read; the watchdog ticks at a quarter of it.
     timeout_ns: ?u64 = null,
-    /// A non-empty retry schedule, with a head deadline short enough that a
-    /// wrongly retried stall fails fast.
+    /// A non-empty retry schedule. The head deadline is generous so a slow
+    /// runner cannot fail a correct retry; only a wrongly retried stall waits
+    /// it out, and it still fails as `HeadTimeout`.
     retry: bool = false,
 };
 
@@ -3748,7 +3755,7 @@ fn lateGetWith(peer_cfg: LatePeer, cap: usize, opts: LateOpts) GetError!LateResu
     http.retry_backoff_ms = &.{};
     if (opts.retry) {
         http.retry_backoff_ms = &.{1};
-        http.head_timeout_ns = 500 * std.time.ns_per_ms;
+        http.head_timeout_ns = 5 * std.time.ns_per_s;
     }
     if (opts.cancel) |c| http.cancel = c;
     if (opts.timeout_ns) |ns| http.timeout_ns = ns;
