@@ -16,6 +16,8 @@
 #   put BYTES         like send, but returns at once (no trailing settle)
 #   trickle SECS DELAY BYTES  send BYTES every DELAY seconds for SECS;
 #                     prints "TRICKLE_MAX_GAP=<secs>", the longest gap between sends
+#   paste SECS A B    put A, pause SECS, put B; prints "PASTE_MAX_GAP=<secs>",
+#                     the longest gap between writes
 #   pause SECS        keep capturing for exactly SECS
 #   settle [secs]     read+capture until output goes idle (default 0.6s window)
 #   resize COLS ROWS  TIOCSWINSZ the pty; the kernel delivers SIGWINCH
@@ -89,11 +91,20 @@ sub unescape {
 
 # Write `data` while still reading the child's output: a large paste would
 # otherwise deadlock once the child blocks writing a frame nobody reads.
+# Each gap runs from before one write to after the next, so a stall on either
+# side of a write counts.
+my ($last_write, $max_gap) = (undef, 0);
 sub send_bytes {
   my ($data) = @_;
   $pty->blocking(0);
   while (length $data) {
+    my $before = time;
     my $n = syswrite($pty, $data, 512);
+    if ($n) {
+      my $gap = time - ($last_write // $before);
+      $max_gap = $gap if $gap > $max_gap;
+      $last_write = $before;
+    }
     last if !defined $n && !$!{EAGAIN};    # the child is gone (EIO)
     substr($data, 0, $n) = '' if $n;
     if ($sel->can_read(0)) {
@@ -137,6 +148,13 @@ while (my $line = <STDIN>) {
     }
     # A stalled runner can open a quiet window the app reads as "input stopped".
     print "TRICKLE_MAX_GAP=$gap\n";
+  } elsif ($op eq 'paste') {
+    my ($secs, $first, $second) = split /\s+/, $rest, 3;
+    ($last_write, $max_gap) = (undef, 0);
+    send_bytes(unescape($first));
+    drain($secs, 99);
+    send_bytes(unescape($second));
+    print "PASTE_MAX_GAP=$max_gap\n";
   } elsif ($op eq 'pause') {
     drain($rest, 99);
   } elsif ($op eq 'settle') {
