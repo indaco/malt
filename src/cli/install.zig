@@ -1797,6 +1797,13 @@ pub fn warnSkippedWrappers(allocator: std.mem.Allocator, c: *const cask_mod.Cask
     }
 }
 
+const skipped_license_fmt = "{s} comes with a license agreement that malt did not show; the vendor's terms still apply";
+
+/// The install accepts nothing for the user, so tell them the license exists.
+pub fn warnSkippedLicense(installer: *const cask_mod.CaskInstaller, token: []const u8, sink: OutputSink) void {
+    if (installer.license_skipped) sink.warn(skipped_license_fmt, .{token});
+}
+
 /// An empty install has a cause the user can read; any other error keeps its name.
 pub fn reportCaskInstallFailure(allocator: std.mem.Allocator, c: *const cask_mod.Cask, e: anyerror, sink: OutputSink) void {
     switch (e) {
@@ -2117,6 +2124,7 @@ fn installCask(
 
     sink.success("{s} {s} installed", .{ cask.token, cask.version });
     warnSkippedWrappers(allocator, &cask, sink);
+    warnSkippedLicense(&installer, cask.token, sink);
     printCaskCaveats(allocator, prefix, &cask, app_path, sink);
 }
 
@@ -2950,6 +2958,18 @@ test "warnSkippedWrappers is silent without wrappers" {
     defer cap.deinit();
     warnSkippedWrappers(std.testing.allocator, &c, cap.sink());
     try std.testing.expectEqual(@as(usize, 0), cap.lines.items.len);
+}
+
+test "warnSkippedLicense speaks only when an install passed over a license" {
+    var installer: cask_mod.CaskInstaller = .init(std.testing.io, .empty, std.testing.allocator, undefined, "/p", "/c");
+    var cap: WarnCapture = .{};
+    defer cap.deinit();
+    warnSkippedLicense(&installer, "vault", cap.sink());
+    try std.testing.expectEqual(@as(usize, 0), cap.lines.items.len);
+    installer.license_skipped = true;
+    warnSkippedLicense(&installer, "vault", cap.sink());
+    try std.testing.expectEqual(@as(usize, 1), cap.lines.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, cap.lines.items[0], "vault comes with a license agreement"));
 }
 
 test "printCaveats writes a header then one expanded line per text line" {

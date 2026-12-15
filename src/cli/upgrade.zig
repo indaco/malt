@@ -1504,6 +1504,7 @@ fn upgradeRoutedTapCask(
     installer.offline = ctx.offline;
     // Spares the prefetched artefact from the uninstall's cache sweep.
     installer.prefetched_artifact = prefetched;
+    if (prefetched) |p| try requireRawCopySpace(&installer, token, p, !rb_info.checksum_opted_out);
     // Keep the old version reachable: a failed install below puts it back.
     installer.retain_history = true;
     installer.allow_running_app = true;
@@ -1564,6 +1565,18 @@ fn upgradeRoutedTapCask(
 
     restoreCaskPin(db, token, was_pinned);
     return .upgraded;
+}
+
+/// Refuse an upgrade whose licensed image has no room for its raw copy. After
+/// the uninstall it is too late: the put-back needs the same disk.
+fn requireRawCopySpace(installer: *cask_mod.CaskInstaller, token: []const u8, image: []const u8, digest_pinned: bool) error{Aborted}!void {
+    const short = installer.rawCopyShortfall(image, digest_pinned) orelse return;
+    const mb = 1024 * 1024;
+    output.err(
+        "Not enough disk space to upgrade {s}: its disk image unpacks to {d} MB and {d} MB are free (installed version left in place)",
+        .{ token, short.needed / mb, short.free / mb },
+    );
+    return error.Aborted;
 }
 
 /// Backfill the `casks.tap` column once we've discovered the owning tap
@@ -1964,6 +1977,7 @@ fn upgradeCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []const 
     // Consumed by `install` below and spared by `uninstall`, so the bytes are
     // fetched exactly once even when the cask pins no digest to revalidate.
     installer.prefetched_artifact = prefetched;
+    try requireRawCopySpace(&installer, token, prefetched, cask_mod.artifactIntegrity(parsed_cask.sha256) == .digest_pinned);
 
     db.beginTransaction() catch |txn_err| {
         output.err(
@@ -2066,6 +2080,7 @@ fn upgradeCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []const 
 
     output.success("{s} upgraded to {s}", .{ token, parsed_cask.version });
     install_mod.warnSkippedWrappers(allocator, &parsed_cask, install_sink_mod.terminal);
+    install_mod.warnSkippedLicense(&installer, token, install_sink_mod.terminal);
     return .upgraded;
 }
 
