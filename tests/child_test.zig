@@ -70,3 +70,28 @@ test "run truncates an over-cap stream to the cap without hanging" {
     try std.testing.expectEqual(@as(usize, 256 * 1024), report.stderr.len);
     try std.testing.expectEqual(@as(usize, 0), report.stdout.len);
 }
+
+test "run gives the child no stdin, so a hidden prompt cannot hang malt" {
+    // Output is captured, so the user never sees a question the child asks.
+    // Inherited, `hdiutil` waits for a license answer until it is killed.
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    // The write end is closed, so a child that inherits stdin fails the test
+    // and does not hang it.
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    try std.testing.expectEqual(@as(isize, 6), std.c.write(fds[1], "answer", 6));
+    _ = std.c.close(fds[1]);
+    const saved = std.c.dup(0);
+    try std.testing.expect(saved >= 0);
+    _ = std.c.dup2(fds[0], 0);
+    _ = std.c.close(fds[0]);
+    defer {
+        _ = std.c.dup2(saved, 0);
+        _ = std.c.close(saved);
+    }
+    var report = try child.run(threaded.io(), std.testing.allocator, &.{"/bin/cat"});
+    defer report.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u8, 0), report.code);
+    try std.testing.expectEqualStrings("", report.stdout);
+}

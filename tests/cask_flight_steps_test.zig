@@ -1955,6 +1955,10 @@ test "rollback runs the outgoing version's uninstall steps and drops its declare
 /// Seeds box 1.0 (a zip in history) as installed and serves 2.0 as a
 /// cached file that is not a disk image, so the 2.0 attach fails at once.
 fn seedBoxToBrokenDmg(io: std.Io, fx: *Fixture) !void {
+    return seedBoxToDmg(io, fx, "not a disk image");
+}
+
+fn seedBoxToDmg(io: std.Io, fx: *Fixture, dmg_bytes: []const u8) !void {
     const a = fx.arena.allocator();
     try test_io.cwd().createDirPath(io, fx.p("cache/Cask"));
     try test_io.cwd().createDirPath(io, fx.p("tmp"));
@@ -1972,7 +1976,6 @@ fn seedBoxToBrokenDmg(io: std.Io, fx: *Fixture) !void {
         try cask.recordInstall(&db, &c1, app_path, null);
         try cask.recordCaskVersion(&db, "box", "1.0", c1.url, c1.sha256, "zip", fx.p("cache/Cask/box-1.0.zip"));
     }
-    const dmg_bytes = "not a disk image";
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(dmg_bytes, &digest, .{});
     try putFile(io, fx.p("cache/Cask/box-2.0.dmg"), dmg_bytes);
@@ -1984,8 +1987,11 @@ fn seedBoxToBrokenDmg(io: std.Io, fx: *Fixture) !void {
 /// Makes `version` in history a file that is not a disk image, so a
 /// put-back of it runs a real attach and hdiutil refuses the image.
 fn seedBrokenDmgHistory(io: std.Io, fx: *Fixture, token: []const u8, version: []const u8) !void {
+    return seedDmgHistory(io, fx, token, version, "not a disk image");
+}
+
+fn seedDmgHistory(io: std.Io, fx: *Fixture, token: []const u8, version: []const u8, bytes: []const u8) !void {
     const a = fx.arena.allocator();
-    const bytes = "not a disk image";
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
     const sha = std.fmt.bytesToHex(digest, .lower);
@@ -2478,4 +2484,218 @@ test "a Ctrl-C while an upgrade walks a suffix-less URL is not a failure" {
 
     try testing.expect(std.mem.find(u8, captured.items, "Interrupted.\n") != null);
     try testing.expect(std.mem.find(u8, captured.items, "Could not resolve the download URL") == null);
+}
+
+/// A UDIF trailer that declares a license and a size that fits on no disk.
+fn hugeLicensedDmg() [15 + 512]u8 {
+    const key = "<key>LPic</key>";
+    var image: [key.len + 512]u8 = @splat(0);
+    @memcpy(image[0..key.len], key);
+    const trailer = image[key.len..];
+    @memcpy(trailer[0..4], "koly");
+    std.mem.writeInt(u64, trailer[224..232], key.len, .big);
+    std.mem.writeInt(u64, trailer[492..500], 1 << 53, .big);
+    return image;
+}
+
+const license_resources =
+    \\<?xml version="1.0" encoding="UTF-8"?>
+    \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    \\<plist version="1.0"><dict>
+    \\<key>LPic</key><array><dict><key>Attributes</key><string>0x0000</string><key>ID</key><string>5000</string>
+    \\<key>Name</key><string>English</string><key>Data</key><data>AAAAAQAAAAAAAA==</data></dict></array>
+    \\<key>STR#</key><array><dict><key>Attributes</key><string>0x0000</string><key>ID</key><string>5000</string>
+    \\<key>Name</key><string>English</string><key>Data</key><data>AAYHRW5nbGlzaAVBZ3JlZQhEaXNhZ3JlZQVQcmludARTYXZlBFRlc3Q=</data></dict></array>
+    \\<key>TEXT</key><array><dict><key>Attributes</key><string>0x0000</string><key>ID</key><string>5000</string>
+    \\<key>Name</key><string>English</string><key>Data</key><data>Rml4dHVyZSBhZ3JlZW1lbnQ=</data></dict></array>
+    \\</dict></plist>
+;
+
+/// The copy at `plain.dmg` is taken before the license goes in, so a test can
+/// attach it.
+fn licensedDmg(io: std.Io, fx: *Fixture, app: []const u8, bin: []const u8, version: []const u8) ![]const u8 {
+    const a = fx.arena.allocator();
+    try putFile(io, try a.print("{s}/{s}/Contents/MacOS/{s}", .{ fx.p("dmgsrc"), app, bin }), version);
+    const image = fx.p("licensed.dmg");
+    try malt.child.runOrFail(io, a, &.{ "/usr/bin/hdiutil", "create", "-quiet", "-fs", "HFS+", "-srcfolder", fx.p("dmgsrc"), image });
+    try std.Io.Dir.copyFileAbsolute(image, fx.p("plain.dmg"), io, .{});
+    try putFile(io, fx.p("license.plist"), license_resources);
+    const report = try malt.child.run(io, a, &.{ "/usr/bin/hdiutil", "udifrez", image, "-xml", fx.p("license.plist") });
+    if (report.code != 0) return error.LicenseFixtureFailed;
+    return test_io.readFileAbsoluteAlloc(io, a, image, 16 * 1024 * 1024);
+}
+
+fn captureUpgrade(ctx: *const malt.app_ctx.AppCtx, token: []const u8, captured: *std.ArrayList(u8)) !void {
+    const prior_quiet = malt.output.isQuiet();
+    malt.output.setQuiet(false);
+    malt.output.beginStderrCapture(testing.allocator, captured);
+    defer {
+        malt.output.endStderrCapture();
+        malt.output.setQuiet(prior_quiet);
+    }
+    return malt.upgrade.execute(ctx, testing.allocator, &.{ "--cask", token });
+}
+
+fn expectVersion(io: std.Io, fx: *Fixture, token: []const u8, bin: []const u8, want: []const u8) !void {
+    const body = try test_io.readFileAbsoluteAlloc(io, testing.allocator, bin, 64);
+    defer testing.allocator.free(body);
+    try testing.expectEqualStrings(want, body);
+    var db = try sqlite.Database.open(fx.p("db/malt.db"));
+    defer db.close();
+    const row = (try cask.lookupInstalledChecked(&db, token)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(want, row.version());
+}
+
+fn expectNoDmgLeftovers(io: std.Io, fx: *Fixture) !void {
+    var dir = try std.Io.Dir.openDirAbsolute(io, fx.p("tmp"), .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        std.testing.expect(!std.mem.startsWith(u8, entry.name, "cask_")) catch |e| {
+            std.debug.print("left under tmp: {s}\n", .{entry.name});
+            return e;
+        };
+    }
+}
+
+const no_room_text = "Not enough disk space to upgrade ";
+const license_text = " comes with a license agreement that malt did not show";
+
+test "an upgrade whose licensed image cannot be unpacked leaves the old version untouched" {
+    // Past the uninstall the put-back needs the same full disk.
+    var fx = try Fixture.init("upgrade_no_room");
+    defer fx.deinit();
+    try enterPrefix(&fx);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const image = hugeLicensedDmg();
+    try seedBoxToDmg(io, &fx, &image);
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = fx.environ, .offline = true };
+    try testing.expectError(error.Aborted, captureUpgrade(&ctx, "box", &captured));
+    try testing.expect(std.mem.find(u8, captured.items, no_room_text ++ "box") != null);
+    // "Back in place" would mean that the old version was removed first.
+    try testing.expect(std.mem.find(u8, captured.items, "back in place") == null);
+    try expectVersion(io, &fx, "box", fx.p("Applications/Box.app/Contents/MacOS/box"), "1.0");
+}
+
+test "a tap-routed upgrade whose licensed image cannot be unpacked leaves the old version untouched" {
+    const rig = try TapUpgradeRig.init("tap_no_room", plain_rb, "Plain.app");
+    defer rig.deinit();
+    const io = rig.io();
+    const fx = &rig.fx;
+    _ = test_io.c.setenv("MALT_PREFIX", fx.base.ptr, 1);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    const image = hugeLicensedDmg();
+    try serveTapDmg(rig, &image);
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = rig.environ, .offline = false };
+    try testing.expectError(error.Aborted, captureUpgrade(&ctx, "plain", &captured));
+    try testing.expect(std.mem.find(u8, captured.items, no_room_text ++ "plain") != null);
+    try expectVersion(io, fx, "plain", fx.p("Applications/Plain.app/Contents/MacOS/bin"), "1.0");
+}
+
+/// Makes the forge's 2.0 a disk image. Call before the upgrade dials it.
+fn serveTapDmg(rig: *TapUpgradeRig, bytes: []const u8) !void {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    try putFile(rig.io(), rig.fx.p("cache/Cask/plain-2.0.dmg"), bytes);
+    rig.forge.rb = try rig.fx.arena.allocator().print(
+        \\cask "plain" do
+        \\  version "2.0"
+        \\  sha256 "{s}"
+        \\  url "https://example.invalid/plain-2.0.dmg"
+        \\  app "Plain.app"
+        \\end
+    , .{std.fmt.bytesToHex(digest, .lower)});
+}
+
+test "an upgrade to a licensed image says so, and clears what a killed run left" {
+    if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
+    var fx = try Fixture.init("upgrade_licensed");
+    defer fx.deinit();
+    try enterPrefix(&fx);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = fx.arena.allocator();
+    try seedBoxToDmg(io, &fx, try licensedDmg(io, &fx, "Box.app", "box", "2.0"));
+
+    // A run killed between its attach and its teardown leaves the copy, and
+    // the image stays attached from it.
+    const stale_mount = fx.p("tmp/cask_mount_box_0");
+    const stale_raw = fx.p("tmp/cask_convert_box_0");
+    try test_io.cwd().createDirPath(io, stale_mount);
+    try test_io.cwd().createDirPath(io, stale_raw);
+    const stale_image = try a.print("{s}/image.cdr", .{stale_raw});
+    try std.Io.Dir.copyFileAbsolute(fx.p("plain.dmg"), stale_image, io, .{});
+    try malt.child.runOrFail(io, a, &.{ "/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-readonly", "-mountpoint", stale_mount, stale_image });
+    defer if (malt.child.run(io, a, &.{ "/usr/bin/hdiutil", "detach", stale_mount, "-quiet", "-force" })) |_| {} else |_| {};
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = fx.environ, .offline = true };
+    captureUpgrade(&ctx, "box", &captured) catch |e| {
+        std.debug.print("{s}\n", .{captured.items});
+        return e;
+    };
+    try testing.expect(std.mem.find(u8, captured.items, "box" ++ license_text) != null);
+    try expectVersion(io, &fx, "box", fx.p("Applications/Box.app/Contents/MacOS/box"), "2.0");
+    try expectNoDmgLeftovers(io, &fx);
+    const info = try malt.child.run(io, a, &.{ "/usr/bin/hdiutil", "info", "-plist" });
+    try testing.expect(std.mem.find(u8, info.stdout, fx.base) == null);
+}
+
+test "a failed upgrade puts back an old version whose own image is licensed" {
+    // The put-back attaches with no terminal too, so it needs its own raw copy.
+    if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
+    var fx = try Fixture.init("put_back_licensed");
+    defer fx.deinit();
+    try enterPrefix(&fx);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    try seedBoxToBrokenDmg(io, &fx);
+    try seedDmgHistory(io, &fx, "box", "1.0", try licensedDmg(io, &fx, "Box.app", "box", "1.0"));
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = fx.environ, .offline = true };
+    try testing.expectError(error.Aborted, captureUpgrade(&ctx, "box", &captured));
+    testing.expect(std.mem.find(u8, captured.items, "box 1.0 is back in place") != null) catch |e| {
+        std.debug.print("{s}\n", .{captured.items});
+        return e;
+    };
+    try expectVersion(io, &fx, "box", fx.p("Applications/Box.app/Contents/MacOS/box"), "1.0");
+    try expectNoDmgLeftovers(io, &fx);
+}
+
+test "a tap-routed upgrade to a licensed image says so" {
+    if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
+    const rig = try TapUpgradeRig.init("tap_licensed", plain_rb, "Plain.app");
+    defer rig.deinit();
+    const io = rig.io();
+    const fx = &rig.fx;
+    _ = test_io.c.setenv("MALT_PREFIX", fx.base.ptr, 1);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    try serveTapDmg(rig, try licensedDmg(io, fx, "Plain.app", "bin", "2.0"));
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = rig.environ, .offline = false };
+    captureUpgrade(&ctx, "plain", &captured) catch |e| {
+        std.debug.print("{s}\n", .{captured.items});
+        return e;
+    };
+    try testing.expect(std.mem.find(u8, captured.items, "plain" ++ license_text) != null);
+    try expectVersion(io, fx, "plain", fx.p("Applications/Plain.app/Contents/MacOS/bin"), "2.0");
+    try expectNoDmgLeftovers(io, fx);
 }

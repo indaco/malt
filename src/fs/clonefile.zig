@@ -46,6 +46,15 @@ pub fn isApfs(path: []const u8) bool {
     return std.mem.eql(u8, fs_name, "apfs");
 }
 
+/// The bytes a normal user can still write on the volume at `path`; null when
+/// statfs(2) cannot tell.
+pub fn freeBytes(path: []const u8) ?u64 {
+    const posix_path = std.posix.toPosixPath(path) catch return null;
+    var stat_buf: statfs_c.struct_statfs = undefined;
+    if (statfs_c.statfs(&posix_path, &stat_buf) != 0) return null;
+    return @as(u64, @intCast(stat_buf.f_bavail)) *| @as(u64, @intCast(stat_buf.f_bsize));
+}
+
 pub fn copyTreeFallback(io: std.Io, allocator: std.mem.Allocator, src_path: []const u8, dst_path: []const u8) !void {
     var src_dir = std.Io.Dir.openDirAbsolute(io, src_path, .{ .iterate = true }) catch return error.FileNotFound;
     defer src_dir.close(io);
