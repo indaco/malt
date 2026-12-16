@@ -1078,10 +1078,10 @@ fn xmlRegion(io: std.Io, file: std.Io.File) !?XmlRegion {
     return .{ .start = start, .end = start + len };
 }
 
-/// The offset of the first license key at or after `from` in `region`.
-fn findLicenseKey(io: std.Io, file: std.Io.File, region: XmlRegion, from: u64) !?u64 {
+/// The offset of the first license key in `region`.
+fn findLicenseKey(io: std.Io, file: std.Io.File, region: XmlRegion) !?u64 {
     var buf: [8192]u8 = undefined;
-    var offset = @max(from, region.start);
+    var offset = region.start;
     while (region.end - @min(offset, region.end) >= license_key.len) {
         const n: usize = @intCast(@min(region.end - offset, buf.len));
         if (try file.readPositionalAll(io, buf[0..n], offset) != n) return null;
@@ -1099,7 +1099,7 @@ fn hasEmbeddedLicense(io: std.Io, path: []const u8) !bool {
     const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
     defer file.close(io);
     const region = try xmlRegion(io, file) orelse return false;
-    return try findLicenseKey(io, file, region, 0) != null;
+    return try findLicenseKey(io, file, region) != null;
 }
 
 /// Rename every license key in `path`, which must be a private copy. Without
@@ -1685,6 +1685,7 @@ pub const CaskInstaller = struct {
             error.LinkConflict => CaskError.LinkConflict,
             error.NothingToPlace => CaskError.NothingToPlace,
             error.UserInterrupted => CaskError.UserInterrupted,
+            error.NoSpace => CaskError.NoSpace,
             else => CaskError.InstallFailed,
         };
     }

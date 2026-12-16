@@ -2022,7 +2022,7 @@ fn upgradeCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []const 
             install_mod.reportCaskInstallFailure(allocator, &parsed_cask, in_err, install_sink_mod.terminal);
         } else output.err(
             "Failed to install new version of {s}: {s}",
-            .{ token, @errorName(in_err) },
+            .{ token, install_mod.installErrorText(in_err) },
         );
         if (installer.conflictPath()) |p| output.err("{s} is not this cask's link; remove it first", .{p});
         // The rollback restores the rows; the bundle it points at is gone,

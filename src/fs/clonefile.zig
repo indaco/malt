@@ -46,11 +46,14 @@ pub fn cloneFile(io: std.Io, src_path: []const u8, dst_path: []const u8) CloneEr
     const e: std.c.E = @fromBackingInt(@intCast(std.c._errno().*));
     switch (e) {
         // The copy must not replace a file that is already there.
-        .OPNOTSUPP, .XDEV => std.Io.Dir.copyFileAbsolute(src_path, dst_path, io, .{ .replace = false }) catch |err| return switch (err) {
-            error.PathAlreadyExists => error.AlreadyExists,
-            error.NoSpaceLeft => error.NoSpace,
-            error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
-            else => error.IoError,
+        .OPNOTSUPP, .XDEV => {
+            std.Io.Dir.copyFileAbsolute(src_path, dst_path, io, .{ .replace = false }) catch |err| return switch (err) {
+                error.PathAlreadyExists => error.AlreadyExists,
+                error.NoSpaceLeft => error.NoSpace,
+                error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
+                else => copyFailure(io, src_path, dst_path),
+            };
+            return requireWholeCopy(io, src_path, dst_path);
         },
         .EXIST => return error.AlreadyExists,
         .NOSPC, .DQUOT => return error.NoSpace,
@@ -74,6 +77,34 @@ fn statfsOf(path: []const u8) ?statfs_c.struct_statfs {
     var stat_buf: statfs_c.struct_statfs = undefined;
     if (statfs_c.statfs(&posix_path, &stat_buf) != 0) return null;
     return stat_buf;
+}
+
+/// On a full disk the stdlib copy can also return success with a short file,
+/// so a copy that is not as long as its source is a failure.
+fn requireWholeCopy(io: std.Io, src_path: []const u8, dst_path: []const u8) CloneError!void {
+    const want = fileSize(io, src_path) orelse return error.IoError;
+    const got = fileSize(io, dst_path) orelse return error.IoError;
+    if (got == want) return;
+    const failure = copyFailure(io, src_path, dst_path);
+    std.Io.Dir.deleteFileAbsolute(io, dst_path) catch {};
+    return failure;
+}
+
+fn fileSize(io: std.Io, path: []const u8) ?u64 {
+    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
+    defer file.close(io);
+    return (file.stat(io) catch return null).size;
+}
+
+/// The stdlib copy reports a full disk as `error.Unexpected` on Darwin, so
+/// the free space decides whether a failed copy ran out of room.
+fn copyFailure(io: std.Io, src_path: []const u8, dst_path: []const u8) CloneError {
+    const dir = std.fs.path.dirname(dst_path) orelse return error.IoError;
+    const free = freeBytes(dir) orelse return error.IoError;
+    const file = std.Io.Dir.openFileAbsolute(io, src_path, .{}) catch return error.IoError;
+    defer file.close(io);
+    const size = (file.stat(io) catch return error.IoError).size;
+    return if (free < size) error.NoSpace else error.IoError;
 }
 
 /// The bytes a normal user can still write on the volume at `path`; null when

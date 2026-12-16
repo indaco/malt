@@ -1819,7 +1819,11 @@ pub fn reportCaskInstallFailure(allocator: std.mem.Allocator, c: *const cask_mod
 
 /// The reason an install error shows to the user; upgrade and rollback have no cask to name.
 pub fn installErrorText(e: anyerror) []const u8 {
-    return if (e == error.NothingToPlace) "nothing malt can install" else @errorName(e);
+    return switch (e) {
+        error.NothingToPlace => "nothing malt can install",
+        error.NoSpace => "not enough disk space",
+        else => @errorName(e),
+    };
 }
 
 pub fn printExpandedCaveats(name: []const u8, expanded: []const u8, sink: OutputSink) void {
@@ -2861,6 +2865,8 @@ test "reportCaskInstallFailure gives one line when an empty install has no wrapp
 test "installErrorText explains an empty install and keeps other names" {
     try std.testing.expectEqualStrings("nothing malt can install", installErrorText(error.NothingToPlace));
     try std.testing.expectEqualStrings("InstallFailed", installErrorText(error.InstallFailed));
+    // A full disk must not read as a bare error name in an upgrade or a put-back.
+    try std.testing.expectEqualStrings("not enough disk space", installErrorText(error.NoSpace));
 }
 
 test "reportCaskInstallFailure keeps the error name for other failures and skips the wrapper warning" {
