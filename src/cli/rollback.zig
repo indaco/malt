@@ -620,11 +620,13 @@ fn currentFilesGone(io: std.Io, allocator: std.mem.Allocator, db: *sqlite.Databa
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const prefix = atomic.maltPrefixOrAbort();
     const probe = cask_mod.placedProbePath(&row, prefix, token, is_pkg, &buf) orelse return false;
-    // A copy that never finished leaves a partial app at the recorded path.
-    const gone = cask_mod.placementUnfinished(io, prefix, token) or (cask_mod.pathGone(io, probe) catch |e| {
+    var gone = cask_mod.pathGone(io, probe) catch |e| {
         output.err("cannot check {s}: {s}", .{ probe, @errorName(e) });
         return error.Aborted;
-    });
+    };
+    // A failed copy or delete can leave an empty app directory. A pkg's probe
+    // dir is empty by design.
+    if (!gone and !is_pkg) gone = cask_mod.goneOrEmptyDir(io, probe);
     if (gone and hist == null) {
         notInCaskHistory(token, row.version());
         return error.Aborted;

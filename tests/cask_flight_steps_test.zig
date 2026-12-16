@@ -1050,6 +1050,64 @@ test "a tarball install whose app name names the app directory leaves the other 
     try testing.expect(exists(io, fx.p("Applications/Other.app/keep")));
 }
 
+test "a zip binary link that fails after the app copy leaves no file of the new version in the app path" {
+    var fx = try Fixture.init("tar_link_fail_ro");
+    defer fx.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    defer makeTreeWritable(io, &fx);
+
+    try putFile(io, fx.p("src/Editor.app/Contents/MacOS/editor"), "bin");
+    try putFile(io, fx.p("src/Editor.app/Contents/ro/data"), "locked");
+    try malt.child.runOrFail(io, fx.arena.allocator(), &.{ "/bin/chmod", "555", fx.p("src/Editor.app/Contents/ro") });
+    try test_io.cwd().createDirPath(io, fx.p("cache/Cask"));
+    try test_io.cwd().createDirPath(io, fx.p("tmp"));
+    try test_io.cwd().createDirPath(io, fx.p("Applications"));
+    const tgz = fx.p("cache/Cask/editor-1.zip");
+    try malt.child.runOrFail(io, fx.arena.allocator(), &.{ "/usr/bin/ditto", "-c", "-k", "--keepParent", fx.p("src/Editor.app"), tgz });
+
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    var c = try cask.parseCaskWithMajor(testing.allocator,
+        \\{"token":"editor","name":["Editor"],"version":"1","url":"https://example.invalid/e.zip","sha256":"no_check",
+        \\ "artifacts":[{"app":["Editor.app"]},{"binary":["$APPDIR/Editor.app/Contents/MacOS/missing"],"target":"missing"}]}
+    , null);
+    defer c.deinit();
+
+    var installer = cask.CaskInstaller.init(io, fx.environ, testing.allocator, &db, fx.base, fx.p("cache"));
+    installer.offline = true;
+    installer.prefetched_artifact = tgz;
+
+    try testing.expectError(cask.CaskError.InstallFailed, installer.install(&c));
+    // A read-only directory in the new bundle must not keep its files.
+    try testing.expect(!exists(io, fx.p("Applications/Editor.app/Contents/ro/data")));
+}
+
+test "uninstall removes an app that holds a read-only directory" {
+    var fx = try Fixture.init("uninstall_ro");
+    defer fx.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    defer makeTreeWritable(io, &fx);
+
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    var c = try cask.parseCaskWithMajor(testing.allocator, box_json, null);
+    defer c.deinit();
+    const app_path = fx.p("Applications/Box.app");
+    try putFile(io, fx.p("Applications/Box.app/Contents/ro/data"), "locked");
+    try malt.child.runOrFail(io, fx.arena.allocator(), &.{ "/bin/chmod", "555", fx.p("Applications/Box.app/Contents/ro") });
+    try cask.recordInstall(&db, &c, app_path, null);
+
+    var installer = cask.CaskInstaller.init(io, fx.environ, testing.allocator, &db, fx.base, fx.p("cache"));
+    try installer.uninstall("box");
+    try testing.expect(!exists(io, app_path));
+}
+
 test "a cask that declares a preflight cannot install through a path with no flight sink" {
     // Every installer site must wire the sink; a silent pass here would let
     // upgrade or a tap install skip the gate the cask declared.
@@ -2118,6 +2176,75 @@ test "a failed put-back of an unpinned tap cask prints a command rollback accept
     try testing.expect(std.mem.find(u8, captured.items, "run `mt rollback --cask plain --to '1.0' --allow-unpinned`") != null);
 }
 
+/// Runs `mt upgrade --cask <token> --dry-run` and captures its output.
+fn captureDryRun(ctx: *const malt.app_ctx.AppCtx, token: []const u8, captured: *std.ArrayList(u8)) !void {
+    const prior_quiet = malt.output.isQuiet();
+    malt.output.setQuiet(false);
+    malt.output.beginStderrCapture(testing.allocator, captured);
+    defer {
+        malt.output.endStderrCapture();
+        malt.output.setQuiet(prior_quiet);
+    }
+    return malt.upgrade.execute(ctx, testing.allocator, &.{ "--cask", token, "--dry-run" });
+}
+
+test "an API cask moving backward prints an undo command rollback accepts" {
+    var fx = try Fixture.init("api_backward_hint");
+    defer fx.deinit();
+    _ = test_io.c.setenv("MALT_PREFIX", fx.base.ptr, 1);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    const environ = try lostPlainEnviron(&fx);
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = fx.arena.allocator();
+    {
+        try test_io.cwd().createDirPath(io, fx.p("db"));
+        var db = try sqlite.Database.open(fx.p("db/malt.db"));
+        defer db.close();
+        try schema.initSchema(&db);
+        var c3 = try cask.parseCaskWithMajor(testing.allocator,
+            \\{"token":"box","name":["Box"],"version":"3.0","url":"https://example.invalid/box-3.0.zip","sha256":"no_check","artifacts":[{"app":["Box.app"]}]}
+        , null);
+        defer c3.deinit();
+        try cask.recordInstall(&db, &c3, fx.p("Applications/Box.app"), null);
+        try cask.recordCaskVersion(&db, "box", "3.0", c3.url, c3.sha256, "zip", fx.p("cache/Cask/box-3.0.zip"));
+    }
+    // The newest the API offers is older than what is installed.
+    try putFile(io, try a.dupe(u8, fx.p("cache/api/cask_box.json")),
+        \\{"token":"box","name":["Box"],"version":"2.0","url":"https://example.invalid/box-2.0.zip","sha256":"no_check","artifacts":[{"app":["Box.app"]}]}
+    );
+
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = environ, .offline = true };
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    try captureDryRun(&ctx, "box", &captured);
+    // Without --cask, a formula of the same name would be rolled back.
+    try testing.expect(std.mem.find(u8, captured.items, "`mt rollback --cask box`") != null);
+}
+
+test "a tap cask moving backward prints an undo command with the flag rollback asks for" {
+    if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
+    const rig = try TapUpgradeRig.init("tap_backward_hint", plain_rb, "Plain.app");
+    defer rig.deinit();
+    const fx = &rig.fx;
+    const io = rig.io();
+    try enterPrefix(fx);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    {
+        var db = try sqlite.Database.open(fx.p("db/malt.db"));
+        defer db.close();
+        // 3.0 is installed with no digest; the tap offers 2.0.
+        try db.exec("UPDATE casks SET version = '3.0';");
+        try cask.recordCaskVersion(&db, "plain", "3.0", "https://example.invalid/plain-3.0.zip", "no_check", "zip", fx.p("cache/Cask/plain-3.0.zip"));
+    }
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = rig.environ, .offline = false };
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    try captureDryRun(&ctx, "plain", &captured);
+    try testing.expect(std.mem.find(u8, captured.items, "`mt rollback --cask plain --allow-unpinned`") != null);
+}
+
 fn mountSmallVolume(io: std.Io, fx: *Fixture, sub: []const u8) !void {
     const a = fx.arena.allocator();
     const at = fx.p(sub);
@@ -2135,8 +2262,16 @@ fn mountSmallVolume(io: std.Io, fx: *Fixture, sub: []const u8) !void {
 }
 
 test "a restore of a tarball cask that fails halfway leaves no app for the next run to call installed" {
+    try restoreOntoFullVolume("rollback_tarball_partial", "tar.gz", "tar_gz");
+}
+
+test "a restore of a zip cask that fails halfway leaves no app for the next run to call installed" {
+    try restoreOntoFullVolume("rollback_zip_partial", "zip", "zip");
+}
+
+fn restoreOntoFullVolume(name: []const u8, ext: []const u8, tag: []const u8) !void {
     if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
-    var fx = try Fixture.init("rollback_tarball_partial");
+    var fx = try Fixture.init(name);
     defer fx.deinit();
     _ = test_io.c.setenv("MALT_PREFIX", fx.base.ptr, 1);
     defer _ = test_io.c.unsetenv("MALT_PREFIX");
@@ -2156,8 +2291,12 @@ test "a restore of a tarball cask that fails halfway leaves no app for the next 
     try putFile(io, try a.print("{s}/bin", .{stage}), big);
     try test_io.cwd().createDirPath(io, fx.p("cache/Cask"));
     try test_io.cwd().createDirPath(io, fx.p("tmp"));
-    const tgz = fx.p("cache/Cask/plain-1.0.tar.gz");
-    try malt.child.runOrFail(io, a, &.{ "/usr/bin/tar", "-czf", tgz, "-C", try a.print("{s}/stage", .{fx.base}), "Plain.app" });
+    const tgz = try a.dupe(u8, fx.p(try a.print("cache/Cask/plain-1.0.{s}", .{ext})));
+    if (std.mem.eql(u8, ext, "zip")) {
+        try malt.child.runOrFail(io, a, &.{ "/usr/bin/ditto", "-c", "-k", "--keepParent", try a.print("{s}/stage/Plain.app", .{fx.base}), tgz });
+    } else {
+        try malt.child.runOrFail(io, a, &.{ "/usr/bin/tar", "-czf", tgz, "-C", try a.print("{s}/stage", .{fx.base}), "Plain.app" });
+    }
     const bytes = try test_io.readFileAbsoluteAlloc(io, testing.allocator, tgz, 1 << 20);
     defer testing.allocator.free(bytes);
     var digest: [32]u8 = undefined;
@@ -2170,11 +2309,11 @@ test "a restore of a tarball cask that fails halfway leaves no app for the next 
         defer db.close();
         try schema.initSchema(&db);
         var c1 = try cask.parseCaskWithMajor(testing.allocator, try a.print(
-            \\{{"token":"plain","name":["Plain"],"version":"1.0","url":"https://example.invalid/plain-1.0.tar.gz","sha256":"{s}","artifacts":[{{"app":["Plain.app"]}}]}}
-        , .{sha}), null);
+            \\{{"token":"plain","name":["Plain"],"version":"1.0","url":"https://example.invalid/plain-1.0.{s}","sha256":"{s}","artifacts":[{{"app":["Plain.app"]}}]}}
+        , .{ ext, sha }), null);
         defer c1.deinit();
         try cask.recordInstall(&db, &c1, app, null);
-        try cask.recordCaskVersion(&db, "plain", "1.0", c1.url, c1.sha256, "tar_gz", tgz);
+        try cask.recordCaskVersion(&db, "plain", "1.0", c1.url, c1.sha256, tag, tgz);
     }
 
     const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = environ, .offline = true };

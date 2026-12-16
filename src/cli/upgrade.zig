@@ -185,6 +185,8 @@ fn downgradeWarning(buf: []u8, name: []const u8, installed: []const u8, upstream
     if (formula_mod.relate(installed, upstream) != .older) return null;
     // Bounded inputs (a keg name and two version labels); on the impossible
     // overflow, drop the advisory rather than fail an upgrade over a heads-up.
+    // No undo to offer: say only that the move is backward.
+    if (undo.len == 0) return std.mem.print(buf, "{s} is moving backward: {s} -> {s}", .{ name, installed, upstream }) catch null;
     return std.mem.print(buf, "{s} is moving backward: {s} -> {s} (undo with `mt rollback {s}`)", .{ name, installed, upstream, undo }) catch null;
 }
 
@@ -200,7 +202,7 @@ fn warnIfBackward(name: []const u8, installed: []const u8, upstream: []const u8)
 fn warnIfBackwardCask(db: *sqlite.Database, allocator: std.mem.Allocator, token: []const u8, installed: []const u8, upstream: []const u8, incoming_tap: ?[]const u8) void {
     var undo_buf: [160]u8 = undefined;
     // Rollback runs after the move, when the row names the incoming tap, not today's.
-    const undo = std.mem.print(&undo_buf, "--cask {s}{s}", .{ token, rollbackFlagsFor(db, allocator, token, installed, incoming_tap) }) catch token;
+    const undo = if (rollbackRefused(db, allocator, token, installed, incoming_tap)) "" else std.mem.print(&undo_buf, "--cask {s}{s}", .{ token, rollbackFlagsFor(db, allocator, token, installed, incoming_tap) }) catch token;
     warnBackward(token, installed, upstream, undo);
 }
 
@@ -1623,6 +1625,15 @@ fn rollbackFlagsFor(db: *sqlite.Database, allocator: std.mem.Allocator, token: [
     var hist = (cask_mod.lookupCaskVersion(allocator, db, token, version) catch return "") orelse return "";
     defer hist.deinit(allocator);
     return if (cask_mod.artifactIntegrity(hist.sha256) == .transport_only) " --allow-unpinned" else "";
+}
+
+/// Rollback refuses an unpinned pkg from a tap even with the flag, so no
+/// command it could print would work.
+fn rollbackRefused(db: *sqlite.Database, allocator: std.mem.Allocator, token: []const u8, version: []const u8, tap: ?[]const u8) bool {
+    if (tap == null) return false;
+    var hist = (cask_mod.lookupCaskVersion(allocator, db, token, version) catch return false) orelse return false;
+    defer hist.deinit(allocator);
+    return cask_mod.artifactIntegrity(hist.sha256) == .transport_only and cask_mod.artifactTypeFromTag(hist.artifact_type) == .pkg;
 }
 
 /// An opted-out recipe pins nothing, whatever digest it still lists.
@@ -3896,6 +3907,24 @@ test "rollbackFlags names --allow-unpinned only for a tap cask with no digest" {
     try std.testing.expectEqualStrings("", rollbackFlagsFor(&db, a, "unp", "1.0", null));
     const w = downgradeWarning(&buf, "unp", "1.0", "0.9", undo) orelse return error.ExpectedWarning;
     try std.testing.expect(std.mem.find(u8, w, "`mt rollback --cask unp --allow-unpinned`") != null);
+}
+
+test "a backward move of an unpinned pkg that lands in a tap offers no undo command" {
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    try db.exec(
+        \\INSERT INTO casks(token,name,version,url,sha256,tap) VALUES ('pk','pk','1.0','https://e.invalid/a.pkg','no_check',NULL);
+        \\INSERT INTO cask_versions(token,version,url,sha256,artifact_type) VALUES ('pk','1.0','https://e.invalid/a.pkg','no_check','pkg');
+    );
+    const a = std.testing.allocator;
+    // Rollback refuses this even with the flag, so a printed command would fail.
+    try std.testing.expect(rollbackRefused(&db, a, "pk", "1.0", "u/r"));
+    try std.testing.expect(!rollbackRefused(&db, a, "pk", "1.0", null));
+    var buf: [256]u8 = undefined;
+    const w = downgradeWarning(&buf, "pk", "1.0", "0.9", "") orelse return error.ExpectedWarning;
+    try std.testing.expect(std.mem.find(u8, w, "undo") == null);
+    try std.testing.expect(std.mem.find(u8, w, "1.0 -> 0.9") != null);
 }
 
 test "requireCopySpace drops a refused image with no digest and keeps a pinned one" {
