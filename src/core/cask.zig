@@ -3406,6 +3406,22 @@ pub fn lookupInstalledChecked(db: *sqlite.Database, token: []const u8) Installed
     return result;
 }
 
+/// Path to probe for a lost install, or null if the row records none. A pkg's
+/// `app_path` is its cached installer, which a cache prune removes, so a pkg
+/// uses its Caskroom dir instead.
+pub fn placedProbePath(row: *const InstalledCask, prefix: []const u8, token: []const u8, is_pkg: bool, buf: []u8) ?[]const u8 {
+    const app = row.appPath() orelse return null;
+    if (!is_pkg) return app;
+    return std.mem.print(buf, "{s}/Caskroom/{s}/{s}", .{ prefix, token, row.version() }) catch null;
+}
+
+/// True only when `path` does not exist; other errors go to the caller.
+/// `cwd().access` accepts the relative path a damaged row can hold.
+pub fn pathGone(io: std.Io, path: []const u8) !bool {
+    std.Io.Dir.cwd().access(io, path, .{}) catch |e| return if (e == error.FileNotFound) true else e;
+    return false;
+}
+
 /// Check if a cask is installed (by token).
 pub fn isInstalled(db: *sqlite.Database, token: []const u8) InstalledLookupError!bool {
     return try lookupInstalledChecked(db, token) != null;
@@ -5894,6 +5910,30 @@ test "lookupInstalledChecked reports a tap or app path past its limit, not a row
     try db.exec("INSERT INTO casks(token,version,app_path) VALUES('p','1.0','/" ++ &@as([std.Io.Dir.max_path_bytes]u8, @splat('b')) ++ "');");
     try std.testing.expectError(error.FieldTooLong, lookupInstalledChecked(&db, "t"));
     try std.testing.expectError(error.FieldTooLong, lookupInstalledChecked(&db, "p"));
+}
+
+test "placedProbePath probes a pkg's Caskroom dir, not its prunable cached installer" {
+    var row: InstalledCask = .{};
+    const ver = "1.0";
+    @memcpy(row.version_buf[0..ver.len], ver);
+    row.version_len = ver.len;
+    var buf: [256]u8 = undefined;
+    // No recorded path: nothing to judge, so the caller keeps its answer.
+    try std.testing.expect(placedProbePath(&row, "/p", "box", false, &buf) == null);
+
+    const app = "/Applications/Box.app";
+    @memcpy(row.app_path_buf[0..app.len], app);
+    row.app_path_len = app.len;
+    row.has_app_path = true;
+    try std.testing.expectEqualStrings(app, placedProbePath(&row, "/p", "box", false, &buf).?);
+    try std.testing.expectEqualStrings("/p/Caskroom/box/1.0", placedProbePath(&row, "/p", "box", true, &buf).?);
+}
+
+test "pathGone is true only for a missing path, relative or not" {
+    const io = std.testing.io;
+    try std.testing.expect(try pathGone(io, "/nonexistent/malt-gone"));
+    try std.testing.expect(!(try pathGone(io, "/")));
+    try std.testing.expect(try pathGone(io, "nonexistent-malt-gone"));
 }
 
 test "lookupDetail explains a too-long field instead of SQLite's message" {

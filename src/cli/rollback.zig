@@ -397,12 +397,17 @@ fn dispatchCask(
     const cur_ver_opt = currentCaskVersion(allocator, db, token);
     defer if (cur_ver_opt) |v| allocator.free(v);
 
-    // `--to <current>`: idempotent no-op, same UX as the keg path.
+    // `--to <current>` is a no-op only while its files exist: a failed
+    // upgrade can leave the row current and the app gone.
+    var restore_current = false;
     if (parsed.to_version) |req| {
         if (cur_ver_opt) |cv| {
             if (std.mem.eql(u8, req, cv)) {
-                output.info("{s} is already at {s}", .{ token, cv });
-                return;
+                if (parsed.list_mode or !try currentFilesGone(ctx.io, allocator, db, token)) {
+                    output.info("{s} is already at {s}", .{ token, cv });
+                    return;
+                }
+                restore_current = true;
             }
         }
     }
@@ -414,7 +419,12 @@ fn dispatchCask(
         return printListing(allocator, token, entries.items);
     }
 
-    if (entries.items.len == 0) {
+    // No older version and the files are gone: restore the current one.
+    if (parsed.to_version == null and entries.items.len == 0 and cur_ver_opt != null) {
+        restore_current = try currentFilesGone(ctx.io, allocator, db, token);
+    }
+
+    if (entries.items.len == 0 and !restore_current) {
         output.err("No previous version found for {s}", .{token});
         if (cur_ver_opt) |cv| {
             output.info("the cask history only contains the current version ({s})", .{cv});
@@ -425,9 +435,10 @@ fn dispatchCask(
 
     // Resolve the target version: `--to <ver>` or default (newest).
     const target_pkg_version = blk: {
+        if (restore_current) break :blk cur_ver_opt.?;
         if (parsed.to_version) |req| {
             const idx = selectTargetIndex(entries.items, req) catch {
-                output.err("{s} {s} is not in the cask history", .{ token, req });
+                notInCaskHistory(token, req);
                 try printListing(allocator, token, entries.items);
                 return error.Aborted;
             };
@@ -437,7 +448,11 @@ fn dispatchCask(
     };
 
     const cur_ver_str = cur_ver_opt orelse "unknown";
-    output.info("Rolling back {s}: {s} -> {s}", .{ token, cur_ver_str, target_pkg_version });
+    if (restore_current) {
+        output.info("Restoring {s} {s}: it is recorded as installed, but its files are missing", .{ token, target_pkg_version });
+    } else {
+        output.info("Rolling back {s}: {s} -> {s}", .{ token, cur_ver_str, target_pkg_version });
+    }
 
     if (parsed.dry_run) {
         output.info("Dry run: would reinstall {s} {s} from cask history", .{ token, target_pkg_version });
@@ -489,7 +504,8 @@ fn dispatchCask(
     var flight = post_install_mod.Flight.init(allocator);
     defer flight.deinit();
     installer.flight = flight.sink();
-    var stored = post_install_mod.storedFlight(db, allocator, token, install_sink_mod.terminal);
+    // Nothing leaves on a restore, and a postflight step could undo it.
+    var stored = if (restore_current) null else post_install_mod.storedFlight(db, allocator, token, install_sink_mod.terminal);
     defer if (stored) |*s| s.deinit();
     if (stored) |*s| if (cur_ver_opt) |cur| {
         if (!flight.runPhase(&installer, token, cur, s.get(.uninstall_preflight), .uninstall_preflight, install_sink_mod.terminal)) return error.Aborted;
@@ -515,8 +531,33 @@ fn dispatchCask(
     };
     // See the keg path: the downgraded cask is not in the snapshot to prune.
     reconcileOutdatedSnapshot(ctx.io, allocator, db, .casks, token, target_pkg_version);
-    output.info("{s} rolled back to {s}", .{ token, target_pkg_version });
+    output.info("{s} {s} {s}", .{ token, if (restore_current) "restored to" else "rolled back to", target_pkg_version });
     install_mod.warnSkippedLicense(&installer, token, install_sink_mod.terminal);
+}
+
+fn notInCaskHistory(token: []const u8, version: []const u8) void {
+    output.err("{s} {s} is not in the cask history", .{ token, version });
+}
+
+/// True when the installed version's files are gone. An unreadable path is
+/// an error, not "present": that would be the same false success.
+fn currentFilesGone(io: std.Io, allocator: std.mem.Allocator, db: *sqlite.Database, token: []const u8) error{Aborted}!bool {
+    // Other commands report an unreadable row.
+    const row = (cask_mod.lookupInstalledChecked(db, token) catch return false) orelse return false;
+    var hist = cask_mod.lookupCaskVersion(allocator, db, token, row.version()) catch null;
+    defer if (hist) |*h| h.deinit(allocator);
+    const is_pkg = if (hist) |h| cask_mod.artifactTypeFromTag(h.artifact_type) == .pkg else false;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const probe = cask_mod.placedProbePath(&row, atomic.maltPrefixOrAbort(), token, is_pkg, &buf) orelse return false;
+    const gone = cask_mod.pathGone(io, probe) catch |e| {
+        output.err("cannot check {s}: {s}", .{ probe, @errorName(e) });
+        return error.Aborted;
+    };
+    if (gone and hist == null) {
+        notInCaskHistory(token, row.version());
+        return error.Aborted;
+    }
+    return gone;
 }
 
 /// Read the currently-installed cask version for `token` so the rollback
