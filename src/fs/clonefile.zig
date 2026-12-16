@@ -6,6 +6,8 @@ pub const CloneError = error{
     AlreadyExists,
     NotSupported,
     PermissionDenied,
+    // Kept apart from IoError so a full disk is not reported as a broken file.
+    NoSpace,
     IoError,
 };
 
@@ -43,11 +45,42 @@ pub fn cloneFile(io: std.Io, src_path: []const u8, dst_path: []const u8) CloneEr
 
     const e: std.c.E = @fromBackingInt(@intCast(std.c._errno().*));
     switch (e) {
-        .OPNOTSUPP, .XDEV => std.Io.Dir.copyFileAbsolute(src_path, dst_path, io, .{}) catch return error.IoError,
+        // The copy must not replace a file that is already there.
+        .OPNOTSUPP, .XDEV => std.Io.Dir.copyFileAbsolute(src_path, dst_path, io, .{ .replace = false }) catch |err| return switch (err) {
+            error.PathAlreadyExists => error.AlreadyExists,
+            error.NoSpaceLeft => error.NoSpace,
+            error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
+            else => error.IoError,
+        },
         .EXIST => return error.AlreadyExists,
+        .NOSPC, .DQUOT => return error.NoSpace,
         .ACCES, .PERM => return error.PermissionDenied,
         else => return error.IoError,
     }
+}
+
+/// Whether a copy of `src_path` placed in the directory `dst_dir` is a
+/// clone, so it takes no new space. False when the paths are on different
+/// volumes, the target is not APFS, or a path cannot be read.
+pub fn canClone(src_path: []const u8, dst_dir: []const u8) bool {
+    const src = statfsOf(src_path) orelse return false;
+    const dst = statfsOf(dst_dir) orelse return false;
+    if (!std.mem.eql(u8, std.mem.asBytes(&src.f_fsid), std.mem.asBytes(&dst.f_fsid))) return false;
+    return isApfs(dst_dir);
+}
+
+fn statfsOf(path: []const u8) ?statfs_c.struct_statfs {
+    const posix_path = std.posix.toPosixPath(path) catch return null;
+    var stat_buf: statfs_c.struct_statfs = undefined;
+    if (statfs_c.statfs(&posix_path, &stat_buf) != 0) return null;
+    return stat_buf;
+}
+
+/// The bytes a normal user can still write on the volume at `path`; null when
+/// statfs(2) cannot tell.
+pub fn freeBytes(path: []const u8) ?u64 {
+    const st = statfsOf(path) orelse return null;
+    return @as(u64, @intCast(st.f_bavail)) *| @as(u64, @intCast(st.f_bsize));
 }
 
 /// Check whether the volume at `path` is APFS using statfs(2).

@@ -364,6 +364,38 @@ test "cloneFile falls back to a copy on a non-APFS volume" {
     test_io.deleteTreeAbsolute(std.Options.debug_io, dst) catch {};
     defer test_io.deleteTreeAbsolute(std.Options.debug_io, dst) catch {};
     try clonefile.cloneFile(std.Options.debug_io, src, dst);
-    // The copy path must refuse a planted destination like the clone path does.
+    // A second call must not replace the first copy.
     try testing.expectError(error.AlreadyExists, clonefile.cloneFile(std.Options.debug_io, src, dst));
+}
+
+test "cloneFile copies across volumes when clonefile(2) answers XDEV" {
+    // The sealed system volume is a different volume from /tmp on every
+    // supported macOS, so this reaches the copy arm without a mounted image.
+    const root = try tmpRoot(testing.allocator, "file_xdev");
+    defer testing.allocator.free(root);
+    try test_io.cwd().createDirPath(std.Options.debug_io, root);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, root) catch {};
+    var dst_buf: [512]u8 = undefined;
+    const dst = try std.mem.print(&dst_buf, "{s}/echo", .{root});
+
+    try clonefile.cloneFile(std.Options.debug_io, "/bin/echo", dst);
+
+    const src_stat = try std.Io.Dir.cwd().statFile(std.Options.debug_io, "/bin/echo", .{});
+    const dst_stat = try std.Io.Dir.cwd().statFile(std.Options.debug_io, dst, .{});
+    try testing.expectEqual(src_stat.size, dst_stat.size);
+    // A copy must not replace a file that is already there.
+    try testing.expectError(error.AlreadyExists, clonefile.cloneFile(std.Options.debug_io, "/bin/echo", dst));
+}
+
+test "canClone is false across volumes and true beside the source" {
+    // An upgrade asks this before it removes the old version: a full copy
+    // needs room that a clone does not.
+    try testing.expect(!clonefile.canClone("/bin/echo", "/tmp"));
+    if (clonefile.isApfs("/tmp")) try testing.expect(clonefile.canClone("/tmp", "/tmp"));
+    try testing.expect(!clonefile.canClone("/no/such/path", "/tmp"));
+}
+
+test "freeBytes reports room for a real path and null for a missing one" {
+    try testing.expect((clonefile.freeBytes("/tmp") orelse 0) > 0);
+    try testing.expect(clonefile.freeBytes("/no/such/path") == null);
 }

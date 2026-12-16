@@ -1812,6 +1812,7 @@ pub fn reportCaskInstallFailure(allocator: std.mem.Allocator, c: *const cask_mod
             warnSkippedWrappers(allocator, c, sink);
         },
         error.UserInterrupted => sink.warn("Interrupted.", .{}),
+        error.NoSpace => sink.err("Not enough disk space to install cask {s}", .{c.token}),
         else => sink.err("Failed to install cask {s}: {s}", .{ c.token, @errorName(e) }),
     }
 }

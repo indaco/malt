@@ -30,6 +30,8 @@ pub const CaskError = error{
     ParseFailed,
     DownloadFailed,
     InstallFailed,
+    // Distinct from InstallFailed so callers can say *why*: the disk is full.
+    NoSpace,
     // Distinct from InstallFailed so callers can say *why*: `<prefix>/bin`
     // already holds an entry this cask does not own, and taking it over
     // would silently shadow a formula's executable.
@@ -1107,11 +1109,30 @@ fn maskEmbeddedLicense(io: std.Io, path: []const u8) !void {
     const file = try std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_write });
     defer file.close(io);
     const region = try xmlRegion(io, file) orelse return;
-    var from: u64 = 0;
-    while (try findLicenseKey(io, file, region, from)) |at| {
-        try file.writePositionalAll(io, license_key_masked, at);
-        from = at + license_key.len;
+    // One read and at most one write per chunk, however many keys it holds:
+    // an untrusted image must not set the run time.
+    var buf: [8192]u8 = undefined;
+    var offset = region.start;
+    while (region.end - offset >= license_key.len) {
+        const n: usize = @intCast(@min(region.end - offset, buf.len));
+        if (try file.readPositionalAll(io, buf[0..n], offset) != n) return;
+        var changed = false;
+        var from: usize = 0;
+        while (std.mem.find(u8, buf[from..n], license_key)) |hit| {
+            @memcpy(buf[from + hit ..][0..license_key.len], license_key_masked);
+            from += hit + license_key.len;
+            changed = true;
+        }
+        if (changed) try file.writePositionalAll(io, buf[0..n], offset);
+        if (offset + n >= region.end) return;
+        // Overlap reads so a key split across two chunks is still found.
+        offset += n - license_key.len + 1;
     }
+}
+
+/// A full disk keeps its own name; any other copy failure is an install failure.
+fn copyFailure(e: anyerror) CaskError {
+    return if (e == error.NoSpace) error.NoSpace else error.InstallFailed;
 }
 
 /// A private copy of the cached image with its license masked. A clone keeps
@@ -1499,6 +1520,32 @@ pub const CaskInstaller = struct {
         };
 
         return cache_path;
+    }
+
+    pub const SpaceShortfall = struct { needed: u64, free: u64 };
+
+    /// Whether the private copy `install` makes of a licensed image fits on
+    /// the disk; null when it fits, when the copy is a clone, when no copy is
+    /// made, or when the free space is not known. An upgrade asks before it
+    /// removes the old version: after that, the put-back needs the same disk.
+    pub fn copyShortfall(self: *CaskInstaller, path: []const u8) ?SpaceShortfall {
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const tmp = std.mem.print(&buf, "{s}/tmp", .{self.prefix}) catch return null;
+        return self.shortfallIfCopied(path, tmp, !clonefile.canClone(path, tmp));
+    }
+
+    /// `copyShortfall` with the clone decision given, so a test needs no
+    /// second volume.
+    fn shortfallIfCopied(self: *CaskInstaller, path: []const u8, tmp: []const u8, full_copy: bool) ?SpaceShortfall {
+        if (!full_copy) return null;
+        if (!(hasEmbeddedLicense(self.io, path) catch return null)) return null;
+        const file = std.Io.Dir.openFileAbsolute(self.io, path, .{}) catch return null;
+        defer file.close(self.io);
+        const needed = (file.stat(self.io) catch return null).size;
+        // A copy a killed run left can be what fills the disk.
+        self.sweepStaleImages();
+        const free = clonefile.freeBytes(tmp) orelse return null;
+        return if (free < needed) .{ .needed = needed, .free = free } else null;
     }
 
     /// Remove the mounts and image copies a killed run left under
@@ -2164,7 +2211,9 @@ pub const CaskInstaller = struct {
         const image = if (try hasEmbeddedLicense(self.io, dmg_path)) blk: {
             copy_dir = try self.freshTempDir(&copy_dir_buf, "convert", cask.token);
             const copy = try std.mem.print(&copy_path_buf, "{s}/image.dmg", .{copy_dir.?});
-            copyWithoutLicense(self.io, dmg_path, copy) catch return error.InstallFailed;
+            copyWithoutLicense(self.io, dmg_path, copy) catch |e| return copyFailure(e);
+            // The copy runs in-process, so no child stops on Ctrl-C.
+            if (!self.put_back and signals.isInterrupted()) return error.UserInterrupted;
             self.license_skipped = true;
             break :blk copy;
         } else dmg_path;
@@ -4438,7 +4487,7 @@ test "maskEmbeddedLicense renames every key and nothing else" {
     const path = try licenseTestPath(&path_buf);
     defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
     const data = "head " ++ license_key ++ " tail";
-    // Two keys, one of them across the end of the first read.
+    // Three keys, one of them across the end of the first read.
     var xml: [8300]u8 = @splat('.');
     @memcpy(xml[10..][0..license_key.len], license_key);
     @memcpy(xml[8190..][0..license_key.len], license_key);
@@ -4464,6 +4513,21 @@ test "maskEmbeddedLicense renames every key and nothing else" {
     try maskEmbeddedLicense(io, path);
 }
 
+test "maskEmbeddedLicense masks a region that holds thousands of keys" {
+    // The cost is one pass over the region, not one read and write per key.
+    const io = std.testing.io;
+    var path_buf: [128]u8 = undefined;
+    const path = try licenseTestPath(&path_buf);
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    const keys = 4000;
+    var xml: [license_key.len * keys]u8 = undefined;
+    for (0..keys) |i| @memcpy(xml[i * license_key.len ..][0..license_key.len], license_key);
+    try writeUdif(io, path, "data", &xml);
+    try std.testing.expect(try hasEmbeddedLicense(io, path));
+    try maskEmbeddedLicense(io, path);
+    try std.testing.expect(!try hasEmbeddedLicense(io, path));
+}
+
 test "maskEmbeddedLicense leaves a file that is no disk image alone" {
     const io = std.testing.io;
     var path_buf: [128]u8 = undefined;
@@ -4479,7 +4543,7 @@ test "maskEmbeddedLicense leaves a file that is no disk image alone" {
 }
 
 test "maskEmbeddedLicense fails on a missing image instead of passing it on" {
-    // A swallowed error here would attach the unmasked image and hang on the prompt.
+    // A swallowed error here would attach the unmasked image and cancel the attach.
     var path_buf: [128]u8 = undefined;
     const path = try licenseTestPath(&path_buf);
     try std.testing.expectError(error.FileNotFound, maskEmbeddedLicense(std.testing.io, path));
@@ -4585,6 +4649,8 @@ test "sweepStaleImages removes a killed run's copies and nothing else" {
     installer.sweepStaleImages();
 }
 
+/// Install a file that is not a disk image, so each attach fails at once.
+/// Expect `want`, and expect no mount directory left under tmp.
 fn expectBrokenDmgInstall(want: anyerror, put_back: bool) !void {
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
     var threaded: std.Io.Threaded = .init(std.heap.c_allocator, .{});
@@ -4837,11 +4903,93 @@ test "installDmg keeps the size budget for an unpinned licensed image, and leave
     installer.prefix = prefix;
     installer.unverified_zip_budget = 4;
     try std.testing.expectError(error.InstallFailed, installer.installDmg(dmg_path, app_dir, &cask));
+    // The copy and the attach worked; only the budget refused the volume.
+    try std.testing.expect(installer.license_skipped);
     try expectNoCaskScratch(io, prefix, a);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, try a.print("{s}/Caskroom/vault", .{prefix}), .{}));
     // No image stays attached.
     const info = try child_mod.run(io, a, &.{ "/usr/bin/hdiutil", "info" });
     try std.testing.expect(std.mem.find(u8, info.stdout, base) == null);
+}
+
+test "copyFailure keeps a full disk apart from other copy failures" {
+    try std.testing.expectEqual(error.NoSpace, copyFailure(error.NoSpace));
+    try std.testing.expectEqual(error.InstallFailed, copyFailure(error.IoError));
+    try std.testing.expectEqual(error.InstallFailed, copyFailure(error.PermissionDenied));
+}
+
+test "installDmg stops at Ctrl-C after the private copy, and leaves nothing behind" {
+    // The copy runs in-process, so a large image is copied to the end unless
+    // the flag is read; a rollback put-back must still finish.
+    if (builtin.target.os.tag != .macos) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init(std.heap.c_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try a.printSentinel("/tmp/malt_cask_dmg_litc_{d}_{d}", .{ std.c.getpid(), dmg_test_seq.fetchAdd(1, .monotonic) }, 0);
+    std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    const prefix = try a.printSentinel("{s}/prefix", .{base}, 0);
+    const dmg_path = try a.print("{s}/vault.dmg", .{base});
+    const app_dir = try a.print("{s}/Applications", .{base});
+    try std.Io.Dir.cwd().createDirPath(io, app_dir);
+    try writeLicensedVaultImage(io, a, base, prefix, dmg_path);
+    var cask = try parseCask(a,
+        \\{"token":"vault","name":["Vault"],"version":"1.0","url":"https://example.invalid/vault.dmg","sha256":"no_check","artifacts":[{"binary":["vault"],"target":"$HOMEBREW_PREFIX/bin/vault"}]}
+    );
+    defer cask.deinit();
+    const prior = signals.isInterrupted();
+    defer signals.setInterruptedForTest(prior);
+
+    signals.setInterruptedForTest(true);
+    var installer = try tempTreeInstaller(io, a, base);
+    installer.prefix = prefix;
+    try std.testing.expectError(error.UserInterrupted, installer.installDmg(dmg_path, app_dir, &cask));
+    try std.testing.expect(!installer.license_skipped);
+    try expectNoCaskScratch(io, prefix, a);
+
+    // A put-back repairs a failed upgrade, so Ctrl-C does not stop it.
+    var put_back = try tempTreeInstaller(io, a, base);
+    put_back.prefix = prefix;
+    put_back.put_back = true;
+    _ = try put_back.installDmg(dmg_path, app_dir, &cask);
+    try std.testing.expect(put_back.license_skipped);
+}
+
+test "shortfallIfCopied sizes a licensed image against the free space, and spares what needs no copy" {
+    const io = std.testing.io;
+    var path_buf: [128]u8 = undefined;
+    const path = try licenseTestPath(&path_buf);
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    // A hole makes the file larger than any disk without writing it.
+    const hole: u64 = 1 << 50;
+    {
+        var trailer: [512]u8 = @splat(0);
+        @memcpy(trailer[0..4], "koly");
+        std.mem.writeInt(u64, trailer[216..224], hole, .big);
+        std.mem.writeInt(u64, trailer[224..232], license_key.len, .big);
+        const file = try std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = true });
+        defer file.close(io);
+        try file.writePositionalAll(io, license_key, hole);
+        try file.writePositionalAll(io, &trailer, hole + license_key.len);
+    }
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try a.printSentinel("/tmp/malt_cask_short_{d}_{d}", .{ std.c.getpid(), dmg_test_seq.fetchAdd(1, .monotonic) }, 0);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    var installer = try tempTreeInstaller(io, a, base);
+    const short = installer.shortfallIfCopied(path, "/tmp", true) orelse return error.TestExpectedShortfall;
+    try std.testing.expect(short.needed > hole);
+    try std.testing.expect(short.free < short.needed);
+    // A clone takes no new space, so it needs no check.
+    try std.testing.expect(installer.shortfallIfCopied(path, "/tmp", false) == null);
+
+    // An image with no license is attached as it is: no copy, no check.
+    try writeUdif(io, path, "data", "<plist/>");
+    try std.testing.expect(installer.shortfallIfCopied(path, "/tmp", true) == null);
 }
 
 test "installDmg keeps an installed app when a binary-only volume holds a stray bundle, and retries over a leftover copy" {

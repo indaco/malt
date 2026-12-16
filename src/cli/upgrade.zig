@@ -1504,6 +1504,7 @@ fn upgradeRoutedTapCask(
     installer.offline = ctx.offline;
     // Spares the prefetched artefact from the uninstall's cache sweep.
     installer.prefetched_artifact = prefetched;
+    if (prefetched) |p| try requireCopySpace(&installer, token, p);
     // Keep the old version reachable: a failed install below puts it back.
     installer.retain_history = true;
     installer.allow_running_app = true;
@@ -1564,6 +1565,18 @@ fn upgradeRoutedTapCask(
 
     restoreCaskPin(db, token, was_pinned);
     return .upgraded;
+}
+
+/// Refuse an upgrade whose licensed image has no room for its private copy.
+/// After the uninstall it is too late: the put-back needs the same disk.
+fn requireCopySpace(installer: *cask_mod.CaskInstaller, token: []const u8, image: []const u8) error{Aborted}!void {
+    const short = installer.copyShortfall(image) orelse return;
+    const mb = 1024 * 1024;
+    output.err(
+        "Not enough disk space to upgrade {s}: its disk image needs a {d} MB copy and {d} MB are free (installed version left in place)",
+        .{ token, short.needed / mb, short.free / mb },
+    );
+    return error.Aborted;
 }
 
 /// Backfill the `casks.tap` column once we've discovered the owning tap
@@ -1964,6 +1977,7 @@ fn upgradeCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []const 
     // Consumed by `install` below and spared by `uninstall`, so the bytes are
     // fetched exactly once even when the cask pins no digest to revalidate.
     installer.prefetched_artifact = prefetched;
+    try requireCopySpace(&installer, token, prefetched);
 
     db.beginTransaction() catch |txn_err| {
         output.err(

@@ -87,6 +87,7 @@ regressions-hermetic:
     @./scripts/regressions/redirect-response-released-with-draining-deinit.sh
     @./scripts/regressions/get-only-redirect-resolve-cask-head-only-resolve-misses-get-only-redirects.sh
     @./scripts/regressions/cask-upgrade-resolves-extensionless-url-before-download.sh
+    @./scripts/regressions/cask-unpinned-licensed-dmg-installs-unpinned-cask-with-a-licensed-disk-image-fails-to-install.sh
     @./scripts/regressions/notifier-probe-unbounded-by-client-retry-backoff.sh
     @./scripts/regressions/http-late-body-plain-http-download-panics-when-the-body-arrives-after-the-headers.sh
 
