@@ -88,6 +88,7 @@ regressions-hermetic:
     @./scripts/regressions/get-only-redirect-resolve-cask-head-only-resolve-misses-get-only-redirects.sh
     @./scripts/regressions/cask-upgrade-resolves-extensionless-url-before-download.sh
     @./scripts/regressions/notifier-probe-unbounded-by-client-retry-backoff.sh
+    @./scripts/regressions/http-late-body-plain-http-download-panics-when-the-body-arrives-after-the-headers.sh
 
 # Guards that build a standalone `zig test` harness. Those duplicate build.zig's
 # module wiring by hand, so they stop compiling when it changes - and a guard

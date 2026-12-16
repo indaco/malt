@@ -475,7 +475,7 @@ test "HashingFileSink tees each chunk to the file and the hasher" {
     const w = &sink.writer;
 
     // Multiple drain calls — a single slice, a two-slice call, and a splat —
-    // mirror how streamRemaining fans decompressed chunks into the sink.
+    // cover the full drain contract a body sink must honour.
     try std.testing.expectEqual(@as(usize, 9), try w.vtable.drain(w, &.{"chunk-one"}, 1));
     try std.testing.expectEqual(@as(usize, 4), try w.vtable.drain(w, &.{ "AB", "CD" }, 1));
     try std.testing.expectEqual(@as(usize, 6), try w.vtable.drain(w, &.{"xy"}, 3));
