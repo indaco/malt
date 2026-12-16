@@ -641,6 +641,90 @@ test "rollback <cask> --list leaves the current version out even when its app is
     try testing.expect(std.mem.find(u8, stdout_buf.items, "2.0") == null);
 }
 
+fn execSql(prefix: [:0]const u8, sql: [:0]const u8) !void {
+    var db_path_buf: [512]u8 = undefined;
+    const db_path = try std.mem.printSentinel(&db_path_buf, "{s}/db/malt.db", .{prefix}, 0);
+    var db = try sqlite.Database.open(db_path);
+    defer db.close();
+    try db.exec(sql);
+}
+
+test "rollback <cask> --to <current> with the app gone and no history row says so" {
+    var pbuf: [64]u8 = undefined;
+    const prefix = rbPrefix(&pbuf, "cask_lost_no_history");
+    try makeSandbox(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    try seedCaskPlaced(prefix, "box", "1.0", "/nonexistent/malt-lost/Test.app", "zip");
+    try execSql(prefix, "DELETE FROM cask_versions;");
+
+    setPrefix(prefix);
+    defer unsetPrefix();
+    var err_buf: std.ArrayList(u8) = .empty;
+    defer err_buf.deinit(testing.allocator);
+    output.beginStderrCapture(testing.allocator, &err_buf);
+    defer output.endStderrCapture();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const ctx: malt.app_ctx.AppCtx = .{ .io = threaded.io(), .environ = .empty, .offline = true };
+
+    // The reason, not a reinstall failure that hides it.
+    try testing.expectError(error.Aborted, rollback.execute(&ctx, testing.allocator, &.{ "box", "--to", "1.0" }));
+    try testing.expect(std.mem.find(u8, err_buf.items, "box 1.0 is not in the cask history") != null);
+}
+
+test "rollback <cask> --to <current> on a pkg whose history row has no type is still the no-op" {
+    var pbuf: [64]u8 = undefined;
+    const prefix = rbPrefix(&pbuf, "cask_pkg_untyped");
+    try makeSandbox(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    // An old backfill wrote the history row without an artifact type.
+    try seedCaskPlaced(prefix, "pkgbox", "1.0", "/nonexistent/malt-lost/pkgbox-1.0.pkg", "pkg");
+    try execSql(prefix, "UPDATE cask_versions SET artifact_type = NULL;");
+    var receipt_buf: [128]u8 = undefined;
+    const receipt = try std.mem.print(&receipt_buf, "{s}/Caskroom/pkgbox/1.0", .{prefix});
+    try test_io.cwd().createDirPath(std.Options.debug_io, receipt);
+
+    setPrefix(prefix);
+    defer unsetPrefix();
+    var err_buf: std.ArrayList(u8) = .empty;
+    defer err_buf.deinit(testing.allocator);
+    output.beginStderrCapture(testing.allocator, &err_buf);
+    defer output.endStderrCapture();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const ctx: malt.app_ctx.AppCtx = .{ .io = threaded.io(), .environ = .empty, .offline = true };
+
+    try rollback.execute(&ctx, testing.allocator, &.{ "pkgbox", "--to", "1.0" });
+    try testing.expect(std.mem.find(u8, err_buf.items, "already at 1.0") != null);
+}
+
+test "restoreStillNeeded is false once the version moved or the files are back" {
+    var pbuf: [64]u8 = undefined;
+    const prefix = rbPrefix(&pbuf, "cask_still_needed");
+    try makeSandbox(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    var app_buf: [128]u8 = undefined;
+    const app = try std.mem.print(&app_buf, "{s}/Test.app", .{prefix});
+    try seedCaskPlaced(prefix, "box", "1.0", app, "zip");
+
+    setPrefix(prefix);
+    defer unsetPrefix();
+    var db_path_buf: [512]u8 = undefined;
+    const db_path = try std.mem.printSentinel(&db_path_buf, "{s}/db/malt.db", .{prefix}, 0);
+    var db = try sqlite.Database.open(db_path);
+    defer db.close();
+    const io = std.Options.debug_io;
+
+    try testing.expect(try rollback.restoreStillNeeded(io, testing.allocator, &db, "box", "1.0"));
+    // An upgrade committed while rollback waited for the lock.
+    try db.exec("UPDATE casks SET version = '2.0';");
+    try testing.expect(!try rollback.restoreStillNeeded(io, testing.allocator, &db, "box", "1.0"));
+    // The app came back (another rollback or a manual copy).
+    try db.exec("UPDATE casks SET version = '1.0';");
+    try test_io.cwd().createDirPath(io, app);
+    try testing.expect(!try rollback.restoreStillNeeded(io, testing.allocator, &db, "box", "1.0"));
+}
+
 test "rollback <cask> --list --to <current> keeps the no-op even when the app is gone" {
     var pbuf: [64]u8 = undefined;
     const prefix = rbPrefix(&pbuf, "cask_list_to_lost");
@@ -660,6 +744,7 @@ test "rollback <cask> --list --to <current> keeps the no-op even when the app is
 
     // A read-only listing must never start a restore.
     try rollback.execute(&ctx, testing.allocator, &.{ "box", "--list", "--to", "1.0" });
+    try testing.expect(std.mem.find(u8, err_buf.items, "already at 1.0") != null);
     try testing.expect(std.mem.find(u8, err_buf.items, "Restoring") == null);
 }
 

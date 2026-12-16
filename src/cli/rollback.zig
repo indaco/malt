@@ -25,6 +25,7 @@ const snap_mod = @import("outdated/snapshot.zig");
 const outdated_mod = @import("outdated.zig");
 const api_mod = @import("../net/api.zig");
 const install_args_mod = @import("install/args.zig");
+const install_local = @import("install/local.zig");
 const post_install_mod = @import("install/post_install.zig");
 const install_sink_mod = @import("install/sink.zig");
 
@@ -39,6 +40,7 @@ const ParsedArgs = struct {
     to_version: ?[]const u8 = null,
     force_cask: bool = false,
     force_formula: bool = false,
+    allow_unpinned: bool = false,
 };
 
 /// Parse rollback argv. The first non-flag positional is the package name;
@@ -69,6 +71,8 @@ fn parseArgs(args: []const []const u8) error{Aborted}!ParsedArgs {
             p.force_cask = true;
         } else if (std.mem.eql(u8, a, "--formula") or std.mem.eql(u8, a, "--formulae")) {
             p.force_formula = true;
+        } else if (std.mem.eql(u8, a, "--allow-unpinned")) {
+            p.allow_unpinned = true;
         } else if (a.len > 0 and a[0] == '-') {
             output.err("Unknown flag: {s}", .{a});
             return error.Aborted;
@@ -447,6 +451,8 @@ fn dispatchCask(
         break :blk entries.items[0].pkg_version;
     };
 
+    try requireUnpinnedConsent(allocator, db, token, target_pkg_version, parsed.allow_unpinned);
+
     const cur_ver_str = cur_ver_opt orelse "unknown";
     if (restore_current) {
         output.info("Restoring {s} {s}: it is recorded as installed, but its files are missing", .{ token, target_pkg_version });
@@ -489,6 +495,13 @@ fn dispatchCask(
         },
     };
     defer lk.release(ctx.io);
+
+    // The decision was made before the wait; an upgrade that landed since
+    // would be overwritten by the old version.
+    if (restore_current and !try restoreStillNeeded(ctx.io, allocator, db, token, target_pkg_version)) {
+        output.err("{s} changed while waiting for the lock - re-run mt rollback", .{token});
+        return error.Aborted;
+    }
 
     const cache_dir = atomic.maltCacheDir(allocator) catch {
         output.err("Failed to resolve cache directory", .{});
@@ -535,6 +548,30 @@ fn dispatchCask(
     install_mod.warnSkippedLicense(&installer, token, install_sink_mod.terminal);
 }
 
+/// True while the row still names `version` and its files are still gone.
+pub fn restoreStillNeeded(io: std.Io, allocator: std.mem.Allocator, db: *sqlite.Database, token: []const u8, version: []const u8) error{Aborted}!bool {
+    const now = currentCaskVersion(allocator, db, token) orelse return false;
+    defer allocator.free(now);
+    if (!std.mem.eql(u8, now, version)) return false;
+    return currentFilesGone(io, allocator, db, token);
+}
+
+/// A tap cask with no digest installs whatever the server sends, so rolling
+/// back to it needs the same consent as installing it. An API cask never
+/// needed it, and the put-back of a failed upgrade does not come through here.
+fn requireUnpinnedConsent(allocator: std.mem.Allocator, db: *sqlite.Database, token: []const u8, version: []const u8, allowed: bool) error{Aborted}!void {
+    const row = (cask_mod.lookupInstalledChecked(db, token) catch return) orelse return;
+    if (row.tap() == null) return;
+    var hist = (cask_mod.lookupCaskVersion(allocator, db, token, version) catch null) orelse return;
+    defer hist.deinit(allocator);
+    if (cask_mod.artifactIntegrity(hist.sha256) != .transport_only) return;
+    if (!allowed) {
+        output.err("{s} {s} declares sha256 :no_check; pass --allow-unpinned to roll it back unverified", .{ token, version });
+        return error.Aborted;
+    }
+    install_local.warnUnverified(token);
+}
+
 fn notInCaskHistory(token: []const u8, version: []const u8) void {
     output.err("{s} {s} is not in the cask history", .{ token, version });
 }
@@ -546,7 +583,8 @@ fn currentFilesGone(io: std.Io, allocator: std.mem.Allocator, db: *sqlite.Databa
     const row = (cask_mod.lookupInstalledChecked(db, token) catch return false) orelse return false;
     var hist = cask_mod.lookupCaskVersion(allocator, db, token, row.version()) catch null;
     defer if (hist) |*h| h.deinit(allocator);
-    const is_pkg = if (hist) |h| cask_mod.artifactTypeFromTag(h.artifact_type) == .pkg else false;
+    // A row with no usable history (an old backfill) still records a pkg's cached installer.
+    const is_pkg = if (hist) |h| cask_mod.artifactTypeFromTag(h.artifact_type) == .pkg else if (row.appPath()) |p| std.mem.endsWith(u8, p, ".pkg") else false;
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const probe = cask_mod.placedProbePath(&row, atomic.maltPrefixOrAbort(), token, is_pkg, &buf) orelse return false;
     const gone = cask_mod.pathGone(io, probe) catch |e| {

@@ -1550,7 +1550,7 @@ fn upgradeRoutedTapCask(
         } else |re_err| switch (re_err) {
             error.LinksIncomplete => output.warn("{s} {s} is back in place, but its command-line links could not be created", .{ token, installed_version }),
             else => {
-                output.err("{s} {s} could not be reinstalled ({s}); run `mt rollback {s} --to {s}`", .{ token, installed_version, install_mod.installErrorText(re_err), token, installed_version });
+                output.err("{s} {s} could not be reinstalled ({s}); run `mt rollback --cask {s} --to {s}{s}`", .{ token, installed_version, install_mod.installErrorText(re_err), token, installed_version, rollbackFlags(&installer, token, installed_version) });
                 return error.Aborted;
             },
         }
@@ -1595,6 +1595,16 @@ fn requireCopySpace(
         );
     }
     return error.Aborted;
+}
+
+/// Rollback refuses a tap cask with no digest unless told, so the command a
+/// failed upgrade prints must carry the flag to work as printed.
+fn rollbackFlags(installer: *cask_mod.CaskInstaller, token: []const u8, version: []const u8) []const u8 {
+    const row = (cask_mod.lookupInstalledChecked(installer.db, token) catch return "") orelse return "";
+    if (row.tap() == null) return "";
+    var hist = (cask_mod.lookupCaskVersion(installer.allocator, installer.db, token, version) catch return "") orelse return "";
+    defer hist.deinit(installer.allocator);
+    return if (cask_mod.artifactIntegrity(hist.sha256) == .transport_only) " --allow-unpinned" else "";
 }
 
 /// A digest-pinned image is reused by the next try. One without a digest is
@@ -2082,7 +2092,7 @@ fn upgradeCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []const 
         } else |re_err| switch (re_err) {
             error.LinksIncomplete => output.warn("{s} {s} is back in place, but its command-line links could not be created", .{ token, old_version }),
             else => {
-                output.err("{s} {s} could not be reinstalled ({s}); run `mt rollback {s} --to {s}`", .{ token, old_version, install_mod.installErrorText(re_err), token, old_version });
+                output.err("{s} {s} could not be reinstalled ({s}); run `mt rollback --cask {s} --to {s}{s}`", .{ token, old_version, install_mod.installErrorText(re_err), token, old_version, rollbackFlags(&installer, token, old_version) });
                 return error.Aborted;
             },
         }
@@ -3826,6 +3836,87 @@ test "a cask upgrade never takes a same-named formula's pin as its own" {
     const after = try replayCaskUpgradePin(true, false);
     try std.testing.expect(!after.cask);
     try std.testing.expect(after.keg);
+}
+
+test "rollbackFlags names --allow-unpinned only for a tap cask with no digest" {
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    var installer = cask_mod.CaskInstaller.init(fs_test_io, .empty, std.testing.allocator, &db, "/nonexistent/malt-flags", "/nonexistent/malt-flags/cache");
+    try db.exec(
+        \\INSERT INTO casks(token,name,version,url,sha256,tap) VALUES
+        \\  ('unp','unp','1.0','https://e.invalid/a.dmg','no_check','u/r'),
+        \\  ('pin','pin','1.0','https://e.invalid/b.dmg','aa','u/r'),
+        \\  ('api','api','1.0','https://e.invalid/c.dmg','no_check',NULL);
+        \\INSERT INTO cask_versions(token,version,url,sha256,artifact_type) VALUES
+        \\  ('unp','1.0','https://e.invalid/a.dmg','no_check','dmg'),
+        \\  ('pin','1.0','https://e.invalid/b.dmg','aa','dmg'),
+        \\  ('api','1.0','https://e.invalid/c.dmg','no_check','dmg');
+    );
+    try std.testing.expectEqualStrings(" --allow-unpinned", rollbackFlags(&installer, "unp", "1.0"));
+    try std.testing.expectEqualStrings("", rollbackFlags(&installer, "pin", "1.0"));
+    // An API cask installs unpinned without the flag, so rollback asks for none.
+    try std.testing.expectEqualStrings("", rollbackFlags(&installer, "api", "1.0"));
+    try std.testing.expectEqualStrings("", rollbackFlags(&installer, "unp", "9.9"));
+}
+
+test "requireCopySpace drops a refused image with no digest and keeps a pinned one" {
+    if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
+    const child_mod = @import("../core/child.zig");
+    var scratch = try Scratch.init("copy_space");
+    defer scratch.deinit();
+    var threaded: std.Io.Threaded = .init(std.heap.c_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tmp = scratch.p("/tmp");
+    const vol = scratch.p("/small.dmg");
+    try std.Io.Dir.cwd().createDirPath(io, tmp);
+    try child_mod.runOrFail(io, a, &.{ "/usr/bin/hdiutil", "create", "-quiet", "-size", "4m", "-fs", "HFS+", "-volname", "smalltmp", vol });
+    // The disk image service can be busy under a parallel run: retry the attach.
+    var attached = false;
+    for (0..5) |attempt| {
+        const r = try child_mod.run(io, a, &.{ "/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", tmp, vol });
+        if (r.code == 0) {
+            attached = true;
+            break;
+        }
+        _ = child_mod.run(io, a, &.{ "/usr/bin/hdiutil", "detach", tmp, "-quiet", "-force" }) catch {};
+        try io.sleep(.fromMilliseconds(@as(i64, 250) << @intCast(attempt)), .awake);
+    }
+    try std.testing.expect(attached);
+    defer _ = child_mod.run(io, a, &.{ "/usr/bin/hdiutil", "detach", tmp, "-quiet", "-force" }) catch {};
+
+    // 8 MB cannot be copied onto a 4 MB volume. Only its license key and trailer are real.
+    const size = 8 << 20;
+    const bytes = try a.alloc(u8, size);
+    @memset(bytes, 0);
+    const key = "<key>LPic</key>";
+    @memcpy(bytes[0..key.len], key);
+    @memcpy(bytes[size - 512 ..][0..4], "koly");
+    std.mem.writeInt(u64, bytes[size - 512 ..][224..232], key.len, .big);
+
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    const prefix = try a.dupeSentinel(u8, scratch.p(""), 0);
+    var installer = cask_mod.CaskInstaller.init(io, .empty, a, &db, prefix, scratch.p("/cache"));
+
+    const pinned_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const cases = [_]struct { sha: ?[]const u8, kept: bool }{
+        .{ .sha = "no_check", .kept = false },
+        .{ .sha = pinned_digest, .kept = true },
+    };
+    for (cases) |c| {
+        const image = scratch.p("/box-2.0.dmg");
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = image, .data = bytes });
+        try std.testing.expectError(error.Aborted, requireCopySpace(&installer, io, "box", "1.0", image, c.sha));
+        const present = if (std.Io.Dir.accessAbsolute(io, image, .{})) true else |_| false;
+        try std.testing.expectEqual(c.kept, present);
+        std.Io.Dir.deleteFileAbsolute(io, image) catch {};
+    }
 }
 
 test "dropUnreusableImage removes an image with no digest and keeps a pinned one" {
