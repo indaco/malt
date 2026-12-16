@@ -449,7 +449,7 @@ pub const zsh_script =
     \\                        '--dry-run[Preview without executing]' \
     \\                        '--list[List every reachable store entry for <package>]' \
     \\                        '--to[Roll back to a specific store entry]:version:' \
-    \\                        '--allow-unpinned[Roll back a sha256 :no_check tap cask unverified]' \
+    \\                        '--allow-unpinned[Roll back a sha256 :no_check tap or local .rb cask unverified]' \
     \\                        '--json[Emit --list output as JSON]' \
     \\                        '*::package:'
     \\                    ;;
@@ -822,7 +822,7 @@ pub const fish_script =
     \\    complete -c $__malt_bin -n '__malt_using_command rollback'   -l list    -d 'List every reachable store entry'
     \\    complete -c $__malt_bin -n '__malt_using_command rollback'   -l to    -x -d 'Roll back to a specific store entry (pass <version>)'
     \\    complete -c $__malt_bin -n '__malt_using_command rollback'   -l json    -d 'Emit --list output as JSON'
-    \\    complete -c $__malt_bin -n '__malt_using_command rollback'   -l allow-unpinned -d 'Roll back a sha256 :no_check tap cask unverified'
+    \\    complete -c $__malt_bin -n '__malt_using_command rollback'   -l allow-unpinned -d 'Roll back a sha256 :no_check tap or local .rb cask unverified'
     \\    complete -c $__malt_bin -n '__malt_using_command rollback'   -l cask    -d 'Roll back the cask of that name'
     \\    complete -c $__malt_bin -n '__malt_using_command rollback'   -l casks   -d 'Alias of --cask'
     \\    complete -c $__malt_bin -n '__malt_using_command rollback'   -l formula -d 'Roll back the formula of that name'
