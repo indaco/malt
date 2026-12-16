@@ -492,7 +492,8 @@ const rollback_help =
     \\  --to <version>     Roll back to the exact version if present;
     \\                     otherwise refuse and print --list. A --to
     \\                     of the currently-installed version is a
-    \\                     clean no-op (exit 0)
+    \\                     clean no-op (exit 0) while its files are
+    \\                     present; if they are gone, it restores them
     \\  --json             Emit --list output as JSON (scriptable)
     \\  --dry-run          Show what would happen
     \\
