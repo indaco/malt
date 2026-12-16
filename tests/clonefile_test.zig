@@ -507,8 +507,17 @@ test "copyFileExclusive reports a full volume and removes the partial file" {
     const dst = try a.print("{s}/dst.bin", .{volume});
     try test_io.cwd().createDirPath(io, volume);
     try malt.child.runOrFail(io, a, &.{ "/usr/bin/hdiutil", "create", "-quiet", "-size", "4m", "-fs", "HFS+", "-volname", "smallcopy", image });
-    try malt.child.runOrFail(io, a, &.{ "/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", volume, image });
+    // The registered detach also cleans up after a failed attach.
     defer _ = malt.child.run(io, a, &.{ "/usr/bin/hdiutil", "detach", volume, "-quiet", "-force" }) catch {};
+    // A parallel run can hold the disk image service: retry before failing.
+    var attempt: u6 = 0;
+    while (true) : (attempt += 1) {
+        const report = try malt.child.run(io, a, &.{ "/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", volume, image });
+        if (report.code == 0) break;
+        _ = malt.child.run(io, a, &.{ "/usr/bin/hdiutil", "detach", volume, "-quiet", "-force" }) catch {};
+        if (attempt == 4) return error.SmallVolumeAttachFailed;
+        try io.sleep(.fromMilliseconds(@as(i64, 250) << attempt), .awake);
+    }
 
     try testing.expectError(error.NoSpace, clonefile.copyFileExclusive(io, src, dst, null));
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, dst, .{}));
