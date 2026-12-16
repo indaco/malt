@@ -466,7 +466,10 @@ pub fn lookupCaskVersion(
     // Required columns: token, version, url, artifact_type. NULL here
     // means the row is malformed; refuse cleanly so the caller can fall
     // back to "no rollback target".
-    if (slots[0] == null or slots[1] == null or slots[2] == null or slots[4] == null) return null;
+    if (slots[0] == null or slots[1] == null or slots[2] == null or slots[4] == null) {
+        for (slots) |sl| if (sl) |buf| allocator.free(buf);
+        return null;
+    }
 
     return .{
         .token = slots[0].?,
@@ -1557,7 +1560,9 @@ pub const CaskInstaller = struct {
         // only the row may still name the image.
         const computed = self.versionCachePath(token, row.version, artifactExtension(artifactTypeFromTag(row.artifact_type))) catch return null;
         defer self.allocator.free(computed);
-        const cached = if (pathExists(self.io, computed)) computed else row.cache_path orelse return null;
+        const recorded = row.cache_path orelse "";
+        // A damaged row can hold a relative path, which the open would assert on.
+        const cached = if (pathExists(self.io, computed)) computed else if (std.Io.Dir.path.isAbsolute(recorded)) recorded else return null;
         const space = self.copyShortfall(cached) orelse return null;
         return .{ .installed = true, .space = space };
     }
@@ -2420,6 +2425,8 @@ pub const CaskInstaller = struct {
 
         // existing app may not be present.
         std.Io.Dir.cwd().deleteTree(self.io, dst_app) catch {};
+        // A half copy would read as an intact install on the next run.
+        errdefer std.Io.Dir.cwd().deleteTree(self.io, dst_app) catch {};
 
         // Copy .app bundle using ditto (preserves resource forks, xattrs)
         try self.copyTree(src_app, dst_app);
@@ -3048,7 +3055,7 @@ pub const CaskInstaller = struct {
         const caskroom_ver = std.mem.print(&buf, "{s}/Caskroom/{s}/{s}", .{
             self.prefix, cask.token, cask.version,
         }) catch return;
-        // Caskroom dir is cosmetic bookkeeping; install already recorded in DB.
+        // Best effort, but rollback reads a pkg's install from this dir.
         std.Io.Dir.cwd().createDirPath(self.io, caskroom_ver) catch {};
     }
 };
@@ -5202,6 +5209,57 @@ test "promoteBundle refuses a bundle that is a symlink, and copies without group
     _ = try installer.promoteBundle(stage, "Real.app", app_dir, &cask, null);
     const st = try std.Io.Dir.cwd().statFile(io, try a.print("{s}/Real.app/x", .{app_dir}), .{});
     try std.testing.expectEqual(@as(u32, 0), @backingInt(st.permissions) & 0o022);
+}
+
+test "upgradeShortfall ignores a recorded image path that is empty or relative" {
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try db.exec("CREATE TABLE cask_versions (token TEXT, version TEXT, url TEXT, sha256 TEXT, artifact_type TEXT, cache_path TEXT, nested_container TEXT);");
+    var installer = CaskInstaller.init(std.testing.io, .empty, std.testing.allocator, &db, "/nonexistent/malt-short", "/nonexistent/malt-short/cache");
+    // Only a damaged or edited database holds such a path; opening it would assert.
+    inline for (.{ "", "rel/box.dmg" }) |bad| {
+        try db.exec("DELETE FROM cask_versions;");
+        try db.exec("INSERT INTO cask_versions(token,version,url,sha256,artifact_type,cache_path) VALUES('box','1.0','https://e.invalid/b.dmg','aa','dmg','" ++ bad ++ "');");
+        try std.testing.expect(installer.upgradeShortfall("box", "1.0", "/nonexistent/incoming.dmg") == null);
+    }
+}
+
+test "promoteBundle leaves no partial bundle when the copy fails halfway" {
+    var threaded: std.Io.Threaded = .init(std.heap.c_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try a.printSentinel("/tmp/malt_cask_partial_{d}_{d}", .{ std.c.getpid(), dmg_test_seq.fetchAdd(1, .monotonic) }, 0);
+    std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    const stage = try a.print("{s}/stage", .{base});
+    const app_dir = try a.print("{s}/apps", .{base});
+    try std.Io.Dir.cwd().createDirPath(io, app_dir);
+    try std.Io.Dir.cwd().createDirPath(io, try a.print("{s}/Half.app", .{stage}));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try a.print("{s}/Half.app/ok", .{stage}), .data = "x" });
+    const locked = try a.print("{s}/Half.app/locked", .{stage});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = locked, .data = "x" });
+    // An unreadable file stops ditto after it has made the destination.
+    try child_mod.runOrFail(io, a, &.{ system_tools.chmod, "000", locked });
+
+    var cask = try parseCask(a,
+        \\{"token":"half","name":["Half"],"version":"1.0","url":"https://example.invalid/half.zip","sha256":"no_check","artifacts":[]}
+    );
+    defer cask.deinit();
+    var installer: CaskInstaller = .{
+        .allocator = a,
+        .io = io,
+        .environ = .empty,
+        .prefix = try a.printSentinel("{s}/prefix", .{base}, 0),
+        .cache_dir = unused_cache_dir,
+        .db = undefined,
+        .progress = null,
+    };
+    try std.testing.expectError(error.InstallFailed, installer.promoteBundle(stage, "Half.app", app_dir, &cask, null));
+    // A leftover bundle would read as an intact install on the next run.
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, try a.print("{s}/Half.app", .{app_dir}), .{}));
 }
 
 test "linkStanzas puts a replaced link back when a later stanza fails" {
