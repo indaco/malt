@@ -1553,7 +1553,9 @@ pub const CaskInstaller = struct {
         if (self.copyShortfall(incoming)) |space| return .{ .installed = false, .space = space };
         var row = (lookupCaskVersion(self.allocator, self.db, token, installed_version) catch return null) orelse return null;
         defer row.deinit(self.allocator);
-        const cached = row.cache_path orelse return null;
+        // The put-back opens the computed path, not the row's: a moved cache leaves the row stale.
+        const cached = self.versionCachePath(token, row.version, artifactExtension(artifactTypeFromTag(row.artifact_type))) catch return null;
+        defer self.allocator.free(cached);
         const space = self.copyShortfall(cached) orelse return null;
         return .{ .installed = true, .space = space };
     }
@@ -2098,6 +2100,12 @@ pub const CaskInstaller = struct {
     /// `verified` marks a cache hit whose hash was already checked here, so
     /// `downloadOnly` does not hash the same payload a second time.
     const CachedArtifact = struct { path: []const u8, verified: bool };
+
+    /// The one place that names a version's cached artefact, so the download
+    /// and the put-back size check agree on it.
+    fn versionCachePath(self: *CaskInstaller, token: []const u8, version: []const u8, ext: []const u8) ![]u8 {
+        return self.allocator.print("{s}/Cask/{s}-{s}{s}", .{ self.cache_dir, token, version, ext });
+    }
 
     fn downloadToCache(self: *CaskInstaller, cask: *const Cask, cache_dir: []const u8, progress: ?client_mod.ProgressCallback) !CachedArtifact {
         const resolved = self.artifact_type_override orelse cask.artifactType();

@@ -2206,6 +2206,133 @@ test "an install whose licensed image cannot be copied reports a full disk" {
     try expectNoDmgLeftovers(io, &fx);
 }
 
+test "an upgrade sizes the image the put-back opens, not a stale path in its history row" {
+    // A moved cache keeps the old path in the row; reading it as "fits"
+    // would let the uninstall run with no room to put the app back.
+    if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
+    var fx = try Fixture.init("upgrade_stale_row_path");
+    defer fx.deinit();
+    try enterPrefix(&fx);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    try mountSmallTmp(io, &fx);
+    defer unmountSmallTmp(io, &fx);
+    const plain = try fx.arena.allocator().alloc(u8, 64 << 10);
+    @memset(plain, 0);
+    try seedBoxToDmg(io, &fx, plain);
+    try seedDmgHistory(io, &fx, "box", "1.0", try oversizedLicensedDmg(fx.arena.allocator(), 8 << 20));
+    {
+        var db = try sqlite.Database.open(fx.p("db/malt.db"));
+        defer db.close();
+        try db.exec("UPDATE cask_versions SET cache_path='/nonexistent/old-cache/Cask/box-1.0.dmg' WHERE token='box' AND version='1.0';");
+    }
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = fx.environ, .offline = true };
+    try testing.expectError(error.Aborted, captureUpgrade(&ctx, "box", &captured));
+    try testing.expect(std.mem.find(u8, captured.items, no_room_text ++ "box: a failed upgrade could not put back 1.0") != null);
+    try expectVersion(io, &fx, "box", fx.p("Applications/Box.app/Contents/MacOS/box"), "1.0");
+}
+
+test "the stale-copy sweep frees its room before the space check measures it" {
+    // A killed run's copy can be what fills the disk; measuring first would refuse a fitting image.
+    if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
+    var fx = try Fixture.init("sweep_before_measure");
+    defer fx.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = fx.arena.allocator();
+    try mountSmallTmp(io, &fx);
+    defer unmountSmallTmp(io, &fx);
+    const stale = try a.alloc(u8, 3 << 20);
+    @memset(stale, 1);
+    try putFile(io, fx.p("tmp/cask_convert_stale/image.dmg"), stale);
+    const image_path = fx.p("cache/Cask/box-2.0.dmg");
+    try putFile(io, image_path, try oversizedLicensedDmg(a, 2 << 20));
+    // The fixture must start short, or the order would not matter.
+    try testing.expect((malt.clonefile.freeBytes(fx.p("tmp")) orelse 0) < 2 << 20);
+
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    var installer = cask.CaskInstaller.init(io, fx.environ, testing.allocator, &db, fx.base, fx.p("cache"));
+
+    try testing.expect(installer.copyShortfall(image_path) == null);
+    try testing.expectError(error.FileNotFound, test_io.cwd().statFile(io, fx.p("tmp/cask_convert_stale"), .{}));
+}
+
+/// Installs `image` as box 2.0 over the small tmp volume with Ctrl-C already
+/// pressed, and returns the error. `skipped` says whether the license copy ran to its end.
+const CtrlCOutcome = struct { err: anyerror, skipped: bool };
+
+fn installFailureUnderCtrlC(io: std.Io, fx: *Fixture, image: []const u8, put_back: bool) !CtrlCOutcome {
+    const a = fx.arena.allocator();
+    try test_io.cwd().createDirPath(io, fx.p("cache/Cask"));
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(image, &digest, .{});
+    try putFile(io, fx.p("cache/Cask/box-2.0.dmg"), image);
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    var c = try cask.parseCaskWithMajor(testing.allocator, try a.print(
+        \\{{"token":"box","name":["Box"],"version":"2.0","url":"https://example.invalid/box-2.0.dmg","sha256":"{s}","artifacts":[{{"app":["Box.app"]}}]}}
+    , .{std.fmt.bytesToHex(digest, .lower)}), null);
+    defer c.deinit();
+    var installer = cask.CaskInstaller.init(io, fx.environ, testing.allocator, &db, fx.base, fx.p("cache"));
+    installer.offline = true;
+    installer.put_back = put_back;
+
+    const prior = malt.signals.isInterrupted();
+    defer malt.signals.setInterruptedForTest(prior);
+    malt.signals.setInterruptedForTest(true);
+    const result = installer.install(&c);
+    if (result) |path| {
+        testing.allocator.free(path);
+        return error.TestUnexpectedSuccess;
+    } else |e| return .{ .err = e, .skipped = installer.license_skipped };
+}
+
+test "Ctrl-C stops the licensed-image copy of an install, so a full disk is not reported" {
+    // An image too big for the volume must end as an interrupt: the stop check
+    // runs before the first write, so no later check can supply this result.
+    if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
+    var fx = try Fixture.init("ctrlc_install_copy");
+    defer fx.deinit();
+    try enterPrefix(&fx);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    try mountSmallTmp(io, &fx);
+    defer unmountSmallTmp(io, &fx);
+    const r = try installFailureUnderCtrlC(io, &fx, try oversizedLicensedDmg(fx.arena.allocator(), 8 << 20), false);
+    try testing.expectEqual(error.UserInterrupted, r.err);
+    try testing.expect(!r.skipped);
+    try expectNoDmgLeftovers(io, &fx);
+}
+
+test "Ctrl-C does not stop the licensed-image copy of a put-back" {
+    // A put-back repairs a failed upgrade, so its copy must reach its end.
+    if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
+    var fx = try Fixture.init("ctrlc_putback_copy");
+    defer fx.deinit();
+    try enterPrefix(&fx);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    try mountSmallTmp(io, &fx);
+    defer unmountSmallTmp(io, &fx);
+    // The fixture is not a real image, so the attach after the copy fails.
+    const r = try installFailureUnderCtrlC(io, &fx, try oversizedLicensedDmg(fx.arena.allocator(), 2 << 20), true);
+    try testing.expectEqual(error.InstallFailed, r.err);
+    try testing.expect(r.skipped);
+}
+
 /// Makes the forge's 2.0 a disk image. Call before the upgrade dials it.
 fn serveTapDmg(rig: *TapUpgradeRig, bytes: []const u8) !void {
     var digest: [32]u8 = undefined;
