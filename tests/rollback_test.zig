@@ -522,6 +522,227 @@ test "rollback <cask> --to <current> is an idempotent no-op" {
     try rollback.execute(&ctx, testing.allocator, &.{ "flux-markdown", "--to", "1.32.427" });
 }
 
+/// A cask row at `version` whose recorded `app_path` is `app_path`, plus the
+/// history row of that same version (`artifact_type`), the state a failed
+/// upgrade leaves when its put-back also fails.
+fn seedCaskPlaced(prefix: [:0]const u8, token: []const u8, version: []const u8, app_path: []const u8, artifact_type: []const u8) !void {
+    var db_path_buf: [512]u8 = undefined;
+    const db_path = try std.mem.printSentinel(&db_path_buf, "{s}/db/malt.db", .{prefix}, 0);
+    var db = try sqlite.Database.open(db_path);
+    defer db.close();
+    var stmt = try db.prepare(
+        \\INSERT INTO casks (token, name, version, url, sha256, app_path)
+        \\VALUES (?1, ?1, ?2, 'https://example.invalid/x.zip', 'aa', ?3);
+    );
+    defer stmt.finalize();
+    try stmt.bindText(1, token);
+    try stmt.bindText(2, version);
+    try stmt.bindText(3, app_path);
+    _ = try stmt.step();
+    var hist = try db.prepare(
+        \\INSERT INTO cask_versions (token, version, url, sha256, artifact_type, installed_at)
+        \\VALUES (?1, ?2, 'https://example.invalid/x.zip', 'aa', ?3, '2026-03-01T00:00:00');
+    );
+    defer hist.finalize();
+    try hist.bindText(1, token);
+    try hist.bindText(2, version);
+    try hist.bindText(3, artifact_type);
+    _ = try hist.step();
+}
+
+test "rollback <cask> --to <current> with the app gone restores instead of answering already-at" {
+    var pbuf: [64]u8 = undefined;
+    const prefix = rbPrefix(&pbuf, "cask_to_current_lost");
+    try makeSandbox(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    try seedCaskPlaced(prefix, "box", "1.0", "/nonexistent/malt-lost/Test.app", "zip");
+
+    setPrefix(prefix);
+    defer unsetPrefix();
+    var err_buf: std.ArrayList(u8) = .empty;
+    defer err_buf.deinit(testing.allocator);
+    output.beginStderrCapture(testing.allocator, &err_buf);
+    defer output.endStderrCapture();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const ctx: malt.app_ctx.AppCtx = .{ .io = threaded.io(), .environ = .empty, .offline = true };
+
+    // No cached archive and no network: the restore must fail loudly. Exit 0
+    // here is the false success the printed remedy used to give.
+    try testing.expectError(error.Aborted, rollback.execute(&ctx, testing.allocator, &.{ "box", "--to", "1.0" }));
+    try testing.expect(std.mem.find(u8, err_buf.items, "already at") == null);
+    try testing.expect(std.mem.find(u8, err_buf.items, "Restoring box 1.0") != null);
+}
+
+test "rollback <cask> with the app gone and no other version restores the current one" {
+    var pbuf: [64]u8 = undefined;
+    const prefix = rbPrefix(&pbuf, "cask_bare_lost");
+    try makeSandbox(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    try seedCaskPlaced(prefix, "box", "1.0", "/nonexistent/malt-lost/Test.app", "zip");
+
+    setPrefix(prefix);
+    defer unsetPrefix();
+    var err_buf: std.ArrayList(u8) = .empty;
+    defer err_buf.deinit(testing.allocator);
+    output.beginStderrCapture(testing.allocator, &err_buf);
+    defer output.endStderrCapture();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const ctx: malt.app_ctx.AppCtx = .{ .io = threaded.io(), .environ = .empty, .offline = true };
+
+    // Not "No previous version found": the lost current version is the target.
+    try testing.expectError(error.Aborted, rollback.execute(&ctx, testing.allocator, &.{"box"}));
+    try testing.expect(std.mem.find(u8, err_buf.items, "Restoring box 1.0") != null);
+}
+
+test "rollback <cask> with the app gone keeps today's pick when an older version exists" {
+    var pbuf: [64]u8 = undefined;
+    const prefix = rbPrefix(&pbuf, "cask_bare_lost_older");
+    try makeSandbox(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    try seedCaskPlaced(prefix, "box", "2.0", "/nonexistent/malt-lost/Test.app", "zip");
+    try seedCaskVersion(prefix, "box", "1.0", "2026-01-01T00:00:00");
+
+    setPrefix(prefix);
+    defer unsetPrefix();
+    var err_buf: std.ArrayList(u8) = .empty;
+    defer err_buf.deinit(testing.allocator);
+    output.beginStderrCapture(testing.allocator, &err_buf);
+    defer output.endStderrCapture();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const ctx: malt.app_ctx.AppCtx = .{ .io = threaded.io(), .environ = .empty, .offline = true };
+
+    // The help promises "the most recent previous entry".
+    try testing.expectError(error.Aborted, rollback.execute(&ctx, testing.allocator, &.{"box"}));
+    try testing.expect(std.mem.find(u8, err_buf.items, "Rolling back box: 2.0 -> 1.0") != null);
+}
+
+test "rollback <cask> --list leaves the current version out even when its app is gone" {
+    var pbuf: [64]u8 = undefined;
+    const prefix = rbPrefix(&pbuf, "cask_list_lost");
+    try makeSandbox(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    try seedCaskPlaced(prefix, "box", "2.0", "/nonexistent/malt-lost/Test.app", "zip");
+    try seedCaskVersion(prefix, "box", "1.0", "2026-01-01T00:00:00");
+
+    setPrefix(prefix);
+    defer unsetPrefix();
+    var stdout_buf: std.ArrayList(u8) = .empty;
+    defer stdout_buf.deinit(testing.allocator);
+    output.beginStdoutCapture(testing.allocator, &stdout_buf);
+    defer output.endStdoutCapture();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const ctx: malt.app_ctx.AppCtx = .{ .io = threaded.io(), .environ = .empty, .offline = true };
+
+    try rollback.execute(&ctx, testing.allocator, &.{ "box", "--list" });
+    try testing.expect(std.mem.find(u8, stdout_buf.items, "2.0") == null);
+}
+
+test "rollback <cask> --list --to <current> keeps the no-op even when the app is gone" {
+    var pbuf: [64]u8 = undefined;
+    const prefix = rbPrefix(&pbuf, "cask_list_to_lost");
+    try makeSandbox(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    try seedCaskPlaced(prefix, "box", "1.0", "/nonexistent/malt-lost/Test.app", "zip");
+
+    setPrefix(prefix);
+    defer unsetPrefix();
+    var err_buf: std.ArrayList(u8) = .empty;
+    defer err_buf.deinit(testing.allocator);
+    output.beginStderrCapture(testing.allocator, &err_buf);
+    defer output.endStderrCapture();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const ctx: malt.app_ctx.AppCtx = .{ .io = threaded.io(), .environ = .empty, .offline = true };
+
+    // A read-only listing must never start a restore.
+    try rollback.execute(&ctx, testing.allocator, &.{ "box", "--list", "--to", "1.0" });
+    try testing.expect(std.mem.find(u8, err_buf.items, "Restoring") == null);
+}
+
+test "rollback <cask> --to <current> restores a binary-only cask whose link is gone" {
+    var pbuf: [64]u8 = undefined;
+    const prefix = rbPrefix(&pbuf, "cask_binary_lost");
+    try makeSandbox(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    // A binary-only cask records its link under <prefix>/bin as `app_path`.
+    var link_buf: [128]u8 = undefined;
+    const link = try std.mem.print(&link_buf, "{s}/bin/box", .{prefix});
+    try seedCaskPlaced(prefix, "box", "1.0", link, "zip");
+
+    setPrefix(prefix);
+    defer unsetPrefix();
+    var err_buf: std.ArrayList(u8) = .empty;
+    defer err_buf.deinit(testing.allocator);
+    output.beginStderrCapture(testing.allocator, &err_buf);
+    defer output.endStderrCapture();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const ctx: malt.app_ctx.AppCtx = .{ .io = threaded.io(), .environ = .empty, .offline = true };
+
+    try testing.expectError(error.Aborted, rollback.execute(&ctx, testing.allocator, &.{ "box", "--to", "1.0" }));
+    try testing.expect(std.mem.find(u8, err_buf.items, "Restoring box 1.0") != null);
+}
+
+test "rollback <cask> --to <current> on a pkg with a pruned cache is still the no-op" {
+    var pbuf: [64]u8 = undefined;
+    const prefix = rbPrefix(&pbuf, "cask_pkg_pruned");
+    try makeSandbox(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    // A pkg records its cached file as app_path; a cache prune removes it.
+    try seedCaskPlaced(prefix, "pkgbox", "1.0", "/nonexistent/malt-lost/pkgbox-1.0.pkg", "pkg");
+    var receipt_buf: [128]u8 = undefined;
+    const receipt = try std.mem.print(&receipt_buf, "{s}/Caskroom/pkgbox/1.0", .{prefix});
+    try test_io.cwd().createDirPath(std.Options.debug_io, receipt);
+
+    setPrefix(prefix);
+    defer unsetPrefix();
+    var err_buf: std.ArrayList(u8) = .empty;
+    defer err_buf.deinit(testing.allocator);
+    output.beginStderrCapture(testing.allocator, &err_buf);
+    defer output.endStderrCapture();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const ctx: malt.app_ctx.AppCtx = .{ .io = threaded.io(), .environ = .empty, .offline = true };
+
+    // A sudo prompt for a healthy install would be the regression.
+    try rollback.execute(&ctx, testing.allocator, &.{ "pkgbox", "--to", "1.0" });
+    try testing.expect(std.mem.find(u8, err_buf.items, "already at 1.0") != null);
+}
+
+test "rollback <cask> --to <current> refuses when the app path cannot be read" {
+    var pbuf: [64]u8 = undefined;
+    const prefix = rbPrefix(&pbuf, "cask_unreadable");
+    try makeSandbox(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    var dir_buf: [128]u8 = undefined;
+    const locked = try std.mem.printSentinel(&dir_buf, "{s}/locked", .{prefix}, 0);
+    try test_io.makeDirAbsolute(std.Options.debug_io, locked);
+    var app_buf: [160]u8 = undefined;
+    const app = try std.mem.print(&app_buf, "{s}/Test.app", .{locked});
+    try seedCaskPlaced(prefix, "box", "1.0", app, "zip");
+    // Search permission off: access() answers AccessDenied, not FileNotFound.
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(locked.ptr, 0));
+    defer _ = std.c.chmod(locked.ptr, 0o755);
+
+    setPrefix(prefix);
+    defer unsetPrefix();
+    var err_buf: std.ArrayList(u8) = .empty;
+    defer err_buf.deinit(testing.allocator);
+    output.beginStderrCapture(testing.allocator, &err_buf);
+    defer output.endStderrCapture();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const ctx: malt.app_ctx.AppCtx = .{ .io = threaded.io(), .environ = .empty, .offline = true };
+
+    // "already at" here would be the same false success as a lost app.
+    try testing.expectError(error.Aborted, rollback.execute(&ctx, testing.allocator, &.{ "box", "--to", "1.0" }));
+    try testing.expect(std.mem.find(u8, err_buf.items, "already at") == null);
+}
+
 test "rollback <cask> --to <ver> dry-run announces without engaging install" {
     var pbuf: [64]u8 = undefined;
     const prefix = rbPrefix(&pbuf, "cask_dryrun");
