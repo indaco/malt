@@ -387,6 +387,102 @@ test "cloneFile copies across volumes when clonefile(2) answers XDEV" {
     try testing.expectError(error.AlreadyExists, clonefile.cloneFile(std.Options.debug_io, "/bin/echo", dst));
 }
 
+// The copy step runs in-process after the uninstall of an upgrade, so it
+// must make no partial file, replace no file, and stop when told to.
+var stop_after_polls: usize = 0;
+fn stopAfterPolls() bool {
+    if (stop_after_polls == 0) return true;
+    stop_after_polls -= 1;
+    return false;
+}
+
+fn writeFile(path: []const u8, body: []const u8) !void {
+    const f = try test_io.createFileAbsolute(std.Options.debug_io, path, .{});
+    defer f.close(std.Options.debug_io);
+    try f.writeStreamingAll(std.Options.debug_io, body);
+}
+
+fn copyFixture(comptime tag: []const u8, size: usize, root_out: *[]const u8, src_out: *[512]u8, dst_out: *[512]u8) !void {
+    const root = try tmpRoot(testing.allocator, tag);
+    root_out.* = root;
+    try test_io.cwd().createDirPath(std.Options.debug_io, root);
+    const body = try testing.allocator.alloc(u8, size);
+    defer testing.allocator.free(body);
+    for (body, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+    const src = try std.mem.print(src_out, "{s}/src.bin", .{root});
+    try writeFile(src, body);
+    _ = try std.mem.print(dst_out, "{s}/dst.bin", .{root});
+}
+
+test "copyFileExclusive copies a file longer than one chunk byte for byte" {
+    var root: []const u8 = undefined;
+    var src_buf: [512]u8 = @splat(0);
+    var dst_buf: [512]u8 = @splat(0);
+    try copyFixture("copy_chunks", 3 * (128 << 10) + 17, &root, &src_buf, &dst_buf);
+    defer testing.allocator.free(root);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, root) catch {};
+    const src = std.mem.sliceTo(&src_buf, 0);
+    const dst = std.mem.sliceTo(&dst_buf, 0);
+
+    try clonefile.copyFileExclusive(std.Options.debug_io, src, dst, null);
+
+    const want = try test_io.readFileAbsoluteAlloc(std.Options.debug_io, testing.allocator, src, 1 << 20);
+    defer testing.allocator.free(want);
+    const got = try test_io.readFileAbsoluteAlloc(std.Options.debug_io, testing.allocator, dst, 1 << 20);
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, want, got);
+}
+
+test "copyFileExclusive leaves an existing destination untouched" {
+    // A planted destination must never be written through or replaced.
+    var root: []const u8 = undefined;
+    var src_buf: [512]u8 = @splat(0);
+    var dst_buf: [512]u8 = @splat(0);
+    try copyFixture("copy_exists", 1000, &root, &src_buf, &dst_buf);
+    defer testing.allocator.free(root);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, root) catch {};
+    const src = std.mem.sliceTo(&src_buf, 0);
+    const dst = std.mem.sliceTo(&dst_buf, 0);
+    try writeFile(dst, "planted");
+
+    try testing.expectError(error.AlreadyExists, clonefile.copyFileExclusive(std.Options.debug_io, src, dst, null));
+
+    const got = try test_io.readFileAbsoluteAlloc(std.Options.debug_io, testing.allocator, dst, 64);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("planted", got);
+}
+
+test "copyFileExclusive stops between chunks and removes the partial file" {
+    // A multi-GB image must not run to its end after a Ctrl-C.
+    var root: []const u8 = undefined;
+    var src_buf: [512]u8 = @splat(0);
+    var dst_buf: [512]u8 = @splat(0);
+    try copyFixture("copy_stop", 4 * (128 << 10), &root, &src_buf, &dst_buf);
+    defer testing.allocator.free(root);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, root) catch {};
+    const src = std.mem.sliceTo(&src_buf, 0);
+    const dst = std.mem.sliceTo(&dst_buf, 0);
+
+    stop_after_polls = 2;
+    try testing.expectError(error.Stopped, clonefile.copyFileExclusive(std.Options.debug_io, src, dst, stopAfterPolls));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.Options.debug_io, dst, .{}));
+}
+
+test "copyFileExclusive reports a missing source and makes no destination" {
+    var root: []const u8 = undefined;
+    var src_buf: [512]u8 = @splat(0);
+    var dst_buf: [512]u8 = @splat(0);
+    try copyFixture("copy_missing", 10, &root, &src_buf, &dst_buf);
+    defer testing.allocator.free(root);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, root) catch {};
+    const dst = std.mem.sliceTo(&dst_buf, 0);
+    var gone_buf: [512]u8 = undefined;
+    const gone = try std.mem.print(&gone_buf, "{s}/nope.bin", .{root});
+
+    try testing.expectError(error.IoError, clonefile.copyFileExclusive(std.Options.debug_io, gone, dst, null));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.Options.debug_io, dst, .{}));
+}
+
 test "canClone is false across volumes and true beside the source" {
     // An upgrade asks this before it removes the old version: a full copy
     // needs room that a clone does not.

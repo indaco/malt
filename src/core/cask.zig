@@ -1130,15 +1130,20 @@ fn maskEmbeddedLicense(io: std.Io, path: []const u8) !void {
     }
 }
 
-/// A full disk keeps its own name; any other copy failure is an install failure.
+/// A full disk keeps its own name, and a stopped copy is a Ctrl-C; any
+/// other copy failure is an install failure.
 fn copyFailure(e: anyerror) CaskError {
-    return if (e == error.NoSpace) error.NoSpace else error.InstallFailed;
+    return switch (e) {
+        error.NoSpace, error.NoSpaceLeft, error.DiskQuota => error.NoSpace,
+        error.Stopped => error.UserInterrupted,
+        else => error.InstallFailed,
+    };
 }
 
 /// A private copy of the cached image with its license masked. A clone keeps
 /// the mode of the source, so a read-only cache entry still takes the write.
-fn copyWithoutLicense(io: std.Io, src: []const u8, dst: []const u8) !void {
-    try clonefile.cloneFile(io, src, dst);
+fn copyWithoutLicense(io: std.Io, src: []const u8, dst: []const u8, stop: ?clonefile.StopFn) !void {
+    try clonefile.cloneFileUntil(io, src, dst, stop);
     const file = try std.Io.Dir.openFileAbsolute(io, dst, .{});
     defer file.close(io);
     try file.setPermissions(io, std.Io.File.Permissions.fromMode(0o600));
@@ -2212,7 +2217,7 @@ pub const CaskInstaller = struct {
         const image = if (try hasEmbeddedLicense(self.io, dmg_path)) blk: {
             copy_dir = try self.freshTempDir(&copy_dir_buf, "convert", cask.token);
             const copy = try std.mem.print(&copy_path_buf, "{s}/image.dmg", .{copy_dir.?});
-            copyWithoutLicense(self.io, dmg_path, copy) catch |e| return copyFailure(e);
+            copyWithoutLicense(self.io, dmg_path, copy, if (self.put_back) null else signals.isInterrupted) catch |e| return copyFailure(e);
             // The copy runs in-process, so no child stops on Ctrl-C.
             if (!self.put_back and signals.isInterrupted()) return error.UserInterrupted;
             self.license_skipped = true;
@@ -4567,12 +4572,12 @@ test "copyWithoutLicense masks a read-only copy and keeps the source" {
         try f.setPermissions(io, std.Io.File.Permissions.fromMode(0o444));
     }
 
-    try copyWithoutLicense(io, src, dst);
+    try copyWithoutLicense(io, src, dst, null);
 
     try std.testing.expect(try hasEmbeddedLicense(io, src));
     try std.testing.expect(!try hasEmbeddedLicense(io, dst));
     // A planted destination is not written through.
-    try std.testing.expectError(error.AlreadyExists, copyWithoutLicense(io, src, dst));
+    try std.testing.expectError(error.AlreadyExists, copyWithoutLicense(io, src, dst, null));
 }
 
 test "detachMount forces a volume that stays busy" {
@@ -4915,6 +4920,9 @@ test "installDmg keeps the size budget for an unpinned licensed image, and leave
 
 test "copyFailure keeps a full disk apart from other copy failures" {
     try std.testing.expectEqual(error.NoSpace, copyFailure(error.NoSpace));
+    try std.testing.expectEqual(error.NoSpace, copyFailure(error.NoSpaceLeft));
+    try std.testing.expectEqual(error.NoSpace, copyFailure(error.DiskQuota));
+    try std.testing.expectEqual(error.UserInterrupted, copyFailure(error.Stopped));
     try std.testing.expectEqual(error.InstallFailed, copyFailure(error.IoError));
     try std.testing.expectEqual(error.InstallFailed, copyFailure(error.PermissionDenied));
 }

@@ -8,8 +8,14 @@ pub const CloneError = error{
     PermissionDenied,
     // Kept apart from IoError so a full disk is not reported as a broken file.
     NoSpace,
+    // The caller's stop check fired between chunks of a copy.
+    Stopped,
     IoError,
 };
+
+/// Polled between chunks of a copy; true ends the copy. The caller owns what
+/// stops it, so this layer reads no interrupt flag.
+pub const StopFn = *const fn () bool;
 
 /// Clone a directory tree using the macOS APFS clonefile(2) syscall.
 /// Falls back to a recursive copy when the filesystem does not support
@@ -39,6 +45,11 @@ pub fn cloneTree(io: std.Io, allocator: std.mem.Allocator, src_path: []const u8,
 /// Clone one regular file. The cache and the prefix can sit on different
 /// volumes, so a cross-device or non-COW target gets a plain copy.
 pub fn cloneFile(io: std.Io, src_path: []const u8, dst_path: []const u8) CloneError!void {
+    return cloneFileUntil(io, src_path, dst_path, null);
+}
+
+/// `cloneFile` whose copy fallback polls `stop` between chunks.
+pub fn cloneFileUntil(io: std.Io, src_path: []const u8, dst_path: []const u8, stop: ?StopFn) CloneError!void {
     const src_z = std.posix.toPosixPath(src_path) catch return error.IoError;
     const dst_z = std.posix.toPosixPath(dst_path) catch return error.IoError;
     if (c.clonefile(&src_z, &dst_z, 0) == 0) return;
@@ -46,15 +57,7 @@ pub fn cloneFile(io: std.Io, src_path: []const u8, dst_path: []const u8) CloneEr
     const e: std.c.E = @fromBackingInt(@intCast(std.c._errno().*));
     switch (e) {
         // The copy must not replace a file that is already there.
-        .OPNOTSUPP, .XDEV => {
-            std.Io.Dir.copyFileAbsolute(src_path, dst_path, io, .{ .replace = false }) catch |err| return switch (err) {
-                error.PathAlreadyExists => error.AlreadyExists,
-                error.NoSpaceLeft => error.NoSpace,
-                error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
-                else => copyFailure(io, src_path, dst_path),
-            };
-            return requireWholeCopy(io, src_path, dst_path);
-        },
+        .OPNOTSUPP, .XDEV => return copyFileExclusive(io, src_path, dst_path, stop),
         .EXIST => return error.AlreadyExists,
         .NOSPC, .DQUOT => return error.NoSpace,
         .ACCES, .PERM => return error.PermissionDenied,
@@ -79,21 +82,43 @@ fn statfsOf(path: []const u8) ?statfs_c.struct_statfs {
     return stat_buf;
 }
 
-/// On a full disk the stdlib copy can also return success with a short file,
-/// so a copy that is not as long as its source is a failure.
-fn requireWholeCopy(io: std.Io, src_path: []const u8, dst_path: []const u8) CloneError!void {
-    const want = fileSize(io, src_path) orelse return error.IoError;
-    const got = fileSize(io, dst_path) orelse return error.IoError;
-    if (got == want) return;
-    const failure = copyFailure(io, src_path, dst_path);
-    std.Io.Dir.deleteFileAbsolute(io, dst_path) catch {};
-    return failure;
-}
+const copy_chunk = 128 << 10;
 
-fn fileSize(io: std.Io, path: []const u8) ?u64 {
-    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
-    defer file.close(io);
-    return (file.stat(io) catch return null).size;
+/// Copy `src_path` to a new file. The destination is created exclusively, so
+/// a planted file is never replaced, and a copy that fails or stops leaves no
+/// partial file. Chunks are written with the real disk-full error, because
+/// the stdlib copy can report a full disk as success.
+pub fn copyFileExclusive(io: std.Io, src_path: []const u8, dst_path: []const u8, stop: ?StopFn) CloneError!void {
+    const src = std.Io.Dir.openFileAbsolute(io, src_path, .{}) catch return error.IoError;
+    defer src.close(io);
+    const size = (src.stat(io) catch return error.IoError).size;
+    const dst = std.Io.Dir.createFileAbsolute(io, dst_path, .{
+        .exclusive = true,
+        .permissions = std.Io.File.Permissions.fromMode(0o600),
+    }) catch |err| return switch (err) {
+        error.PathAlreadyExists => error.AlreadyExists,
+        error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
+        error.NoSpaceLeft => error.NoSpace,
+        else => error.IoError,
+    };
+    var whole = false;
+    defer {
+        dst.close(io);
+        if (!whole) std.Io.Dir.deleteFileAbsolute(io, dst_path) catch {};
+    }
+    var buf: [copy_chunk]u8 = undefined;
+    var offset: u64 = 0;
+    while (offset < size) {
+        if (stop) |f| if (f()) return error.Stopped;
+        const n: usize = @intCast(@min(buf.len, size - offset));
+        if ((src.readPositionalAll(io, buf[0..n], offset) catch return error.IoError) != n) return error.IoError;
+        dst.writePositionalAll(io, buf[0..n], offset) catch |err| return switch (err) {
+            error.NoSpaceLeft, error.DiskQuota => error.NoSpace,
+            else => copyFailure(io, src_path, dst_path),
+        };
+        offset += n;
+    }
+    whole = true;
 }
 
 /// The stdlib copy reports a full disk as `error.Unexpected` on Darwin, so
