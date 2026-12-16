@@ -850,7 +850,7 @@ fn admitChecksum(ctx: *const AppCtx, sink: OutputSink, rb: RubyFormulaInfo, labe
 }
 
 /// Shown even under `--quiet`: nothing but TLS ties the artefact to the recipe.
-fn warnUnverified(label: []const u8) void {
+pub fn warnUnverified(label: []const u8) void {
     output.warnAlways("{s} is not checksum-verified: its recipe declares sha256 :no_check, so only TLS protects the download.", .{label});
 }
 

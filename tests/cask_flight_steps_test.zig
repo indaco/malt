@@ -1494,6 +1494,114 @@ test "rollback to the current version with its app gone restores it without repl
     try testing.expect(!exists(io, fx.h("Library/plain.post")));
 }
 
+/// A `plain` 1.0 row whose app is gone and whose cached archive is the only
+/// copy left: `tap` and `no_check` choose the kind of cask. Returns the app path.
+fn seedLostPlain(fx: *Fixture, io: std.Io, tap: ?[]const u8, no_check: bool) ![]const u8 {
+    const a = fx.arena.allocator();
+    try test_io.cwd().createDirPath(io, fx.p("tmp"));
+    const sha1 = try seedZipArtifact(fx, io, "plain", "1.0", "Plain.app");
+    const app = try a.print("{s}/Applications/Plain.app", .{fx.base});
+    const json = try a.print(
+        \\{{"token":"plain","name":["Plain"],"version":"1.0","url":"https://example.invalid/plain-1.0.zip","sha256":"{s}","artifacts":[{{"app":["Plain.app"]}}]}}
+    , .{if (no_check) "no_check" else &sha1});
+    try test_io.cwd().createDirPath(io, fx.p("db"));
+    var db = try sqlite.Database.open(fx.p("db/malt.db"));
+    defer db.close();
+    try schema.initSchema(&db);
+    var c1 = try cask.parseCaskWithMajor(testing.allocator, json, null);
+    defer c1.deinit();
+    try cask.recordInstall(&db, &c1, app, tap);
+    try cask.recordCaskVersion(&db, "plain", "1.0", c1.url, c1.sha256, "zip", fx.p("cache/Cask/plain-1.0.zip"));
+    return app;
+}
+
+fn lostPlainEnviron(fx: *Fixture) !std.process.Environ {
+    const a = fx.arena.allocator();
+    const block = try a.allocSentinel(?[*:0]const u8, 2, null);
+    block[0] = (try a.printSentinel("HOME={s}", .{fx.home}, 0)).ptr;
+    block[1] = (try a.printSentinel("MALT_APPDIR={s}/Applications", .{fx.base}, 0)).ptr;
+    return .{ .block = .{ .slice = block } };
+}
+
+test "rollback of an unpinned tap cask needs --allow-unpinned and warns when it has it" {
+    var fx = try Fixture.init("rollback_unpinned_tap");
+    defer fx.deinit();
+    _ = test_io.c.setenv("MALT_PREFIX", fx.base.ptr, 1);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    const environ = try lostPlainEnviron(&fx);
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const app = try seedLostPlain(&fx, io, "grp/tap", true);
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = environ, .offline = true };
+
+    var err_buf: std.ArrayList(u8) = .empty;
+    defer err_buf.deinit(testing.allocator);
+    malt.output.beginStderrCapture(testing.allocator, &err_buf);
+    defer malt.output.endStderrCapture();
+
+    // Refused before anything changes, and the flag is named.
+    try testing.expectError(error.Aborted, malt.cli_rollback.execute(&ctx, testing.allocator, &.{ "plain", "--to", "1.0" }));
+    try testing.expect(std.mem.find(u8, err_buf.items, "--allow-unpinned") != null);
+    try testing.expect(!exists(io, app));
+    // The preview answers like the real run.
+    try testing.expectError(error.Aborted, malt.cli_rollback.execute(&ctx, testing.allocator, &.{ "plain", "--to", "1.0", "--dry-run" }));
+
+    // With the flag the gate opens and the warning shows. An unpinned image is
+    // fetched again, so the offline run stops at the download, past the gate.
+    err_buf.clearRetainingCapacity();
+    try testing.expectError(error.Aborted, malt.cli_rollback.execute(&ctx, testing.allocator, &.{ "plain", "--to", "1.0", "--allow-unpinned" }));
+    try testing.expect(std.mem.find(u8, err_buf.items, "not checksum-verified") != null);
+    try testing.expect(std.mem.find(u8, err_buf.items, "pass --allow-unpinned") == null);
+}
+
+test "rollback of an unpinned API cask needs no flag" {
+    var fx = try Fixture.init("rollback_unpinned_api");
+    defer fx.deinit();
+    _ = test_io.c.setenv("MALT_PREFIX", fx.base.ptr, 1);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    const environ = try lostPlainEnviron(&fx);
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    _ = try seedLostPlain(&fx, io, null, true);
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = environ, .offline = true };
+    var err_buf: std.ArrayList(u8) = .empty;
+    defer err_buf.deinit(testing.allocator);
+    malt.output.beginStderrCapture(testing.allocator, &err_buf);
+    defer malt.output.endStderrCapture();
+
+    // An API cask installs unpinned today, so rolling back to it is no new
+    // risk: the run reaches the (offline) download with no refusal.
+    try testing.expectError(error.Aborted, malt.cli_rollback.execute(&ctx, testing.allocator, &.{ "plain", "--to", "1.0" }));
+    try testing.expect(std.mem.find(u8, err_buf.items, "--allow-unpinned") == null);
+    try testing.expect(std.mem.find(u8, err_buf.items, "failed to reinstall plain 1.0") != null);
+}
+
+test "the put-back of a failed upgrade restores an unpinned tap cask with no flag" {
+    var fx = try Fixture.init("putback_unpinned_tap");
+    defer fx.deinit();
+    const environ = try lostPlainEnviron(&fx);
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    _ = try seedLostPlain(&fx, io, "grp/tap", true);
+    var db = try sqlite.Database.open(fx.p("db/malt.db"));
+    defer db.close();
+    var err_buf: std.ArrayList(u8) = .empty;
+    defer err_buf.deinit(testing.allocator);
+    malt.output.beginStderrCapture(testing.allocator, &err_buf);
+    defer malt.output.endStderrCapture();
+
+    // The rollback gate is not in this path: gating it would leave the user
+    // with no app. Offline, it goes on to the download and fails there, with no refusal.
+    var installer = cask.CaskInstaller.init(io, environ, testing.allocator, &db, fx.base, fx.p("cache"));
+    installer.offline = true;
+    installer.put_back = true;
+    try testing.expectError(error.DownloadFailed, installer.reinstallFromHistory("plain", "1.0"));
+    try testing.expect(std.mem.find(u8, err_buf.items, "--allow-unpinned") == null);
+}
+
 /// Seeds box 1.0 (a zip in history) as installed and serves 2.0 as a
 /// cached file that is not a disk image, so the 2.0 attach fails at once.
 fn seedBoxToBrokenDmg(io: std.Io, fx: *Fixture) !void {
@@ -1648,6 +1756,8 @@ test "a Ctrl-C upgrade does not stop the attach that puts a disk image back" {
     try testing.expectError(error.Aborted, runCtrlCUpgrade(&fx, io, &.{ "--cask", "box" }, 2, &captured));
     // hdiutil's refusal, not the Ctrl-C, is the cause the user sees.
     try testing.expect(std.mem.find(u8, captured.items, "box 1.0 could not be reinstalled (InstallFailed)") != null);
+    // A bare name would pick a formula of the same name.
+    try testing.expect(std.mem.find(u8, captured.items, "run `mt rollback --cask box --to 1.0`") != null);
 }
 
 test "a Ctrl-C during an upgrade --dry-run of all packages writes no outdated snapshot" {
@@ -1977,6 +2087,7 @@ test "a Ctrl-C tap cask upgrade does not stop the attach that puts a disk image 
         return e;
     };
     try testing.expect(std.mem.find(u8, captured.items, "plain 1.0 could not be reinstalled (InstallFailed)") != null);
+    try testing.expect(std.mem.find(u8, captured.items, "run `mt rollback --cask plain --to 1.0`") != null);
 }
 
 test "a Ctrl-C while an upgrade walks a suffix-less URL is not a failure" {
