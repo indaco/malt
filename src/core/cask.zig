@@ -1752,7 +1752,7 @@ pub const CaskInstaller = struct {
             }
         };
 
-        // Caskroom dir is bookkeeping; app is already in place.
+        // Best effort; rollback relies on this dir to find a pkg install.
         self.recordCaskroom(cask) catch {};
 
         // Persist the binary stanzas next to the cached artefact so a later
@@ -2555,12 +2555,21 @@ pub const CaskInstaller = struct {
         deleteAppTree(self.io, dst_app);
         // A link that the delete could not remove would send the copy elsewhere.
         if (isLink(self.io, dst_app)) return error.InstallFailed;
-        // A half copy would read as an intact install on the next run.
-        errdefer deleteAppTree(self.io, dst_app);
-
-        // Copy .app bundle using ditto (preserves resource forks, xattrs)
-        try self.copyTree(src_app, dst_app);
+        try self.placeBundle(src_app, dst_app);
         return dst_app;
+    }
+
+    /// Copy beside `dst`, then rename into place. A copy that fails or is
+    /// killed leaves its debris at a name nothing reads, never a half app at
+    /// the recorded path, which the next rollback would call installed.
+    fn placeBundle(self: *CaskInstaller, src: []const u8, dst: []const u8) !void {
+        var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const tmp = std.mem.print(&tmp_buf, "{s}.malt-{d}", .{ dst, std.c.getpid() }) catch return error.InstallFailed;
+        // A leftover from a killed run, if it cannot be deleted, is only skipped over.
+        std.Io.Dir.cwd().deleteTree(self.io, tmp) catch {};
+        errdefer std.Io.Dir.cwd().deleteTree(self.io, tmp) catch {};
+        try self.copyTree(src, tmp);
+        std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), dst, self.io) catch return error.InstallFailed;
     }
 
     /// Copy the top-level stage entries the caskroom-rooted stanzas live
@@ -2860,8 +2869,7 @@ pub const CaskInstaller = struct {
         deleteAppTree(self.io, dst_app);
         // A link that the delete could not remove would send the copy elsewhere.
         if (isLink(self.io, dst_app)) return error.InstallFailed;
-        const mv_argv = [_][]const u8{ system_tools.ditto, src_app, dst_app };
-        child_mod.runOrFail(self.io, self.allocator, &mv_argv) catch return error.InstallFailed;
+        try self.placeBundle(src_app, dst_app);
         // The duplicate bundle under the Caskroom is only wasted disk, so
         // reclaiming it never fails an install whose bundle is in place. A
         // nested name is left alone: its parent could be an archive symlink
@@ -5589,6 +5597,47 @@ test "promoteBundle refuses a bundle that is a symlink, and copies without group
     _ = try installer.promoteBundle(stage, "Real.app", app_dir, &cask, null);
     const st = try std.Io.Dir.cwd().statFile(io, try a.print("{s}/Real.app/x", .{app_dir}), .{});
     try std.testing.expectEqual(@as(u32, 0), @backingInt(st.permissions) & 0o022);
+}
+
+test "promoteBundle leaves nothing at the app path when its copy debris cannot be deleted" {
+    var threaded: std.Io.Threaded = .init(std.heap.c_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try a.printSentinel("/tmp/malt_cask_debris_{d}_{d}", .{ std.c.getpid(), dmg_test_seq.fetchAdd(1, .monotonic) }, 0);
+    std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    // Runs first: a read-only directory in the debris stops its own delete.
+    defer child_mod.runOrFail(io, a, &.{ system_tools.chmod, "-R", "u+rwx", base }) catch {};
+    const stage = try a.print("{s}/stage", .{base});
+    const app_dir = try a.print("{s}/apps", .{base});
+    try std.Io.Dir.cwd().createDirPath(io, app_dir);
+    // `a_ro` copies before `z_locked` fails the copy.
+    try std.Io.Dir.cwd().createDirPath(io, try a.print("{s}/Half.app/a_ro", .{stage}));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try a.print("{s}/Half.app/a_ro/f", .{stage}), .data = "x" });
+    const locked = try a.print("{s}/Half.app/z_locked", .{stage});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = locked, .data = "x" });
+    try child_mod.runOrFail(io, a, &.{ system_tools.chmod, "000", locked });
+    try child_mod.runOrFail(io, a, &.{ system_tools.chmod, "555", try a.print("{s}/Half.app/a_ro", .{stage}) });
+
+    var cask = try parseCask(a,
+        \\{"token":"half","name":["Half"],"version":"1.0","url":"https://example.invalid/half.zip","sha256":"no_check","artifacts":[]}
+    );
+    defer cask.deinit();
+    var installer: CaskInstaller = .{
+        .allocator = a,
+        .io = io,
+        .environ = .empty,
+        .prefix = try a.printSentinel("{s}/prefix", .{base}, 0),
+        .cache_dir = unused_cache_dir,
+        .db = undefined,
+        .progress = null,
+    };
+    try std.testing.expectError(error.InstallFailed, installer.promoteBundle(stage, "Half.app", app_dir, &cask, null));
+    // The debris may stay beside it, but never at the path a rollback trusts.
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, try a.print("{s}/Half.app", .{app_dir}), .{}));
 }
 
 test "upgradeShortfall ignores a recorded image path that is empty or relative" {
