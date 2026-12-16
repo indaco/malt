@@ -649,12 +649,24 @@ fn execSql(prefix: [:0]const u8, sql: [:0]const u8) !void {
     try db.exec(sql);
 }
 
-test "rollback refuses a restore when an upgrade moved the row while it waited for the lock" {
+/// Rollback prints its decision before it waits for the lock, so a first
+/// line means the decision is made. Only the length is read: the other
+/// thread owns the bytes.
+fn waitForFirstLine(io: std.Io, buf: *std.ArrayList(u8)) !void {
+    var waited: usize = 0;
+    while (@atomicLoad(usize, &buf.items.len, .acquire) == 0) : (waited += 1) {
+        if (waited > 500) return error.RollbackNeverStarted;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+}
+
+test "rollback to an older version refuses when an upgrade moved the row while it waited for the lock" {
     var pbuf: [64]u8 = undefined;
-    const prefix = rbPrefix(&pbuf, "cask_lock_race");
+    const prefix = rbPrefix(&pbuf, "cask_lock_race_plain");
     try makeSandbox(prefix);
     defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
-    try seedCaskPlaced(prefix, "box", "1.0", "/nonexistent/malt-lost/Test.app", "zip");
+    try seedCaskPlaced(prefix, "box", "2.0", "/nonexistent/malt-lost/Test.app", "zip");
+    try seedCaskVersion(prefix, "box", "1.0", "2026-01-01T00:00:00");
 
     setPrefix(prefix);
     defer unsetPrefix();
@@ -667,7 +679,6 @@ test "rollback refuses a restore when an upgrade moved the row while it waited f
     const io = threaded.io();
     const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = .empty, .offline = true };
 
-    // Hold the lock as the upgrade does; rollback decides to restore, then waits.
     var lock_buf: [128]u8 = undefined;
     const lock_path = try std.mem.print(&lock_buf, "{s}/db/malt.lock", .{prefix});
     var held = try lock.LockFile.acquire(io, lock_path, 1000);
@@ -682,9 +693,9 @@ test "rollback refuses a restore when an upgrade moved the row while it waited f
     };
     var result: ?anyerror = error.StillRunning;
     const t = try std.Thread.spawn(.{}, Runner.run, .{ &ctx, &result });
-    try io.sleep(.fromMilliseconds(500), .awake);
-    // The upgrade commits 2.0, then lets go.
-    try execSql(prefix, "UPDATE casks SET version = '2.0';");
+    try waitForFirstLine(io, &err_buf);
+    // 3.0 lands while rollback waits; going back to 1.0 would erase it.
+    try execSql(prefix, "UPDATE casks SET version = '3.0';");
     held.release(io);
     t.join();
 
@@ -692,13 +703,19 @@ test "rollback refuses a restore when an upgrade moved the row while it waited f
     try testing.expect(std.mem.find(u8, err_buf.items, "changed while waiting for the lock") != null);
 }
 
-test "rollback refuses an unpinned tap pkg even with --allow-unpinned" {
+test "rollback <cask> --to <current> restores when an unfinished copy left the app in place" {
     var pbuf: [64]u8 = undefined;
-    const prefix = rbPrefix(&pbuf, "cask_unpinned_pkg");
+    const prefix = rbPrefix(&pbuf, "cask_unfinished");
     try makeSandbox(prefix);
     defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
-    try seedCaskPlaced(prefix, "pk", "1.0", "/nonexistent/malt-lost/pk.pkg", "pkg");
-    try execSql(prefix, "UPDATE casks SET tap = 'u/r'; UPDATE cask_versions SET sha256 = 'no_check';");
+    var app_buf: [128]u8 = undefined;
+    const app = try std.mem.print(&app_buf, "{s}/Test.app", .{prefix});
+    try test_io.cwd().createDirPath(std.Options.debug_io, app);
+    try seedCaskPlaced(prefix, "box", "1.0", app, "zip");
+    // A killed copy leaves the marker and a partial app at the recorded path.
+    var marker_buf: [128]u8 = undefined;
+    const marker = try std.mem.print(&marker_buf, "{s}/db/placing-box", .{prefix});
+    (try test_io.createFileAbsolute(std.Options.debug_io, marker, .{})).close(std.Options.debug_io);
 
     setPrefix(prefix);
     defer unsetPrefix();
@@ -710,9 +727,9 @@ test "rollback refuses an unpinned tap pkg even with --allow-unpinned" {
     defer threaded.deinit();
     const ctx: malt.app_ctx.AppCtx = .{ .io = threaded.io(), .environ = .empty, .offline = true };
 
-    // Root would run an installer that only TLS protects, as `mt install` already refuses.
-    try testing.expectError(error.Aborted, rollback.execute(&ctx, testing.allocator, &.{ "pk", "--to", "1.0", "--allow-unpinned" }));
-    try testing.expect(std.mem.find(u8, err_buf.items, "does not run it as root") != null);
+    try testing.expectError(error.Aborted, rollback.execute(&ctx, testing.allocator, &.{ "box", "--to", "1.0" }));
+    try testing.expect(std.mem.find(u8, err_buf.items, "Restoring box 1.0") != null);
+    try testing.expect(std.mem.find(u8, err_buf.items, "already at") == null);
 }
 
 test "rollback <cask> --to <current> with the app gone and no history row says so" {

@@ -498,7 +498,11 @@ fn dispatchCask(
 
     // The decision was made before the wait; an upgrade that landed since
     // would be overwritten by the old version.
-    if (restore_current and !try restoreStillNeeded(ctx.io, allocator, db, token, target_pkg_version)) {
+    const unchanged = if (cur_ver_opt) |cur|
+        (if (restore_current) try restoreStillNeeded(ctx.io, allocator, db, token, target_pkg_version) else caskRowAt(allocator, db, token, cur))
+    else
+        true;
+    if (!unchanged) {
         output.err("{s} changed while waiting for the lock - re-run mt rollback", .{token});
         return error.Aborted;
     }
@@ -550,10 +554,15 @@ fn dispatchCask(
 
 /// True while the row still names `version` and its files are still gone.
 pub fn restoreStillNeeded(io: std.Io, allocator: std.mem.Allocator, db: *sqlite.Database, token: []const u8, version: []const u8) error{Aborted}!bool {
+    if (!caskRowAt(allocator, db, token, version)) return false;
+    return currentFilesGone(io, allocator, db, token);
+}
+
+/// True while the row still names `version`.
+pub fn caskRowAt(allocator: std.mem.Allocator, db: *sqlite.Database, token: []const u8, version: []const u8) bool {
     const now = currentCaskVersion(allocator, db, token) orelse return false;
     defer allocator.free(now);
-    if (!std.mem.eql(u8, now, version)) return false;
-    return currentFilesGone(io, allocator, db, token);
+    return std.mem.eql(u8, now, version);
 }
 
 /// A tap cask with no digest installs whatever the server sends, so rolling
@@ -588,6 +597,17 @@ fn notInCaskHistory(token: []const u8, version: []const u8) void {
     output.err("{s} {s} is not in the cask history", .{ token, version });
 }
 
+test "requireUnpinnedConsent refuses when the cask row cannot be read" {
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    // No schema: the read fails, and a read error must not open the gate.
+    try testing.expectError(error.Aborted, requireUnpinnedConsent(testing.allocator, &db, "box", "1.0", true));
+    try db.exec("CREATE TABLE casks (token TEXT, version TEXT, app_path TEXT, tap TEXT);");
+    try db.exec("INSERT INTO casks(token,version,tap) VALUES('box','2.0','u/r');");
+    // The history table is missing: the second read fails the same way.
+    try testing.expectError(error.Aborted, requireUnpinnedConsent(testing.allocator, &db, "box", "1.0", true));
+}
+
 /// True when the installed version's files are gone. An unreadable path is
 /// an error, not "present": that would be the same false success.
 fn currentFilesGone(io: std.Io, allocator: std.mem.Allocator, db: *sqlite.Database, token: []const u8) error{Aborted}!bool {
@@ -598,11 +618,13 @@ fn currentFilesGone(io: std.Io, allocator: std.mem.Allocator, db: *sqlite.Databa
     // A row with no usable history (an old backfill) still records a pkg's cached installer.
     const is_pkg = if (hist) |h| cask_mod.artifactTypeFromTag(h.artifact_type) == .pkg else if (row.appPath()) |p| std.mem.endsWith(u8, p, ".pkg") else false;
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const probe = cask_mod.placedProbePath(&row, atomic.maltPrefixOrAbort(), token, is_pkg, &buf) orelse return false;
-    const gone = cask_mod.pathGone(io, probe) catch |e| {
+    const prefix = atomic.maltPrefixOrAbort();
+    const probe = cask_mod.placedProbePath(&row, prefix, token, is_pkg, &buf) orelse return false;
+    // A copy that never finished leaves a partial app at the recorded path.
+    const gone = cask_mod.placementUnfinished(io, prefix, token) or (cask_mod.pathGone(io, probe) catch |e| {
         output.err("cannot check {s}: {s}", .{ probe, @errorName(e) });
         return error.Aborted;
-    };
+    });
     if (gone and hist == null) {
         notInCaskHistory(token, row.version());
         return error.Aborted;

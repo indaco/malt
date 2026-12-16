@@ -1995,6 +1995,7 @@ pub const CaskInstaller = struct {
             }
         }
 
+        self.clearPlacing(token);
         // Caskroom bookkeeping; continue so later removals still run.
         var caskroom_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const caskroom_path = std.mem.print(&caskroom_buf, "{s}/Caskroom/{s}", .{ self.prefix, token }) catch "";
@@ -2551,25 +2552,48 @@ pub const CaskInstaller = struct {
 
         // A link in a parent of the name would send the delete and the copy elsewhere.
         sandbox.validateWriteDir(self.io, dst_app, app_dir, app_dir) catch return error.InstallFailed;
-        // existing app may not be present.
-        deleteAppTree(self.io, dst_app);
-        // A link that the delete could not remove would send the copy elsewhere.
-        if (isLink(self.io, dst_app)) return error.InstallFailed;
-        try self.placeBundle(src_app, dst_app);
+        try self.placeBundle(cask.token, src_app, dst_app, true);
         return dst_app;
     }
 
-    /// Copy beside `dst`, then rename into place. A copy that fails or is
-    /// killed leaves its debris at a name nothing reads, never a half app at
-    /// the recorded path, which the next rollback would call installed.
-    fn placeBundle(self: *CaskInstaller, src: []const u8, dst: []const u8) !void {
-        var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const tmp = std.mem.print(&tmp_buf, "{s}.malt-{d}", .{ dst, std.c.getpid() }) catch return error.InstallFailed;
-        // A leftover from a killed run, if it cannot be deleted, is only skipped over.
-        std.Io.Dir.cwd().deleteTree(self.io, tmp) catch {};
-        errdefer std.Io.Dir.cwd().deleteTree(self.io, tmp) catch {};
-        try self.copyTree(src, tmp);
-        std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), dst, self.io) catch return error.InstallFailed;
+    /// Place a bundle over `dst`. A marker in the prefix says the copy is
+    /// unfinished until it is done, so a killed copy never reads as an
+    /// installed app. A failed copy deletes what it wrote.
+    fn placeBundle(self: *CaskInstaller, token: []const u8, src: []const u8, dst: []const u8, comptime full_copy: bool) !void {
+        const unfinished = placementUnfinished(self.io, self.prefix, token);
+        self.markPlacing(token);
+        // existing app may not be present, or may not be fully deletable.
+        deleteAppTree(self.io, dst);
+        // A link that the delete could not remove would send the copy elsewhere.
+        if (isLink(self.io, dst)) return error.InstallFailed;
+        // The debris of an unfinished copy would merge with another version.
+        if (unfinished and pathExists(self.io, dst)) return error.InstallFailed;
+        errdefer deleteAppTree(self.io, dst);
+        if (full_copy) {
+            try self.copyTree(src, dst);
+        } else {
+            const argv = [_][]const u8{ system_tools.ditto, src, dst };
+            child_mod.runOrFail(self.io, self.allocator, &argv) catch return error.InstallFailed;
+        }
+        self.clearPlacing(token);
+    }
+
+    fn placingPath(buf: []u8, prefix: []const u8, token: []const u8) ?[]const u8 {
+        return std.mem.print(buf, "{s}/db/placing-{s}", .{ prefix, token }) catch null;
+    }
+
+    /// Best effort: a marker that cannot be written must not stop a placement that would work.
+    fn markPlacing(self: *CaskInstaller, token: []const u8) void {
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = placingPath(&buf, self.prefix, token) orelse return;
+        const f = std.Io.Dir.createFileAbsolute(self.io, path, .{}) catch return;
+        f.close(self.io);
+    }
+
+    fn clearPlacing(self: *CaskInstaller, token: []const u8) void {
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = placingPath(&buf, self.prefix, token) orelse return;
+        std.Io.Dir.deleteFileAbsolute(self.io, path) catch {};
     }
 
     /// Copy the top-level stage entries the caskroom-rooted stanzas live
@@ -2865,11 +2889,7 @@ pub const CaskInstaller = struct {
 
         // A link in a parent of the name would send the delete and the copy elsewhere.
         sandbox.validateWriteDir(self.io, dst_app, app_dir, app_dir) catch return error.InstallFailed;
-        // existing app may not be present.
-        deleteAppTree(self.io, dst_app);
-        // A link that the delete could not remove would send the copy elsewhere.
-        if (isLink(self.io, dst_app)) return error.InstallFailed;
-        try self.placeBundle(src_app, dst_app);
+        try self.placeBundle(cask.token, src_app, dst_app, false);
         // The duplicate bundle under the Caskroom is only wasted disk, so
         // reclaiming it never fails an install whose bundle is in place. A
         // nested name is left alone: its parent could be an archive symlink
@@ -3558,6 +3578,14 @@ pub fn placedProbePath(row: *const InstalledCask, prefix: []const u8, token: []c
     const app = row.appPath() orelse return null;
     if (!is_pkg) return app;
     return std.mem.print(buf, "{s}/Caskroom/{s}/{s}", .{ prefix, token, row.version() }) catch null;
+}
+
+/// True while a bundle copy for `token` was started and not finished.
+pub fn placementUnfinished(io: std.Io, prefix: []const u8, token: []const u8) bool {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = CaskInstaller.placingPath(&buf, prefix, token) orelse return false;
+    std.Io.Dir.accessAbsolute(io, path, .{}) catch return false;
+    return true;
 }
 
 /// True only when `path` does not exist; other errors go to the caller.
@@ -5599,45 +5627,127 @@ test "promoteBundle refuses a bundle that is a symlink, and copies without group
     try std.testing.expectEqual(@as(u32, 0), @backingInt(st.permissions) & 0o022);
 }
 
-test "promoteBundle leaves nothing at the app path when its copy debris cannot be deleted" {
-    var threaded: std.Io.Threaded = .init(std.heap.c_allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const base = try a.printSentinel("/tmp/malt_cask_debris_{d}_{d}", .{ std.c.getpid(), dmg_test_seq.fetchAdd(1, .monotonic) }, 0);
-    std.Io.Dir.cwd().deleteTree(io, base) catch {};
-    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
-    // Runs first: a read-only directory in the debris stops its own delete.
-    defer child_mod.runOrFail(io, a, &.{ system_tools.chmod, "-R", "u+rwx", base }) catch {};
-    const stage = try a.print("{s}/stage", .{base});
-    const app_dir = try a.print("{s}/apps", .{base});
-    try std.Io.Dir.cwd().createDirPath(io, app_dir);
-    // `a_ro` copies before `z_locked` fails the copy.
-    try std.Io.Dir.cwd().createDirPath(io, try a.print("{s}/Half.app/a_ro", .{stage}));
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try a.print("{s}/Half.app/a_ro/f", .{stage}), .data = "x" });
-    const locked = try a.print("{s}/Half.app/z_locked", .{stage});
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = locked, .data = "x" });
-    try child_mod.runOrFail(io, a, &.{ system_tools.chmod, "000", locked });
-    try child_mod.runOrFail(io, a, &.{ system_tools.chmod, "555", try a.print("{s}/Half.app/a_ro", .{stage}) });
+/// A scratch tree for `promoteBundle`: `stage/Real.app/x` is the new bundle.
+const PlaceRig = struct {
+    arena: std.heap.ArenaAllocator,
+    threaded: std.Io.Threaded,
+    base: [:0]const u8,
 
-    var cask = try parseCask(a,
-        \\{"token":"half","name":["Half"],"version":"1.0","url":"https://example.invalid/half.zip","sha256":"no_check","artifacts":[]}
-    );
-    defer cask.deinit();
-    var installer: CaskInstaller = .{
-        .allocator = a,
-        .io = io,
-        .environ = .empty,
-        .prefix = try a.printSentinel("{s}/prefix", .{base}, 0),
-        .cache_dir = unused_cache_dir,
-        .db = undefined,
-        .progress = null,
-    };
-    try std.testing.expectError(error.InstallFailed, installer.promoteBundle(stage, "Half.app", app_dir, &cask, null));
-    // The debris may stay beside it, but never at the path a rollback trusts.
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, try a.print("{s}/Half.app", .{app_dir}), .{}));
+    fn init(tag: []const u8) !*PlaceRig {
+        const r = try std.testing.allocator.create(PlaceRig);
+        r.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        r.threaded = .init(std.heap.c_allocator, .{});
+        const a = r.arena.allocator();
+        r.base = try a.printSentinel("/tmp/malt_place_{s}_{d}_{d}", .{ tag, std.c.getpid(), dmg_test_seq.fetchAdd(1, .monotonic) }, 0);
+        const io = r.threaded.io();
+        std.Io.Dir.cwd().deleteTree(io, r.base) catch {};
+        try std.Io.Dir.cwd().createDirPath(io, try a.print("{s}/stage/Real.app", .{r.base}));
+        try std.Io.Dir.cwd().createDirPath(io, try a.print("{s}/apps", .{r.base}));
+        try std.Io.Dir.cwd().createDirPath(io, try a.print("{s}/prefix/db", .{r.base}));
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try a.print("{s}/stage/Real.app/x", .{r.base}), .data = "new" });
+        return r;
+    }
+
+    fn deinit(r: *PlaceRig) void {
+        const io = r.threaded.io();
+        // A read-only directory stops its own delete.
+        child_mod.runOrFail(io, r.arena.allocator(), &.{ system_tools.chmod, "-R", "u+rwx", r.base }) catch {};
+        std.Io.Dir.cwd().deleteTree(io, r.base) catch {};
+        r.threaded.deinit();
+        r.arena.deinit();
+        std.testing.allocator.destroy(r);
+    }
+
+    fn path(r: *PlaceRig, comptime fmt: []const u8) []const u8 {
+        return r.arena.allocator().print("{s}" ++ fmt, .{r.base}) catch @panic("OOM");
+    }
+
+    fn place(r: *PlaceRig) !void {
+        var cask = try parseCask(r.arena.allocator(),
+            \\{"token":"half","name":["Half"],"version":"1.0","url":"https://example.invalid/half.zip","sha256":"no_check","artifacts":[]}
+        );
+        defer cask.deinit();
+        var installer: CaskInstaller = .{
+            .allocator = r.arena.allocator(),
+            .io = r.threaded.io(),
+            .environ = .empty,
+            .prefix = try r.arena.allocator().printSentinel("{s}/prefix", .{r.base}, 0),
+            .cache_dir = unused_cache_dir,
+            .db = undefined,
+            .progress = null,
+        };
+        _ = try installer.promoteBundle(r.path("/stage"), "Real.app", r.path("/apps"), &cask, null);
+    }
+
+    fn exists(r: *PlaceRig, p: []const u8) bool {
+        return if (std.Io.Dir.accessAbsolute(r.threaded.io(), p, .{})) |_| true else |_| false;
+    }
+};
+
+test "promoteBundle places over an old app that holds a read-only directory the new one lacks" {
+    const r = try PlaceRig.init("ro_old");
+    defer r.deinit();
+    const io = r.threaded.io();
+    // The old version shipped a read-only directory; its delete is refused, and main merges.
+    try std.Io.Dir.cwd().createDirPath(io, r.path("/apps/Real.app/old_ro"));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = r.path("/apps/Real.app/old_ro/f"), .data = "old" });
+    try child_mod.runOrFail(io, r.arena.allocator(), &.{ system_tools.chmod, "555", r.path("/apps/Real.app/old_ro") });
+
+    try r.place();
+    try std.testing.expect(r.exists(r.path("/apps/Real.app/x")));
+}
+
+test "promoteBundle places into an app directory the user cannot write when the app itself is writable" {
+    const r = try PlaceRig.init("ro_dir");
+    defer r.deinit();
+    const io = r.threaded.io();
+    try std.Io.Dir.cwd().createDirPath(io, r.path("/apps/Real.app"));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = r.path("/apps/Real.app/old"), .data = "old" });
+    try child_mod.runOrFail(io, r.arena.allocator(), &.{ system_tools.chmod, "555", r.path("/apps") });
+
+    try r.place();
+    try std.testing.expect(r.exists(r.path("/apps/Real.app/x")));
+    try std.testing.expect(!r.exists(r.path("/apps/Real.app/old")));
+}
+
+test "placement marker: set while the copy runs, cleared after a good one, kept after a failed one" {
+    const r = try PlaceRig.init("marker");
+    defer r.deinit();
+    const io = r.threaded.io();
+    const prefix = r.path("/prefix");
+    try r.place();
+    try std.testing.expect(!placementUnfinished(io, prefix, "half"));
+
+    // A copy that fails leaves the marker, so a rollback restores instead of trusting the debris.
+    const locked = r.path("/stage/Real.app/locked");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = locked, .data = "x" });
+    try child_mod.runOrFail(io, r.arena.allocator(), &.{ system_tools.chmod, "000", locked });
+    try std.testing.expectError(error.InstallFailed, r.place());
+    try std.testing.expect(placementUnfinished(io, prefix, "half"));
+    try std.testing.expect(!r.exists(r.path("/apps/Real.app")));
+}
+
+test "placement marker: a placement still works when the marker cannot be written" {
+    const r = try PlaceRig.init("marker_ro");
+    defer r.deinit();
+    try std.Io.Dir.cwd().deleteTree(r.threaded.io(), r.path("/prefix/db"));
+    try r.place();
+    try std.testing.expect(r.exists(r.path("/apps/Real.app/x")));
+}
+
+test "a placement after an unfinished one refuses to merge into debris it cannot delete" {
+    const r = try PlaceRig.init("mixed");
+    defer r.deinit();
+    const io = r.threaded.io();
+    // What a failed copy of another version left behind.
+    try std.Io.Dir.cwd().createDirPath(io, r.path("/apps/Real.app/debris_ro"));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = r.path("/apps/Real.app/debris_ro/f"), .data = "other version" });
+    try child_mod.runOrFail(io, r.arena.allocator(), &.{ system_tools.chmod, "555", r.path("/apps/Real.app/debris_ro") });
+    const marker = try std.Io.Dir.createFileAbsolute(io, r.path("/prefix/db/placing-half"), .{});
+    marker.close(io);
+
+    try std.testing.expectError(error.InstallFailed, r.place());
+    try std.testing.expect(!r.exists(r.path("/apps/Real.app/x")));
 }
 
 test "upgradeShortfall ignores a recorded image path that is empty or relative" {
