@@ -197,9 +197,10 @@ fn warnIfBackward(name: []const u8, installed: []const u8, upstream: []const u8)
 
 /// The cask undo names `--cask`, or a same-named formula would be rolled
 /// back, and the flag rollback asks for when the version to return to has no digest.
-fn warnIfBackwardCask(db: *sqlite.Database, allocator: std.mem.Allocator, token: []const u8, installed: []const u8, upstream: []const u8) void {
+fn warnIfBackwardCask(db: *sqlite.Database, allocator: std.mem.Allocator, token: []const u8, installed: []const u8, upstream: []const u8, incoming_tap: ?[]const u8) void {
     var undo_buf: [160]u8 = undefined;
-    const undo = std.mem.print(&undo_buf, "--cask {s}{s}", .{ token, rollbackFlags(db, allocator, token, installed) }) catch token;
+    // Rollback runs after the move, when the row names the incoming tap, not today's.
+    const undo = std.mem.print(&undo_buf, "--cask {s}{s}", .{ token, rollbackFlagsFor(db, allocator, token, installed, incoming_tap) }) catch token;
     warnBackward(token, installed, upstream, undo);
 }
 
@@ -1445,7 +1446,7 @@ fn upgradeRoutedTapCask(
 
     if (rb_info.checksum_opted_out and !ctx.allow_unpinned) return skipUnpinned(token, bulk);
 
-    warnIfBackwardCask(db, allocator, token, installed_version, rb_info.version);
+    warnIfBackwardCask(db, allocator, token, installed_version, rb_info.version, tap_label);
 
     if (dry_run) {
         // Bare, like the skip decision above: this warms the snapshot that
@@ -1612,7 +1613,12 @@ fn requireCopySpace(
 /// failed upgrade prints must carry the flag to work as printed.
 fn rollbackFlags(db: *sqlite.Database, allocator: std.mem.Allocator, token: []const u8, version: []const u8) []const u8 {
     const row = (cask_mod.lookupInstalledChecked(db, token) catch return "") orelse return "";
-    if (row.tap() == null) return "";
+    return rollbackFlagsFor(db, allocator, token, version, row.tap());
+}
+
+/// `tap` is the one the row will name when rollback runs.
+fn rollbackFlagsFor(db: *sqlite.Database, allocator: std.mem.Allocator, token: []const u8, version: []const u8, tap: ?[]const u8) []const u8 {
+    if (tap == null) return "";
     var hist = (cask_mod.lookupCaskVersion(allocator, db, token, version) catch return "") orelse return "";
     defer hist.deinit(allocator);
     return if (cask_mod.artifactIntegrity(hist.sha256) == .transport_only) " --allow-unpinned" else "";
@@ -1968,7 +1974,7 @@ fn upgradeCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []const 
         return .unsupported;
     }
 
-    warnIfBackwardCask(db, allocator, token, installed_version, parsed_cask.version);
+    warnIfBackwardCask(db, allocator, token, installed_version, parsed_cask.version, null);
 
     const artifact_type = try caskArtifactType(ctx, allocator, &parsed_cask);
 
@@ -3831,6 +3837,9 @@ test "rollbackFlags names --allow-unpinned only for a tap cask with no digest" {
     var buf: [256]u8 = undefined;
     var undo_buf: [160]u8 = undefined;
     const undo = try std.mem.print(&undo_buf, "--cask unp{s}", .{rollbackFlags(&db, a, "unp", "1.0")});
+    // An API cask that moves to a tap: rollback will see the tap, so the hint needs the flag.
+    try std.testing.expectEqualStrings(" --allow-unpinned", rollbackFlagsFor(&db, a, "api", "1.0", "u/r"));
+    try std.testing.expectEqualStrings("", rollbackFlagsFor(&db, a, "unp", "1.0", null));
     const w = downgradeWarning(&buf, "unp", "1.0", "0.9", undo) orelse return error.ExpectedWarning;
     try std.testing.expect(std.mem.find(u8, w, "`mt rollback --cask unp --allow-unpinned`") != null);
 }

@@ -497,7 +497,8 @@ const rollback_help =
     \\                     clean no-op (exit 0) while its files are
     \\                     present; if they are gone, it restores them
     \\  --allow-unpinned   Roll back a tap or local .rb cask that declares
-    \\                     `sha256 :no_check`; without it, rollback refuses
+    \\                     `sha256 :no_check`; without it, rollback refuses.
+    \\                     An unpinned .pkg is still refused
     \\  --json             Emit --list output as JSON (scriptable)
     \\  --dry-run          Show what would happen
     \\
