@@ -1931,6 +1931,58 @@ test "rollback runs the outgoing version's uninstall steps and drops its declare
     try testing.expectEqualStrings("1.0", (try cask.lookupInstalledChecked(&db, "plain")).?.version());
 }
 
+test "rollback to the current version with its app gone restores it without replaying uninstall steps" {
+    var fx = try Fixture.init("rollback_lost_app");
+    defer fx.deinit();
+    _ = test_io.c.setenv("MALT_PREFIX", fx.base.ptr, 1);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    const a = fx.arena.allocator();
+    const appdir = fx.p("Applications");
+    const block = try a.allocSentinel(?[*:0]const u8, 2, null);
+    block[0] = (try a.printSentinel("HOME={s}", .{fx.home}, 0)).ptr;
+    block[1] = (try a.printSentinel("MALT_APPDIR={s}", .{appdir}, 0)).ptr;
+    const environ: std.process.Environ = .{ .block = .{ .slice = block } };
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // The failed upgrade already ran 1.0's uninstall steps and removed the
+    // app; the row is back at 1.0 and the cached archive is all that is left.
+    try test_io.cwd().createDirPath(io, fx.p("tmp"));
+    const sha1 = try seedZipArtifact(&fx, io, "plain", "1.0", "Plain.app");
+    const json =
+        \\{"token":"plain","name":["Plain"],"version":"1.0","url":"https://example.invalid/plain-1.0.zip","sha256":"no_check",
+        \\ "artifacts":[{"app":["Plain.app"]},
+        \\  {"uninstall_preflight_steps":[{"steps":[{"type":"write","path":{"base":"home","path":"Library/plain.pre"},"content":"ran"}]}]},
+        \\  {"uninstall_postflight_steps":[{"steps":[{"type":"write","path":{"base":"home","path":"Library/plain.post"},"content":"ran"}]}]}]}
+    ;
+    const app = try a.print("{s}/Plain.app", .{appdir});
+    {
+        try test_io.cwd().createDirPath(io, fx.p("db"));
+        var db = try sqlite.Database.open(fx.p("db/malt.db"));
+        defer db.close();
+        try schema.initSchema(&db);
+        var c1 = try cask.parseCaskWithMajor(testing.allocator, json, null);
+        defer c1.deinit();
+        try cask.recordInstall(&db, &c1, app, null);
+        try cask.recordCaskVersion(&db, "plain", "1.0", "https://example.invalid/plain-1.0.zip", &sha1, "zip", fx.p("cache/Cask/plain-1.0.zip"));
+    }
+
+    const prior_quiet = malt.output.isQuiet();
+    malt.output.setQuiet(true);
+    defer malt.output.setQuiet(prior_quiet);
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = environ, .offline = true };
+    try malt.cli_rollback.execute(&ctx, testing.allocator, &.{ "plain", "--to", "1.0" });
+
+    const bin = try test_io.readFileAbsoluteAlloc(io, testing.allocator, try a.print("{s}/Contents/MacOS/bin", .{app}), 64);
+    defer testing.allocator.free(bin);
+    try testing.expectEqualStrings("1.0", bin);
+    // Nothing is leaving, so no stored step has a version to remove: a
+    // postflight step would undo what was just put back.
+    try testing.expect(!exists(io, fx.h("Library/plain.pre")));
+    try testing.expect(!exists(io, fx.h("Library/plain.post")));
+}
+
 /// Seeds box 1.0 (a zip in history) as installed and serves 2.0 as a
 /// cached file that is not a disk image, so the 2.0 attach fails at once.
 fn seedBoxToBrokenDmg(io: std.Io, fx: *Fixture) !void {
