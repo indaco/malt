@@ -2099,6 +2099,7 @@ fn installCask(
     const app_path = installed catch |e| {
         // A bare "failed to install" gives the user nothing to act on.
         reportCaskInstallFailure(allocator, &cask, e, sink);
+        if (e == error.AppThroughLink) post_install_mod.reportLinkedApp(&installer, false);
         if (installer.conflictPath()) |p| sink.err("{s} is not this cask's link; remove it first", .{p});
         return if (e == error.UserInterrupted) InstallError.UserInterrupted else InstallError.CaskNotFound;
     };

@@ -450,6 +450,12 @@ pub fn runDownloads(ctx: *const AppCtx, cache_dir: []const u8, dry_run: bool) !T
 
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const downloads_path = std.mem.print(&path_buf, "{s}/downloads", .{cache_dir}) catch return result;
+    // A step can plant a link here; what it leads to is not ours to empty.
+    if (cask_mod.isLink(io, downloads_path)) {
+        output.warn("downloads: {s} is a link; skipped", .{downloads_path});
+        rep.empty("nothing to remove");
+        return result;
+    }
 
     var dir = std.Io.Dir.openDirAbsolute(io, downloads_path, .{ .iterate = true }) catch {
         rep.empty("nothing to remove (downloads dir not present)");
@@ -563,7 +569,9 @@ pub fn runStaleCasks(ctx: *const AppCtx, allocator: std.mem.Allocator, prefix: [
     // Cask download cache
     var cask_cache_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const cask_cache_path = std.mem.print(&cask_cache_buf, "{s}/Cask", .{cache_dir}) catch return result;
-    if (std.Io.Dir.openDirAbsolute(io, cask_cache_path, .{ .iterate = true })) |dir_const| {
+    if (cask_mod.isLink(io, cask_cache_path)) {
+        output.warn("stale-casks: {s} is a link; skipped", .{cask_cache_path});
+    } else if (std.Io.Dir.openDirAbsolute(io, cask_cache_path, .{ .iterate = true })) |dir_const| {
         var dir = dir_const;
         defer dir.close(io);
 
@@ -603,7 +611,9 @@ pub fn runStaleCasks(ctx: *const AppCtx, allocator: std.mem.Allocator, prefix: [
     // Caskroom orphans
     var caskroom_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const caskroom_path = std.mem.print(&caskroom_buf, "{s}/Caskroom", .{prefix}) catch return result;
-    if (std.Io.Dir.openDirAbsolute(io, caskroom_path, .{ .iterate = true })) |dir_const| {
+    if (cask_mod.isLink(io, caskroom_path)) {
+        output.warn("stale-casks: {s} is a link; skipped", .{caskroom_path});
+    } else if (std.Io.Dir.openDirAbsolute(io, caskroom_path, .{ .iterate = true })) |dir_const| {
         var caskroom = dir_const;
         defer caskroom.close(io);
 
@@ -1018,11 +1028,14 @@ fn caskVersionFootprint(io: std.Io, allocator: std.mem.Allocator, prefix: []cons
 // read-only mount) gates the row so a future writable run can finish.
 fn sweepCaskOldVersion(io: std.Io, prefix: []const u8, cache_dir: []const u8, token: []const u8, version: []const u8) bool {
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    if (std.mem.print(&path_buf, "{s}/Caskroom/{s}/{s}", .{ prefix, token, version })) |caskroom_path| {
-        if (std.Io.Dir.accessAbsolute(io, caskroom_path, .{})) |_| {
-            std.Io.Dir.cwd().deleteTree(io, caskroom_path) catch return false;
+    // A linked token directory leads out of the prefix: what it holds is not ours to remove.
+    if (!cask_mod.tokenDirIsLink(io, prefix, token)) {
+        if (std.mem.print(&path_buf, "{s}/Caskroom/{s}/{s}", .{ prefix, token, version })) |caskroom_path| {
+            if (std.Io.Dir.accessAbsolute(io, caskroom_path, .{})) |_| {
+                std.Io.Dir.cwd().deleteTree(io, caskroom_path) catch return false;
+            } else |_| {}
         } else |_| {}
-    } else |_| {}
+    }
 
     return cask_mod.deletePerVersionCacheFile(io, cache_dir, token, version, null);
 }
@@ -1512,6 +1525,76 @@ test "runOldVersions sweeps non-current cask per-version cache + caskroom + hist
         defer db.close();
         try testing.expectEqual(@as(i64, 1), try rowCount(&db, "flux"));
     }
+}
+
+test "runOldVersions removes nothing through a Caskroom token directory that is a link" {
+    const allocator = testing.allocator;
+
+    var s = try Scratch.init("runOldVersions_token_link");
+    defer s.deinit();
+    try std.Io.Dir.cwd().createDirPath(fs_test_io, s.p("/db"));
+    try std.Io.Dir.cwd().createDirPath(fs_test_io, s.p("/cache/Cask"));
+    try std.Io.Dir.cwd().createDirPath(fs_test_io, s.p("/Caskroom"));
+    {
+        var db = try sqlite.Database.open(s.p("/db/malt.db"));
+        defer db.close();
+        try schema.initSchema(&db);
+        try seedCurrentCask(&db, "flux", "2.0");
+        try seedCaskVersionRow(&db, "flux", "2.0", "dmg");
+        try seedCaskVersionRow(&db, "flux", "1.0", "dmg");
+    }
+    try touchFile(fs_test_io, s.p("/outside/1.0/.metadata"));
+    try std.Io.Dir.symLinkAbsolute(fs_test_io, s.p("/outside"), s.p("/Caskroom/flux"), .{});
+
+    const ctx = AppCtx{ .io = fs_test_io, .environ = .empty };
+    _ = try runOldVersions(&ctx, allocator, s.base, s.p("/cache"), false);
+
+    try std.Io.Dir.accessAbsolute(fs_test_io, s.p("/outside/1.0/.metadata"), .{});
+}
+
+test "runDownloads leaves a downloads directory that is a link" {
+    var s = try Scratch.init("runDownloads_link");
+    defer s.deinit();
+    try touchFile(fs_test_io, s.p("/outside/keep"));
+    try std.Io.Dir.cwd().createDirPath(fs_test_io, s.p("/cache"));
+    try std.Io.Dir.symLinkAbsolute(fs_test_io, s.p("/outside"), s.p("/cache/downloads"), .{});
+
+    const ctx = AppCtx{ .io = fs_test_io, .environ = .empty };
+    _ = try runDownloads(&ctx, s.p("/cache"), false);
+    try std.Io.Dir.accessAbsolute(fs_test_io, s.p("/outside/keep"), .{});
+}
+
+test "runStaleCasks leaves a Cask cache directory and a Caskroom that are links" {
+    const allocator = testing.allocator;
+    var s = try Scratch.init("runStaleCasks_link");
+    defer s.deinit();
+    try std.Io.Dir.cwd().createDirPath(fs_test_io, s.p("/db"));
+    try std.Io.Dir.cwd().createDirPath(fs_test_io, s.p("/cache"));
+    {
+        var db = try sqlite.Database.open(s.p("/db/malt.db"));
+        defer db.close();
+        try schema.initSchema(&db);
+    }
+    try touchFile(fs_test_io, s.p("/outside/old-1.0.zip"));
+    try touchFile(fs_test_io, s.p("/home/Documents/t"));
+    try std.Io.Dir.symLinkAbsolute(fs_test_io, s.p("/outside"), s.p("/cache/Cask"), .{});
+    try std.Io.Dir.symLinkAbsolute(fs_test_io, s.p("/home"), s.p("/Caskroom"), .{});
+
+    const ctx = AppCtx{ .io = fs_test_io, .environ = .empty };
+    _ = try runStaleCasks(&ctx, allocator, s.base, s.p("/cache"), false);
+    try std.Io.Dir.accessAbsolute(fs_test_io, s.p("/outside/old-1.0.zip"), .{});
+    try std.Io.Dir.accessAbsolute(fs_test_io, s.p("/home/Documents/t"), .{});
+}
+
+test "runDownloads still empties a downloads directory under a cache that is a link" {
+    var s = try Scratch.init("runDownloads_cache_link");
+    defer s.deinit();
+    try touchFile(fs_test_io, s.p("/real/downloads/f.part"));
+    try std.Io.Dir.symLinkAbsolute(fs_test_io, s.p("/real"), s.p("/cache"), .{});
+
+    const ctx = AppCtx{ .io = fs_test_io, .environ = .empty };
+    _ = try runDownloads(&ctx, s.p("/cache"), false);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(fs_test_io, s.p("/real/downloads/f.part"), .{}));
 }
 
 test "runOldVersions --dry-run reports cask candidates without touching disk or db" {

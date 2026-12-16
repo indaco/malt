@@ -623,6 +623,7 @@ fn uninstallCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []cons
         );
         return error.Aborted;
     };
+    post_install.reportLeftInPlace(&installer);
     reconcileOutdated(ctx.io, allocator, .casks, token);
 
     if (stored) |*s| _ = flight.runPhase(&installer, token, info.version(), s.get(.uninstall_postflight), .uninstall_postflight, sink_mod.terminal);

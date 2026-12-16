@@ -22,6 +22,21 @@ pub const DownloadJob = download.DownloadJob;
 const sink_mod = @import("sink.zig");
 const OutputSink = sink_mod.OutputSink;
 
+/// Names the link that stops an app from landing in the app directory.
+/// Written to the terminal, not a sink: an upgrade prefetches through a quiet one.
+pub fn reportLinkedApp(installer: *const cask_mod.CaskInstaller, installed_stays: bool) void {
+    const link = installer.linkedParent() orelse "A parent of the app path";
+    output.err("{f} is a link, so the app would not land in the app directory{s}", .{
+        output.escaped(link),
+        if (installed_stays) "; the installed version is left in place" else "",
+    });
+}
+
+/// Says what an uninstall did not remove because a parent of it is a link.
+pub fn reportLeftInPlace(installer: *const cask_mod.CaskInstaller) void {
+    if (installer.leftInPlace()) |left| output.warn("Left {f} in place: a parent directory of it is a link", .{output.escaped(left)});
+}
+
 /// Extract the post_install body from a tap's `<name>.rb`. Tap kegs
 /// aren't reachable from the bottle DSL pipeline (the locator only
 /// knows homebrew-core), so the migrate fallback resolves the body

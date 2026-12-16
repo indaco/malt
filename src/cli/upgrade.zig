@@ -1530,6 +1530,7 @@ fn upgradeRoutedTapCask(
         output.err("Failed to remove old version of {s}: {s}", .{ token, @errorName(un_err) });
         return error.Aborted;
     };
+    post_install_mod.reportLeftInPlace(&installer);
     if (stored) |*s| _ = flight.runPhase(&installer, token, installed_version, s.get(.uninstall_postflight), .uninstall_postflight, install_sink_mod.terminal);
 
     // Installs the bytes the prefetch fetched, so this never re-downloads.
@@ -1965,6 +1966,14 @@ fn upgradeCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []const 
     // fetched exactly once even when the cask pins no digest to revalidate.
     installer.prefetched_artifact = prefetched;
 
+    // Before any stored step runs: a refusal here leaves the installed
+    // version exactly as it was. The check after those steps stays, as a
+    // step can make the link.
+    if (installer.checkLinkConflicts(&parsed_cask)) |_| {} else |e| if (e == error.AppThroughLink) {
+        post_install_mod.reportLinkedApp(&installer, true);
+        return error.Aborted;
+    }
+
     db.beginTransaction() catch |txn_err| {
         output.err(
             "Could not begin DB transaction for {s}: {s} ({s})",
@@ -1985,6 +1994,7 @@ fn upgradeCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []const 
     installer.checkLinkConflicts(&parsed_cask) catch |e| {
         db.rollback();
         output.err("Cannot upgrade {s}: {s}", .{ token, @errorName(e) });
+        if (e == error.AppThroughLink) post_install_mod.reportLinkedApp(&installer, true);
         if (installer.conflictPath()) |p| output.err("{s} is not this cask's link; remove it first", .{p});
         return error.Aborted;
     };
@@ -1997,6 +2007,7 @@ fn upgradeCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []const 
         );
         return error.Aborted;
     };
+    post_install_mod.reportLeftInPlace(&installer);
     if (stored) |*s| _ = flight.runPhase(&installer, token, old_version, s.get(.uninstall_postflight), .uninstall_postflight, install_sink_mod.terminal);
 
     // The incoming preflight reports on its own log, not the outgoing phase's.
@@ -2589,6 +2600,42 @@ test "abandonCommit puts a hand-linked keg-only formula's links back" {
     var buf: [512]u8 = undefined;
     const n = try std.Io.Dir.readLinkAbsolute(fs_test_io, s.p("/bin/foo"), &buf);
     try std.testing.expect(std.mem.find(u8, buf[0..n], "/Cellar/foo/1.0/") != null);
+}
+
+test "upgradeDbAtomic leaves a user's file alone when a parent of its link is a link" {
+    var s = try Scratch.init("upgrade_parent_link");
+    defer s.deinit();
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    var linker = linker_mod.Linker.init(fs_test_io, std.testing.allocator, &db, s.p("/pfx"));
+    try db.exec(
+        \\INSERT INTO kegs (id, name, full_name, version, store_sha256, cellar_path, install_reason)
+        \\VALUES (1, 'foo', 'foo', '1.0', 'sha-old', '/x', 'direct');
+    );
+    try std.Io.Dir.cwd().createDirPath(fs_test_io, s.p("/pfx/share"));
+    try std.Io.Dir.cwd().createDirPath(fs_test_io, s.p("/Cellar/foo/2.0/bin"));
+    try std.Io.Dir.cwd().createDirPath(fs_test_io, s.p("/Cellar/foo/2.0/share/man/man1"));
+    (try std.Io.Dir.createFileAbsolute(fs_test_io, s.p("/Cellar/foo/2.0/bin/foo"), .{})).close(fs_test_io);
+    (try std.Io.Dir.createFileAbsolute(fs_test_io, s.p("/Cellar/foo/2.0/share/man/man1/foo.1"), .{})).close(fs_test_io);
+    try std.Io.Dir.cwd().createDirPath(fs_test_io, s.p("/outside/man1"));
+    try std.Io.Dir.cwd().writeFile(fs_test_io, .{ .sub_path = s.p("/outside/man1/foo.1"), .data = "user data" });
+    try std.Io.Dir.symLinkAbsolute(fs_test_io, s.p("/outside"), s.p("/pfx/share/man"), .{});
+    const json =
+        \\{"name":"foo","full_name":"foo","tap":"homebrew/core","desc":"","homepage":"","license":null,"revision":0,"keg_only":false,"post_install_defined":false,"versions":{"stable":"2.0"},"dependencies":[]}
+    ;
+    var formula = try formula_mod.parseFormula(std.testing.allocator, json);
+    defer formula.deinit();
+
+    try db.beginTransaction();
+    _ = try upgradeDbAtomic(&db, &linker, 1, &formula, "sha-new", s.p("/Cellar/foo/2.0"), false);
+    try db.commit();
+
+    var buf: [64]u8 = undefined;
+    const kept = try std.Io.Dir.cwd().readFile(fs_test_io, s.p("/outside/man1/foo.1"), &buf);
+    try std.testing.expectEqualStrings("user data", kept);
+    var lbuf: [512]u8 = undefined;
+    _ = try std.Io.Dir.readLinkAbsolute(fs_test_io, s.p("/pfx/bin/foo"), &lbuf);
 }
 
 // A stepped-open lookup statement pins connection A's WAL read snapshot.

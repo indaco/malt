@@ -301,6 +301,8 @@ pub const Linker = struct {
             const rel_parent = std.Io.Dir.path.dirname(rel);
             if (rel_parent) |rp| {
                 if (last_parent == null or !std.mem.eql(u8, last_parent.?, rp)) {
+                    // A link in place of a parent would carry the leaf out of the prefix.
+                    if (self.structuralConflict(parent_dir, rel) != null) continue;
                     parent_dir.createDirPath(self.io, rp) catch continue;
                     last_parent = rp;
                 }
@@ -437,6 +439,9 @@ pub const Linker = struct {
         while (try stmt.step()) {
             const link_path = stmt.columnText(0) orelse continue;
             const path_slice = std.mem.sliceTo(link_path, 0);
+            // malt only ever puts links here: a real file is the user's.
+            var link_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            if (std.Io.Dir.cwd().readLink(self.io, path_slice, &link_buf)) |_| {} else |e| if (e == error.NotLink) continue;
             // Symlink may already be gone from the filesystem; DB row is the source of truth we're flushing.
             std.Io.Dir.cwd().deleteFile(self.io, path_slice) catch {};
             // Prune the nested dirs `link` created (share/man/man1, …) so
@@ -656,4 +661,117 @@ test "link and checkConflicts refuse a relative keg path instead of aborting" {
     var linker = Linker.init(std.Options.debug_io, testing.allocator, &db, "/tmp/malt-linker-rel");
     try testing.expectError(LinkError.LinkFailed, linker.link("Cellar/relkeg/1.0", "relkeg", 1, false));
     try testing.expectError(LinkError.LinkFailed, linker.checkConflicts("Cellar/relkeg/1.0", false));
+}
+
+test "unlink leaves a real file at a recorded path, removes links, and drops every row" {
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    try db.exec(
+        \\INSERT INTO kegs (id, name, full_name, version, store_sha256, cellar_path)
+        \\VALUES (1, 'k', 'k', '1.0', 'aa', '/c/k/1.0');
+    );
+    const io = std.Options.debug_io;
+    const prefix = "/tmp/malt_unlink_real_file";
+    std.Io.Dir.cwd().deleteTree(io, prefix) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, prefix) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, prefix ++ "/bin");
+    try std.Io.Dir.cwd().createDirPath(io, prefix ++ "/share/man/man1");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = prefix ++ "/bin/mine", .data = "user data" });
+    try std.Io.Dir.symLinkAbsolute(io, "/c/k/1.0/bin/gone", prefix ++ "/bin/dangling", .{});
+    try std.Io.Dir.symLinkAbsolute(io, "/usr/bin/true", prefix ++ "/bin/live", .{});
+    // A recorded path with nothing on disk: its emptied parents still go.
+    try db.exec(
+        \\INSERT INTO links (keg_id, link_path, target) VALUES
+        \\ (1, '/tmp/malt_unlink_real_file/bin/mine', '/c/k/1.0/bin/mine'),
+        \\ (1, '/tmp/malt_unlink_real_file/bin/dangling', '/c/k/1.0/bin/gone'),
+        \\ (1, '/tmp/malt_unlink_real_file/bin/live', '/usr/bin/true'),
+        \\ (1, '/tmp/malt_unlink_real_file/share/man/man1/k.1', '/c/k/1.0/share/man/man1/k.1');
+    );
+
+    var linker = Linker.init(io, testing.allocator, &db, prefix);
+    try linker.unlink(1);
+
+    var buf: [64]u8 = undefined;
+    const n = try std.Io.Dir.cwd().readFile(io, prefix ++ "/bin/mine", &buf);
+    try testing.expectEqualStrings("user data", n);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, prefix ++ "/bin/live", .{}));
+    var lbuf: [64]u8 = undefined;
+    try testing.expectError(error.FileNotFound, std.Io.Dir.readLinkAbsolute(io, prefix ++ "/bin/dangling", &lbuf));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, prefix ++ "/share", .{}));
+    try testing.expect(!isKegLinked(&db, 1));
+}
+
+fn writeTestFile(io: std.Io, path: []const u8, data: []const u8) !void {
+    if (std.Io.Dir.path.dirname(path)) |d| try std.Io.Dir.cwd().createDirPath(io, d);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
+}
+
+fn rowCount(db: *sqlite.Database, keg_id: i64) !i64 {
+    var stmt = try db.prepare("SELECT COUNT(*) FROM links WHERE keg_id = ?1;");
+    defer stmt.finalize();
+    try stmt.bindInt(1, keg_id);
+    _ = try stmt.step();
+    return stmt.columnInt(0);
+}
+
+test "link skips a leaf whose parent is a link, and keeps the file behind it" {
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    try db.exec(
+        \\INSERT INTO kegs (id, name, full_name, version, store_sha256, cellar_path)
+        \\VALUES (1, 'k', 'k', '1.0', 'aa', '/c/k/1.0');
+    );
+    const io = std.Options.debug_io;
+    const root = "/tmp/malt_link_parent_is_link";
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root ++ "/Cellar/k/1.0/share/man/man1/k.1", "keg");
+    try writeTestFile(io, root ++ "/Cellar/k/1.0/share/doc/k/README", "keg");
+    try writeTestFile(io, root ++ "/outside/man1/k.1", "user data");
+    try std.Io.Dir.cwd().createDirPath(io, root ++ "/pfx/share");
+    try std.Io.Dir.symLinkAbsolute(io, root ++ "/outside", root ++ "/pfx/share/man", .{});
+
+    var linker = Linker.init(io, testing.allocator, &db, root ++ "/pfx");
+    try linker.link(root ++ "/Cellar/k/1.0", "k", 1, false);
+
+    var buf: [64]u8 = undefined;
+    const kept = try std.Io.Dir.cwd().readFile(io, root ++ "/outside/man1/k.1", &buf);
+    try testing.expectEqualStrings("user data", kept);
+    // The unaffected leaf still links, and only it is recorded.
+    var lbuf: [256]u8 = undefined;
+    const n = try std.Io.Dir.readLinkAbsolute(io, root ++ "/pfx/share/doc/k/README", &lbuf);
+    try testing.expectEqualStrings(root ++ "/Cellar/k/1.0/share/doc/k/README", lbuf[0..n]);
+    try testing.expectEqual(@as(i64, 1), try rowCount(&db, 1));
+}
+
+test "link still nests leaves, also in a directory two kegs share" {
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    try db.exec(
+        \\INSERT INTO kegs (id, name, full_name, version, store_sha256, cellar_path)
+        \\VALUES (1, 'a', 'a', '1.0', 'aa', '/c/a/1.0'), (2, 'b', 'b', '1.0', 'bb', '/c/b/1.0');
+    );
+    const io = std.Options.debug_io;
+    const root = "/tmp/malt_link_nested_shared";
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try writeTestFile(io, root ++ "/Cellar/a/1.0/share/man/man1/a.1", "a");
+    try writeTestFile(io, root ++ "/Cellar/a/1.0/lib/pkgconfig/a.pc", "a");
+    try writeTestFile(io, root ++ "/Cellar/b/1.0/share/man/man1/b.1", "b");
+    try writeTestFile(io, root ++ "/Cellar/b/1.0/lib/pkgconfig/b.pc", "b");
+    try std.Io.Dir.cwd().createDirPath(io, root ++ "/pfx");
+
+    var linker = Linker.init(io, testing.allocator, &db, root ++ "/pfx");
+    try linker.link(root ++ "/Cellar/a/1.0", "a", 1, false);
+    try linker.link(root ++ "/Cellar/b/1.0", "b", 2, false);
+
+    inline for (.{ "/share/man/man1/a.1", "/share/man/man1/b.1", "/lib/pkgconfig/a.pc", "/lib/pkgconfig/b.pc" }) |rel| {
+        var lbuf: [256]u8 = undefined;
+        _ = try std.Io.Dir.readLinkAbsolute(io, root ++ "/pfx" ++ rel, &lbuf);
+    }
+    try testing.expectEqual(@as(i64, 2), try rowCount(&db, 1));
+    try testing.expectEqual(@as(i64, 2), try rowCount(&db, 2));
 }

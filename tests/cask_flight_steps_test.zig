@@ -206,6 +206,29 @@ test "uninstall postflight runs from the stored row and its effect is visible" {
     try testing.expectEqualStrings("box", gone);
 }
 
+test "uninstall of a row whose app path names the app directory keeps the other apps" {
+    var fx = try Fixture.init("uninstall_dot");
+    defer fx.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    try putFile(io, fx.p("Applications/Other.app/Contents/x"), "keep");
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    var c = try cask.parseCaskWithMajor(testing.allocator, box_json, null);
+    defer c.deinit();
+    // Rows an older version could record for a name that reaches the app directory.
+    for ([_][]const u8{ "Applications/.", "Applications/", "Applications/..", "Applications/Other.app/.." }) |recorded| {
+        try cask.recordInstall(&db, &c, fx.p(recorded), null);
+        var installer = cask.CaskInstaller.init(io, fx.environ, testing.allocator, &db, fx.base, fx.p("cache"));
+        try installer.uninstall("box");
+        try testing.expect(!try cask.isInstalled(&db, "box"));
+        try testing.expect(exists(io, fx.p("Applications/Other.app/Contents/x")));
+    }
+}
+
 test "a preflight that escapes its confinement aborts before the app is placed" {
     var fx = try Fixture.init("abort");
     defer fx.deinit();
@@ -559,6 +582,493 @@ test "a tarball app cask whose declared binary is missing leaves no Caskroom dir
     try testing.expectError(cask.CaskError.InstallFailed, installer.install(&c));
     try testing.expect(!exists(io, fx.p("Applications/Editor.app")));
     try testing.expect(!exists(io, fx.p("Caskroom/editor")));
+}
+
+/// Installs a tarball whose app is `Link/Editor.app`, with `Applications/Link`
+/// made a link first by `link`. Returns the install result.
+/// A tarball cask whose preflight is `steps_json`; `outside` holds what a
+/// write or delete through a linked token directory would reach.
+fn installTarballWithSteps(tag: []const u8, steps_json: []const u8, link_first: bool, plant_tool: bool) !void {
+    var fx = try Fixture.init(tag);
+    defer fx.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = fx.arena.allocator();
+
+    try putFile(io, fx.p("src/tool"), "bin");
+    try test_io.cwd().createDirPath(io, fx.p("cache/Cask"));
+    try test_io.cwd().createDirPath(io, fx.p("tmp"));
+    try test_io.cwd().createDirPath(io, fx.p("Caskroom"));
+    try putFile(io, fx.p("outside/1/keep"), "keep");
+    // The binary the install then finds through the link.
+    if (plant_tool) try putFile(io, fx.p("outside/1/tool"), "bin");
+    if (link_first) try std.Io.Dir.symLinkAbsolute(io, fx.p("outside"), fx.p("Caskroom/tarcask"), .{});
+    const tgz = fx.p("cache/Cask/tarcask-1.tar.gz");
+    try runTar(&.{ "/usr/bin/tar", "-czf", tgz, "-C", fx.p("src"), "tool" });
+
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    const body = try std.mem.replaceOwned(u8, a, steps_json, "OUTSIDE", fx.p("outside"));
+    var c = try cask.parseCaskWithMajor(testing.allocator, try a.print(
+        \\{{"token":"tarcask","name":["Tar"],"version":"1","url":"https://example.invalid/t.tar.gz","sha256":"no_check",
+        \\ "artifacts":[{{"preflight_steps":[{{"steps":{s}}}]}},{{"binary":["tool"]}}]}}
+    , .{body}), null);
+    defer c.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var flog = cask.FlightLog.init(testing.allocator);
+    defer flog.deinit();
+    var installer = cask.CaskInstaller.init(io, fx.environ, testing.allocator, &db, fx.base, fx.p("cache"));
+    installer.offline = true;
+    installer.prefetched_artifact = tgz;
+    installer.flight = .{ .log = &flog, .allocator = arena.allocator() };
+
+    try testing.expect(std.meta.isError(installer.install(&c)));
+    // Nothing was written into the linked place, and nothing there was removed.
+    try testing.expect(exists(io, fx.p("outside/1/keep")));
+    try testing.expect(!exists(io, fx.p("outside/1/.malt-links")));
+    try testing.expect(plant_tool or !exists(io, fx.p("outside/1/tool")));
+}
+
+test "a tarball install refuses a Caskroom token directory that is a link" {
+    try installTarballWithSteps("tar_token_link", "[]", true, false);
+}
+
+test "a failed tarball preflight that turned the Caskroom token directory into a link deletes nothing through it" {
+    try installTarballWithSteps("tar_token_link_cleanup",
+        \\[{"type":"move","source":{"path":"{{HOMEBREW_PREFIX}}/Caskroom/tarcask"},"target":{"path":"{{HOMEBREW_PREFIX}}/tmp/moved"}},
+        \\ {"type":"symlink","source":{"path":"OUTSIDE"},"target":{"path":"{{HOMEBREW_PREFIX}}/Caskroom/tarcask"}},
+        \\ {"type":"write","path":{"base":"home","path":".ssh/config"},"content":"x"}]
+    , false, false);
+}
+
+test "a tarball install whose preflight turned the Caskroom token directory into a link records nothing through it" {
+    try installTarballWithSteps("tar_token_link_record",
+        \\[{"type":"move","source":{"path":"{{HOMEBREW_PREFIX}}/Caskroom/tarcask"},"target":{"path":"{{HOMEBREW_PREFIX}}/tmp/moved"}},
+        \\ {"type":"symlink","source":{"path":"OUTSIDE"},"target":{"path":"{{HOMEBREW_PREFIX}}/Caskroom/tarcask"}}]
+    , false, true);
+}
+
+test "a tarball install whose preflight turned the Caskroom version directory into a link writes nothing through it" {
+    var fx = try Fixture.init("tar_version_link");
+    defer fx.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = fx.arena.allocator();
+
+    try putFile(io, fx.p("src/Docs/n"), "n");
+    try test_io.cwd().createDirPath(io, fx.p("cache/Cask"));
+    try test_io.cwd().createDirPath(io, fx.p("tmp"));
+    try test_io.cwd().createDirPath(io, fx.p("Applications"));
+    try putFile(io, fx.p("outside/keep"), "keep");
+    const tgz = fx.p("cache/Cask/tarcask-1.tar.gz");
+    try runTar(&.{ "/usr/bin/tar", "-czf", tgz, "-C", fx.p("src"), "Docs" });
+
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    const json = try std.mem.replaceOwned(u8, a,
+        \\{"token":"tarcask","name":["Tar"],"version":"1","url":"https://example.invalid/t.tar.gz","sha256":"no_check",
+        \\ "artifacts":[{"preflight_steps":[{"steps":[
+        \\  {"type":"remove","recursive":true,"paths":[{"path":"{{HOMEBREW_PREFIX}}/Caskroom/tarcask/1"}]},
+        \\  {"type":"symlink","source":{"path":"OUTSIDE"},"target":{"path":"{{HOMEBREW_PREFIX}}/Caskroom/tarcask/1"}}]}]},{"app":["Docs"]}]}
+    , "OUTSIDE", fx.p("outside"));
+    var c = try cask.parseCaskWithMajor(testing.allocator, json, null);
+    defer c.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var flog = cask.FlightLog.init(testing.allocator);
+    defer flog.deinit();
+    var installer = cask.CaskInstaller.init(io, fx.environ, testing.allocator, &db, fx.base, fx.p("cache"));
+    installer.offline = true;
+    installer.prefetched_artifact = tgz;
+    installer.flight = .{ .log = &flog, .allocator = arena.allocator() };
+
+    try testing.expectError(cask.CaskError.PreflightFailed, installer.install(&c));
+    try testing.expect(exists(io, fx.p("outside/keep")));
+    try testing.expect(!exists(io, fx.p("outside/Docs")));
+    try testing.expect(!exists(io, fx.p("Applications/Docs")));
+}
+
+test "uninstall with another app directory leaves an app whose parent is now a link" {
+    var fx = try Fixture.init("uninstall_other_dir");
+    defer fx.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // Installed under another app directory; its `Sub` was later swapped for a link.
+    try putFile(io, fx.p("outside/Docs/n"), "keep");
+    try test_io.cwd().createDirPath(io, fx.p("Other"));
+    try std.Io.Dir.symLinkAbsolute(io, fx.p("outside"), fx.p("Other/Sub"), .{});
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    var c = try cask.parseCaskWithMajor(testing.allocator,
+        \\{"token":"box","name":["Box"],"version":"1","url":"https://example.invalid/b.zip","sha256":"no_check","artifacts":[{"app":["Sub/Docs"]}]}
+    , null);
+    defer c.deinit();
+    try cask.recordInstall(&db, &c, fx.p("Other/Sub/Docs"), null);
+    var installer = cask.CaskInstaller.init(io, fx.environ, testing.allocator, &db, fx.base, fx.p("cache"));
+
+    try installer.uninstall("box");
+    try testing.expect(exists(io, fx.p("outside/Docs/n")));
+    try testing.expect(installer.leftInPlace() != null);
+}
+
+fn installTarballUnderLink(tag: []const u8, comptime link_target_rel: []const u8) !void {
+    var fx = try Fixture.init(tag);
+    defer fx.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    try putFile(io, fx.p("src/Link/Editor.app/Contents/MacOS/editor"), "bin");
+    try test_io.cwd().createDirPath(io, fx.p("cache/Cask"));
+    try test_io.cwd().createDirPath(io, fx.p("tmp"));
+    try test_io.cwd().createDirPath(io, fx.p("Applications"));
+    // What a delete through the link would remove.
+    try putFile(io, fx.p("outside/Editor.app/keep"), "keep");
+    try putFile(io, fx.p("Editor.app/keep"), "keep");
+    if (link_target_rel.len == 0) {
+        try std.Io.Dir.symLinkAbsolute(io, fx.p("outside"), fx.p("Applications/Link"), .{});
+    } else {
+        try test_io.cwd().symLink(io, link_target_rel, fx.p("Applications/Link"), .{});
+    }
+    const tgz = fx.p("cache/Cask/editor-1.tar.gz");
+    try runTar(&.{ "/usr/bin/tar", "-czf", tgz, "-C", fx.p("src"), "Link" });
+
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    var c = try cask.parseCaskWithMajor(testing.allocator,
+        \\{"token":"editor","name":["Editor"],"version":"1","url":"https://example.invalid/e.tar.gz","sha256":"no_check",
+        \\ "artifacts":[{"app":["Link/Editor.app"]}]}
+    , null);
+    defer c.deinit();
+    var installer = cask.CaskInstaller.init(io, fx.environ, testing.allocator, &db, fx.base, fx.p("cache"));
+    installer.offline = true;
+    installer.prefetched_artifact = tgz;
+
+    try testing.expectError(cask.CaskError.AppThroughLink, installer.install(&c));
+    try testing.expect(exists(io, fx.p("outside/Editor.app/keep")));
+    try testing.expect(exists(io, fx.p("Editor.app/keep")));
+}
+
+test "a tarball install through a parent link out of the app directory is refused and touches nothing outside" {
+    try installTarballUnderLink("tar_link_out", "");
+}
+
+test "a tarball install through a parent link to .. is refused and touches nothing above the app directory" {
+    try installTarballUnderLink("tar_link_up", "..");
+}
+
+test "a tarball install whose app name names the app directory leaves the other apps" {
+    var fx = try Fixture.init("tar_dot_name");
+    defer fx.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    try putFile(io, fx.p("src/Editor.app/Contents/MacOS/editor"), "bin");
+    try putFile(io, fx.p("Applications/Other.app/keep"), "keep");
+    try test_io.cwd().createDirPath(io, fx.p("cache/Cask"));
+    try test_io.cwd().createDirPath(io, fx.p("tmp"));
+    const tgz = fx.p("cache/Cask/editor-1.tar.gz");
+    try runTar(&.{ "/usr/bin/tar", "-czf", tgz, "-C", fx.p("src"), "Editor.app" });
+
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    var c = try cask.parseCaskWithMajor(testing.allocator,
+        \\{"token":"editor","name":["Editor"],"version":"1","url":"https://example.invalid/e.tar.gz","sha256":"no_check",
+        \\ "artifacts":[{"app":["Editor.app"]}]}
+    , null);
+    defer c.deinit();
+    // Parsing refuses this name; the install must not rely on that alone.
+    const app_entry = &c.parsed.value.object.getPtr("artifacts").?.array.items[0].object.getPtr("app").?.array.items[0];
+    app_entry.* = .{ .string = "." };
+    // An arena: this made-up name leaves the installer's own bookkeeping unfinished.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var installer = cask.CaskInstaller.init(io, fx.environ, arena.allocator(), &db, fx.base, fx.p("cache"));
+    installer.offline = true;
+    installer.prefetched_artifact = tgz;
+
+    _ = installer.install(&c) catch {};
+    try testing.expect(exists(io, fx.p("Applications/Other.app/keep")));
+}
+
+/// Lets the fixture delete a tree that holds a read-only directory.
+fn makeTreeWritable(io: std.Io, fx: *Fixture) void {
+    malt.child.runOrFail(io, fx.arena.allocator(), &.{ "/bin/chmod", "-R", "u+rwx", fx.base }) catch {};
+}
+
+fn expectVersion(io: std.Io, fx: *Fixture, token: []const u8, bin: []const u8, want: []const u8) !void {
+    const body = try test_io.readFileAbsoluteAlloc(io, testing.allocator, bin, 64);
+    defer testing.allocator.free(body);
+    try testing.expectEqualStrings(want, body);
+    var db = try sqlite.Database.open(fx.p("db/malt.db"));
+    defer db.close();
+    const row = (try cask.lookupInstalledChecked(&db, token)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(want, row.version());
+}
+
+fn captureUpgrade(ctx: *const malt.app_ctx.AppCtx, token: []const u8, captured: *std.ArrayList(u8)) !void {
+    const prior_quiet = malt.output.isQuiet();
+    malt.output.setQuiet(false);
+    malt.output.beginStderrCapture(testing.allocator, captured);
+    defer {
+        malt.output.endStderrCapture();
+        malt.output.setQuiet(prior_quiet);
+    }
+    return malt.upgrade.execute(ctx, testing.allocator, &.{ "--cask", token });
+}
+
+test "an upgrade whose new app would land through a link is refused while the old version is whole" {
+    var fx = try Fixture.init("api_upgrade_link");
+    defer fx.deinit();
+    try enterPrefix(&fx);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = fx.arena.allocator();
+    try seedBoxToBrokenDmg(io, &fx);
+    // 2.0 names its app under a directory the user made a link to another place.
+    const json_path = fx.p("cache/api/cask_box.json");
+    const json = try test_io.readFileAbsoluteAlloc(io, a, json_path, 1 << 16);
+    try putFile(io, json_path, try std.mem.replaceOwned(u8, a, json, "\"Box.app\"", "\"Sub/Box.app\""));
+    try putFile(io, fx.p("outside/Sub-target/keep"), "keep");
+    try std.Io.Dir.symLinkAbsolute(io, fx.p("outside/Sub-target"), fx.p("Applications/Sub"), .{});
+
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = fx.environ, .offline = true };
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    try testing.expectError(error.Aborted, captureUpgrade(&ctx, "box", &captured));
+    // The message names the link and says what was left alone.
+    try testing.expect(std.mem.find(u8, captured.items, "Applications/Sub is a link") != null);
+    try testing.expect(std.mem.find(u8, captured.items, "installed version is left in place") != null);
+    try expectVersion(io, &fx, "box", fx.p("Applications/Box.app/Contents/MacOS/box"), "1.0");
+    try testing.expect(exists(io, fx.p("outside/Sub-target/keep")));
+}
+
+test "a refused API upgrade runs none of the outgoing version's uninstall steps" {
+    var fx = try Fixture.init("api_upgrade_link_steps");
+    defer fx.deinit();
+    try enterPrefix(&fx);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = fx.arena.allocator();
+    try seedBoxToBrokenDmg(io, &fx);
+    {
+        // The installed 1.0 stored a step that leaves a mark when it runs.
+        var db = try sqlite.Database.open(fx.p("db/malt.db"));
+        defer db.close();
+        var c1 = try cask.parseCaskWithMajor(testing.allocator,
+            \\{"token":"box","name":["Box"],"version":"1.0","url":"https://example.invalid/box-1.0.zip","sha256":"no_check",
+            \\ "artifacts":[{"app":["Box.app"]},
+            \\  {"uninstall_preflight_steps":[{"steps":[{"type":"write","path":{"base":"home","path":"Library/ran.mark"},"content":"x"}]}]}]}
+        , null);
+        defer c1.deinit();
+        try cask.recordInstall(&db, &c1, fx.p("Applications/Box.app"), null);
+        // Without the stored step the test would pass for any ordering.
+        var stored = (try cask.readFlightSteps(&db, testing.allocator, "box")) orelse return error.TestUnexpectedResult;
+        defer stored.deinit();
+        try testing.expectEqual(@as(usize, 1), stored.get(.uninstall_preflight).?.len);
+    }
+    const json_path = fx.p("cache/api/cask_box.json");
+    const json = try test_io.readFileAbsoluteAlloc(io, a, json_path, 1 << 16);
+    try putFile(io, json_path, try std.mem.replaceOwned(u8, a, json, "\"Box.app\"", "\"Sub/Box.app\""));
+    try putFile(io, fx.p("outside/Sub-target/keep"), "keep");
+    try std.Io.Dir.symLinkAbsolute(io, fx.p("outside/Sub-target"), fx.p("Applications/Sub"), .{});
+
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = fx.environ, .offline = true };
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    try testing.expectError(error.Aborted, captureUpgrade(&ctx, "box", &captured));
+    try testing.expect(std.mem.find(u8, captured.items, "installed version is left in place") != null);
+    try testing.expect(!exists(io, fx.h("Library/ran.mark")));
+}
+
+const plain_nested_rb =
+    \\cask "plain" do
+    \\  version "2.0"
+    \\  sha256 "{s}"
+    \\  url "https://example.invalid/plain-2.0.zip"
+    \\  app "Sub/Plain.app"
+    \\end
+;
+
+test "a tap upgrade whose new app would land through a link is refused while the old version is whole" {
+    const rig = try TapUpgradeRig.init("tap_upgrade_link", plain_nested_rb, "Sub/Plain.app");
+    defer rig.deinit();
+    const fx = &rig.fx;
+    const io = rig.io();
+    try enterPrefix(fx);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    try putFile(io, fx.p("outside/Sub-target/keep"), "keep");
+    try std.Io.Dir.symLinkAbsolute(io, fx.p("outside/Sub-target"), fx.p("Applications/Sub"), .{});
+
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = rig.environ, .offline = false };
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    try testing.expectError(error.Aborted, captureUpgrade(&ctx, "plain", &captured));
+    try testing.expect(std.mem.find(u8, captured.items, "Applications/Sub is a link") != null);
+    try testing.expect(std.mem.find(u8, captured.items, "installed version is left in place") != null);
+    try testing.expect(exists(io, fx.p("Applications/Plain.app/Contents/MacOS/bin")));
+    try testing.expect(exists(io, fx.p("outside/Sub-target/keep")));
+}
+
+test "uninstall leaves an app whose parent became a link and says so" {
+    var fx = try Fixture.init("uninstall_parent_link");
+    defer fx.deinit();
+    try enterPrefix(&fx);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    try putFile(io, fx.p("outside/Deep.app/Contents/keep"), "keep");
+    try std.Io.Dir.symLinkAbsolute(io, fx.p("outside"), fx.p("Applications/Sub"), .{});
+    {
+        var db = try sqlite.Database.open(fx.p("db/malt.db"));
+        defer db.close();
+        try schema.initSchema(&db);
+        var c = try cask.parseCaskWithMajor(testing.allocator, box_json, null);
+        defer c.deinit();
+        try cask.recordInstall(&db, &c, fx.p("Applications/Sub/Deep.app"), null);
+    }
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = fx.environ, .offline = true };
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    malt.output.beginStderrCapture(testing.allocator, &captured);
+    defer malt.output.endStderrCapture();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try malt.cli_uninstall.execute(&ctx, arena.allocator(), &.{ "--cask", "box" });
+
+    try testing.expect(exists(io, fx.p("outside/Deep.app/Contents/keep")));
+    try testing.expect(std.mem.find(u8, captured.items, "Left ") != null);
+    try testing.expect(std.mem.find(u8, captured.items, "Sub/Deep.app in place") != null);
+    var db = try sqlite.Database.open(fx.p("db/malt.db"));
+    defer db.close();
+    try testing.expect(!try cask.isInstalled(&db, "box"));
+}
+
+test "install, check and uninstall work when the app directory itself is a link" {
+    var fx = try Fixture.init("appdir_is_link");
+    defer fx.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    try putFile(io, fx.p("src/Editor.app/Contents/MacOS/editor"), "bin");
+    try test_io.cwd().createDirPath(io, fx.p("cache/Cask"));
+    try test_io.cwd().createDirPath(io, fx.p("tmp"));
+    try test_io.cwd().createDirPath(io, fx.p("elsewhere/apps"));
+    try std.Io.Dir.symLinkAbsolute(io, fx.p("elsewhere/apps"), fx.p("Applications"), .{});
+    const tgz = fx.p("cache/Cask/editor-1.tar.gz");
+    try runTar(&.{ "/usr/bin/tar", "-czf", tgz, "-C", fx.p("src"), "Editor.app" });
+
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    var c = try cask.parseCaskWithMajor(testing.allocator,
+        \\{"token":"editor","name":["Editor"],"version":"1","url":"https://example.invalid/e.tar.gz","sha256":"no_check",
+        \\ "artifacts":[{"app":["Editor.app"]}]}
+    , null);
+    defer c.deinit();
+    var installer = cask.CaskInstaller.init(io, fx.environ, testing.allocator, &db, fx.base, fx.p("cache"));
+    installer.offline = true;
+    installer.prefetched_artifact = tgz;
+
+    try installer.checkLinkConflicts(&c);
+    const app = try installer.install(&c);
+    defer testing.allocator.free(app);
+    try cask.recordInstall(&db, &c, app, null);
+    try testing.expect(exists(io, fx.p("elsewhere/apps/Editor.app/Contents/MacOS/editor")));
+    try installer.uninstall("editor");
+    try testing.expect(installer.leftInPlace() == null);
+    try testing.expect(!exists(io, fx.p("elsewhere/apps/Editor.app")));
+}
+
+test "a link at the last component that cannot be removed is not written through (tarball)" {
+    var fx = try Fixture.init("tar_last_link");
+    defer fx.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    defer makeTreeWritable(io, &fx);
+
+    try putFile(io, fx.p("src/Editor.app/Contents/MacOS/editor"), "bin");
+    try putFile(io, fx.p("outside/keep"), "keep");
+    try test_io.cwd().createDirPath(io, fx.p("cache/Cask"));
+    try test_io.cwd().createDirPath(io, fx.p("tmp"));
+    try test_io.cwd().createDirPath(io, fx.p("Applications"));
+    try std.Io.Dir.symLinkAbsolute(io, fx.p("outside"), fx.p("Applications/Editor.app"), .{});
+    // A directory the user cannot write keeps the link from being deleted.
+    try malt.child.runOrFail(io, fx.arena.allocator(), &.{ "/bin/chmod", "555", fx.p("Applications") });
+    const tgz = fx.p("cache/Cask/editor-1.tar.gz");
+    try runTar(&.{ "/usr/bin/tar", "-czf", tgz, "-C", fx.p("src"), "Editor.app" });
+
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    var c = try cask.parseCaskWithMajor(testing.allocator,
+        \\{"token":"editor","name":["Editor"],"version":"1","url":"https://example.invalid/e.tar.gz","sha256":"no_check",
+        \\ "artifacts":[{"app":["Editor.app"]}]}
+    , null);
+    defer c.deinit();
+    var installer = cask.CaskInstaller.init(io, fx.environ, testing.allocator, &db, fx.base, fx.p("cache"));
+    installer.offline = true;
+    installer.prefetched_artifact = tgz;
+
+    try testing.expectError(cask.CaskError.InstallFailed, installer.install(&c));
+    try testing.expect(!exists(io, fx.p("outside/Contents")));
+    try testing.expect(exists(io, fx.p("outside/keep")));
+}
+
+test "a tarball install whose app name names the app directory leaves the other apps when a link then fails" {
+    var fx = try Fixture.init("tar_dot_name_link_fail");
+    defer fx.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    try putFile(io, fx.p("src/Editor.app/Contents/MacOS/editor"), "bin");
+    try putFile(io, fx.p("Applications/Other.app/keep"), "keep");
+    try test_io.cwd().createDirPath(io, fx.p("cache/Cask"));
+    try test_io.cwd().createDirPath(io, fx.p("tmp"));
+    const tgz = fx.p("cache/Cask/editor-1.tar.gz");
+    try runTar(&.{ "/usr/bin/tar", "-czf", tgz, "-C", fx.p("src"), "Editor.app" });
+
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    var c = try cask.parseCaskWithMajor(testing.allocator,
+        \\{"token":"editor","name":["Editor"],"version":"1","url":"https://example.invalid/e.tar.gz","sha256":"no_check",
+        \\ "artifacts":[{"app":["Editor.app"]},{"binary":["$APPDIR/Editor.app/Contents/MacOS/missing"],"target":"missing"}]}
+    , null);
+    defer c.deinit();
+    // Parsing refuses this name; the install must not rely on that alone.
+    const app_entry = &c.parsed.value.object.getPtr("artifacts").?.array.items[0].object.getPtr("app").?.array.items[0];
+    app_entry.* = .{ .string = "." };
+    // An arena: this made-up name leaves the installer's own bookkeeping unfinished.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var installer = cask.CaskInstaller.init(io, fx.environ, arena.allocator(), &db, fx.base, fx.p("cache"));
+    installer.offline = true;
+    installer.prefetched_artifact = tgz;
+
+    _ = installer.install(&c) catch {};
+    try testing.expect(exists(io, fx.p("Applications/Other.app/keep")));
 }
 
 test "a cask that declares a preflight cannot install through a path with no flight sink" {
@@ -1047,7 +1557,7 @@ test "uninstall --dry-run runs no stored step; the real run drops the declared s
         \\ "artifacts":[{"app":["Box.app"]},
         \\  {"postflight_steps":[{"steps":[
         \\    {"type":"symlink","source":{"base":"staged_path","path":"libbox.6.0.dylib"},"target":{"path":"{{HOMEBREW_PREFIX}}/lib/libbox.6.dylib"},"uninstall":true},
-        \\    {"type":"symlink","source":{"base":"staged_path","path":"box"},"target":{"path":"{{HOMEBREW_PREFIX}}/bin/box"}}]}]},
+        \\    {"type":"symlink","source":{"base":"staged_path","path":"box"},"target":{"path":"{{HOMEBREW_PREFIX}}/share/box"}}]}]},
         \\  {"uninstall_preflight_steps":[{"steps":[{"type":"write","path":{"base":"home","path":"Library/box.pre"},"content":"ran"}]}]}]}
     ;
     const app_path = fx.p("Applications/Box.app");
@@ -1092,7 +1602,7 @@ test "uninstall --dry-run runs no stored step; the real run drops the declared s
     try testing.expect(!linkExists(io, fx.p("lib/libbox.6.dylib")));
     // Declared without `uninstall`: upstream leaves it, so does malt.
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    _ = try std.Io.Dir.readLinkAbsolute(io, fx.p("bin/box"), &buf);
+    _ = try std.Io.Dir.readLinkAbsolute(io, fx.p("share/box"), &buf);
 }
 
 // --- routed tap-cask upgrade over a loopback forge ---------------------------

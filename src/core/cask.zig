@@ -14,6 +14,7 @@ const tap_slug = @import("../tap_slug.zig");
 const confined_source = @import("../fs/confined_source.zig");
 const prefix_path = @import("../fs/prefix_path.zig");
 const hash_mod = @import("hash.zig");
+const sandbox = @import("dsl/sandbox.zig");
 const child_mod = @import("child.zig");
 const signals = @import("signals.zig");
 const cask_font = @import("cask_font.zig");
@@ -33,6 +34,9 @@ pub const CaskError = error{
     // already holds an entry this cask does not own, and taking it over
     // would silently shadow a formula's executable.
     LinkConflict,
+    // Distinct from InstallFailed so callers can say *why*: a parent of the
+    // app path is a link, so the app would not land in the app directory.
+    AppThroughLink,
     // Distinct from InstallFailed so callers can say *why*: the archive holds
     // nothing this cask's stanzas let malt place.
     NothingToPlace,
@@ -961,6 +965,67 @@ fn appendShellWord(out: *std.ArrayList(u8), allocator: std.mem.Allocator, word: 
     try out.append(allocator, '\'');
 }
 
+/// An app name is a path under the app directory that names one entry.
+fn validAppName(name: []const u8) bool {
+    return path_component.isRelativeSubpath(name) and !namesDirectory(name) and !path_component.hasControlByte(name);
+}
+
+/// The first link among the parents of `dst` under `dir`, copied into `buf`.
+fn linkInParents(io: std.Io, dir: []const u8, dst: []const u8, buf: []u8) ?[]const u8 {
+    if (!confined_source.pathHasPrefix(dst, dir)) return null;
+    var end = dir.len;
+    while (std.mem.findScalarPos(u8, dst, end + 1, '/')) |next| : (end = next) {
+        if (isLink(io, dst[0..next])) {
+            const n = @min(next, buf.len);
+            @memcpy(buf[0..n], dst[0..n]);
+            return buf[0..n];
+        }
+    }
+    return null;
+}
+
+/// An app that sits outside the current app directory has no known root, so
+/// any link among its parents counts, except the system's own (`/tmp` is
+/// `/private/tmp`).
+fn otherDirParentLinked(io: std.Io, app_path: []const u8) bool {
+    var parent = std.Io.Dir.path.dirname(app_path) orelse return false;
+    while (parent.len > 1) : (parent = std.Io.Dir.path.dirname(parent) orelse break) {
+        if (!isLink(io, parent)) continue;
+        var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var want_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const want = std.mem.print(&want_buf, "/private{s}", .{parent}) catch return true;
+        const n = std.Io.Dir.realPathFileAbsolute(io, parent, &real_buf) catch return true;
+        if (!std.mem.eql(u8, real_buf[0..n], want)) return true;
+    }
+    return false;
+}
+
+pub fn isLink(io: std.Io, path: []const u8) bool {
+    var link_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    return if (std.Io.Dir.readLinkAbsolute(io, path, &link_buf)) |_| true else |_| false;
+}
+
+/// A step can make `Caskroom/<token>` a link; a write or delete of a version
+/// below it would then land elsewhere. A name too long to check counts as a link.
+pub fn tokenDirIsLink(io: std.Io, prefix: []const u8, token: []const u8) bool {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = std.mem.print(&buf, "{s}/Caskroom/{s}", .{ prefix, token }) catch return true;
+    return isLink(io, path);
+}
+
+/// True for a path that ends in `.`, `..` or `/`: it does not name an app.
+fn namesDirectory(path: []const u8) bool {
+    if (std.mem.endsWith(u8, path, "/")) return true;
+    const last = std.Io.Dir.path.basename(path);
+    return std.mem.eql(u8, last, ".") or std.mem.eql(u8, last, "..");
+}
+
+/// Remove an app tree. A path that does not name an app is left alone.
+fn deleteAppTree(io: std.Io, path: []const u8) void {
+    if (namesDirectory(path)) return;
+    std.Io.Dir.cwd().deleteTree(io, path) catch {};
+}
+
 /// Reject any `app`, `binary` or `command_wrapper` artifact string that would
 /// escape the directory it is resolved against. Only the artifact kinds malt
 /// actually turns into paths are screened: `font` has its own sanitizer in
@@ -983,7 +1048,7 @@ fn validateArtifactPaths(obj: std.json.ObjectMap) CaskError!void {
         // `app` — every string entry becomes `<app_dir>/<name>`.
         if (art.get("app")) |val| if (val == .array) {
             for (val.array.items) |entry| switch (entry) {
-                .string => |s| if (!path_component.isRelativeSubpath(s)) return CaskError.ParseFailed,
+                .string => |s| if (!validAppName(s)) return CaskError.ParseFailed,
                 else => {},
             };
         };
@@ -1258,6 +1323,12 @@ pub const CaskInstaller = struct {
     /// message.
     conflict_buf: [std.Io.Dir.max_path_bytes]u8 = undefined,
     conflict_len: usize = 0,
+    /// The link in a parent of the app path that `AppThroughLink` refused, and
+    /// the app path an uninstall left alone for the same reason.
+    linked_buf: [std.Io.Dir.max_path_bytes]u8 = undefined,
+    linked_len: usize = 0,
+    left_buf: [std.Io.Dir.max_path_bytes]u8 = undefined,
+    left_len: usize = 0,
     /// The bundle the `casks` row names while `install` runs, so links into
     /// it count as this cask's own even when the bundle name or app dir
     /// changes between versions.
@@ -1375,6 +1446,7 @@ pub const CaskInstaller = struct {
         const steps = cask.flight_steps.get(.preflight) orelse return;
         self.preflight_ran = true;
         if (!self.runFlight(cask.token, cask.version, steps, staged_path)) return CaskError.PreflightFailed;
+        if (self.caskroomLinked(cask)) return CaskError.PreflightFailed;
     }
 
     pub fn downloadOnly(self: *CaskInstaller, cask: *const Cask) CaskError![]const u8 {
@@ -1420,6 +1492,7 @@ pub const CaskInstaller = struct {
     pub fn install(self: *CaskInstaller, cask: *const Cask) CaskError![]const u8 {
         const artifact_type = self.artifact_type_override orelse cask.artifactType();
         if (artifact_type == .unknown) return CaskError.InstallFailed;
+        if (self.caskroomLinked(cask)) return CaskError.InstallFailed;
 
         // Determine target: prefix-aware sandbox / /Applications / ~/Applications.
         var app_dir_buf: AppDirBuf = undefined;
@@ -1476,7 +1549,7 @@ pub const CaskInstaller = struct {
             } else {
                 // A placed bundle with no row is a half-install nothing can
                 // uninstall or roll back; the Caskroom copy or stage goes too.
-                std.Io.Dir.cwd().deleteTree(self.io, app_path) catch {};
+                deleteAppTree(self.io, app_path);
                 self.wipeCaskroomVersion(cask);
                 return installError(e);
             }
@@ -1530,10 +1603,22 @@ pub const CaskInstaller = struct {
         return if (self.conflict_len == 0) null else self.conflict_buf[0..self.conflict_len];
     }
 
+    /// The link `checkLinkConflicts` found in a parent of the app path.
+    pub fn linkedParent(self: *const CaskInstaller) ?[]const u8 {
+        return if (self.linked_len == 0) null else self.linked_buf[0..self.linked_len];
+    }
+
+    /// The app path the last `uninstall` did not delete because a parent of
+    /// it became a link.
+    pub fn leftInPlace(self: *const CaskInstaller) ?[]const u8 {
+        return if (self.left_len == 0) null else self.left_buf[0..self.left_len];
+    }
+
     /// Refuse, before anything is placed, every link name this install
     /// would create over an entry that is not this cask's own. Public so an
     /// upgrade can ask before it removes the old version.
     pub fn checkLinkConflicts(self: *CaskInstaller, cask: *const Cask) CaskError!void {
+        self.linked_len = 0;
         // Only the stanzas the install will link are screened: a pkg and a
         // font cask link none.
         const obj = cask.parsed.value.object;
@@ -1541,6 +1626,17 @@ pub const CaskInstaller = struct {
         if (try cask_font.collectFontArtifacts(self.allocator, obj)) |fonts| {
             self.allocator.free(fonts);
             return;
+        }
+        if (parseAppName(obj)) |name| {
+            var dir_buf: AppDirBuf = undefined;
+            const dir = applicationsDir(self.io, self.environ, self.prefix, &dir_buf);
+            const dst = try self.allocator.print("{s}/{s}", .{ dir, name });
+            defer self.allocator.free(dst);
+            // Asked here so an upgrade is refused while the old app is whole.
+            sandbox.validateWriteDir(self.io, dst, dir, dir) catch {
+                if (linkInParents(self.io, dir, dst, &self.linked_buf)) |link| self.linked_len = link.len;
+                return CaskError.AppThroughLink;
+            };
         }
         const entries = if (self.binary_entries_override) |o|
             try self.allocator.dupe(BinaryEntry, o)
@@ -1601,9 +1697,19 @@ pub const CaskInstaller = struct {
         return .foreign;
     }
 
+    /// The token directory or the version directory below it is a link: a step
+    /// can make either, and a write or delete below would then land elsewhere.
+    fn caskroomLinked(self: *CaskInstaller, cask: *const Cask) bool {
+        if (tokenDirIsLink(self.io, self.prefix, cask.token)) return true;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const ver = std.mem.print(&buf, "{s}/Caskroom/{s}/{s}", .{ self.prefix, cask.token, cask.version }) catch return true;
+        return isLink(self.io, ver);
+    }
+
     /// Remove `Caskroom/<token>/<version>` and the token dir when that was
     /// its only version.
     fn wipeCaskroomVersion(self: *CaskInstaller, cask: *const Cask) void {
+        if (self.caskroomLinked(cask)) return;
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const caskroom_ver = std.mem.print(&buf, "{s}/Caskroom/{s}/{s}", .{ self.prefix, cask.token, cask.version }) catch return;
         std.Io.Dir.cwd().deleteTree(self.io, caskroom_ver) catch {};
@@ -1614,6 +1720,7 @@ pub const CaskInstaller = struct {
     /// `removeRecord` propagates its SQLite failure so the CLI caller can
     /// log `db.errMsg()` instead of marking a half-cleaned DB as success.
     pub fn uninstall(self: *CaskInstaller, token: []const u8) UninstallError!void {
+        self.left_len = 0;
         // Copy app_path out of SQLite-owned memory and finalize the SELECT
         // before any later DB op. Otherwise the SELECT's deferred finalize
         // runs *after* `removeRecord` fails and resets `db.errMsg()` to
@@ -1672,8 +1779,21 @@ pub const CaskInstaller = struct {
                 // The links this cask placed, while their targets still
                 // resolve; the manifest goes with the Caskroom wipe below.
                 self.removeOwnedLinks(token, version_buf[0..version_len], app_path, null);
-                // app may already be gone (manual delete); continue to DB cleanup.
-                std.Io.Dir.cwd().deleteTree(self.io, app_path) catch {};
+                var dir_buf: AppDirBuf = undefined;
+                const dir = applicationsDir(self.io, self.environ, self.prefix, &dir_buf);
+                // A parent that became a link since the install would send the delete elsewhere.
+                const under_dir = confined_source.pathHasPrefix(app_path, dir);
+                if (if (under_dir)
+                    std.meta.isError(sandbox.validateWriteDir(self.io, app_path, dir, dir))
+                else
+                    otherDirParentLinked(self.io, app_path))
+                {
+                    self.left_len = @min(app_path.len, self.left_buf.len);
+                    @memcpy(self.left_buf[0..self.left_len], app_path[0..self.left_len]);
+                } else {
+                    // app may already be gone (manual delete); continue to DB cleanup.
+                    deleteAppTree(self.io, app_path);
+                }
             }
         }
 
@@ -1724,11 +1844,18 @@ pub const CaskInstaller = struct {
         const bytes = cask_font.readManifest(self.io, self.allocator, manifest_path) catch return;
         defer self.allocator.free(bytes);
 
+        // A cask's own steps can write this file, so a line only counts when it
+        // names one entry of the fonts directory, where malt placed it.
+        var fonts_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const fonts_dir = std.mem.trimEnd(u8, cask_font.resolveFontsDir(self.prefix, std.process.Environ.getPosix(self.environ, "HOME"), &fonts_buf), "/");
+        if (isLink(self.io, fonts_dir)) return;
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |line| {
             // Only absolute paths were ever written; anything else is damage,
             // and `deleteFileAbsolute` asserts rather than erroring on it.
             if (line.len == 0 or line[0] != '/') continue;
+            const dir = std.Io.Dir.path.dirname(line) orelse continue;
+            if (!std.mem.eql(u8, dir, fonts_dir) or !path_component.isPathComponent(std.Io.Dir.path.basename(line))) continue;
             // Stale entry (already gone) is a no-op; never abort here.
             std.Io.Dir.deleteFileAbsolute(self.io, line) catch {};
         }
@@ -1862,7 +1989,7 @@ pub const CaskInstaller = struct {
             self.removeOwnedLinks(token, cur.version(), cur.appPath(), keep);
             // A roll-forward re-installs from the cached artefact, so the
             // outgoing version's Caskroom dir has nothing left to serve.
-            if (!std.mem.eql(u8, cur.version(), row.version)) {
+            if (!std.mem.eql(u8, cur.version(), row.version) and !tokenDirIsLink(self.io, self.prefix, token)) {
                 var out_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
                 if (std.mem.print(&out_buf, "{s}/Caskroom/{s}/{s}", .{ self.prefix, token, cur.version() })) |outgoing| {
                     std.Io.Dir.cwd().deleteTree(self.io, outgoing) catch {};
@@ -1942,9 +2069,8 @@ pub const CaskInstaller = struct {
         if (resp.status != 200) return error.DownloadFailed;
 
         // Write to file
-        const file = try std.Io.Dir.createFileAbsolute(self.io, dest, .{});
-        defer file.close(self.io);
-        try file.writeStreamingAll(self.io, resp.body);
+        // Replaced, not opened: a link planted under this name must not take the bytes.
+        try atomic.atomicWriteFile(self.io, dest, resp.body);
 
         return .{ .path = dest, .verified = false };
     }
@@ -2198,8 +2324,12 @@ pub const CaskInstaller = struct {
         const dst_app = try self.allocator.print("{s}/{s}", .{ app_dir, app_name });
         errdefer self.allocator.free(dst_app);
 
+        // A link in a parent of the name would send the delete and the copy elsewhere.
+        sandbox.validateWriteDir(self.io, dst_app, app_dir, app_dir) catch return error.InstallFailed;
         // existing app may not be present.
-        std.Io.Dir.cwd().deleteTree(self.io, dst_app) catch {};
+        deleteAppTree(self.io, dst_app);
+        // A link that the delete could not remove would send the copy elsewhere.
+        if (isLink(self.io, dst_app)) return error.InstallFailed;
 
         // Copy .app bundle using ditto (preserves resource forks, xattrs)
         try self.copyTree(src_app, dst_app);
@@ -2367,9 +2497,7 @@ pub const CaskInstaller = struct {
         }
 
         if (std.Io.Dir.path.dirname(path)) |dir| try std.Io.Dir.cwd().createDirPath(self.io, dir);
-        const file = try std.Io.Dir.createFileAbsolute(self.io, path, .{ .truncate = true });
-        defer file.close(self.io);
-        try file.writeStreamingAll(self.io, bytes.items);
+        try atomic.atomicWriteFile(self.io, path, bytes.items);
     }
 
     /// Read the sidecar for `(token, version)`, or null when none was written
@@ -2464,10 +2592,7 @@ pub const CaskInstaller = struct {
         // The stage is the Caskroom dir itself, so nothing else reclaims it
         // when anything after extraction fails; the token dir goes too when
         // this was its only version.
-        errdefer {
-            std.Io.Dir.cwd().deleteTree(self.io, caskroom_ver) catch {};
-            if (std.Io.Dir.path.dirname(caskroom_ver)) |token_dir| std.Io.Dir.deleteDirAbsolute(self.io, token_dir) catch {};
-        }
+        errdefer self.wipeCaskroomVersion(cask);
         try self.preflight(cask, caskroom_ver);
 
         // Same precedence as the zip dispatch: fonts first (they carry no
@@ -2502,15 +2627,19 @@ pub const CaskInstaller = struct {
         const dst_app = try self.allocator.print("{s}/{s}", .{ app_dir, app_name });
         errdefer self.allocator.free(dst_app);
 
+        // A link in a parent of the name would send the delete and the copy elsewhere.
+        sandbox.validateWriteDir(self.io, dst_app, app_dir, app_dir) catch return error.InstallFailed;
         // existing app may not be present.
-        std.Io.Dir.cwd().deleteTree(self.io, dst_app) catch {};
+        deleteAppTree(self.io, dst_app);
+        // A link that the delete could not remove would send the copy elsewhere.
+        if (isLink(self.io, dst_app)) return error.InstallFailed;
         const mv_argv = [_][]const u8{ system_tools.ditto, src_app, dst_app };
         child_mod.runOrFail(self.io, self.allocator, &mv_argv) catch return error.InstallFailed;
         // The duplicate bundle under the Caskroom is only wasted disk, so
         // reclaiming it never fails an install whose bundle is in place. A
         // nested name is left alone: its parent could be an archive symlink
         // and the removal would follow it.
-        if (std.mem.findScalar(u8, app_name, '/') == null) std.Io.Dir.cwd().deleteTree(self.io, src_app) catch {};
+        if (std.mem.findScalar(u8, app_name, '/') == null) deleteAppTree(self.io, src_app);
         return dst_app;
     }
 
@@ -2590,6 +2719,7 @@ pub const CaskInstaller = struct {
         const path = std.mem.print(&path_buf, "{s}/Caskroom/{s}/{s}/{s}", .{
             self.prefix, cask.token, cask.version, LINKS_MANIFEST_NAME,
         }) catch return error.InstallFailed;
+        if (self.caskroomLinked(cask)) return error.InstallFailed;
         cask_font.writeManifest(self.io, path, manifest.items) catch return error.InstallFailed;
         return first;
     }
@@ -3388,6 +3518,256 @@ test "parseCask rejects path-traversal in an app artifact" {
     for (bad) |json| {
         try std.testing.expectError(error.ParseFailed, parseCask(a, json));
     }
+}
+
+test "parseCask rejects an app name that names the app directory itself" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ ".", "./.", "X.app/.", "A/B/." }) |name| {
+        var buf: [256]u8 = undefined;
+        const json = try std.mem.print(&buf, "{{\"token\":\"ok\",\"version\":\"1.0\",\"url\":\"https://e/x.zip\",\"artifacts\":[{{\"app\":[\"{s}\"]}}]}}", .{name});
+        try std.testing.expectError(error.ParseFailed, parseCask(a, json));
+    }
+    // A leading `./` is still a name.
+    var ok = try parseCask(a,
+        \\{"token":"ok","version":"1.0","url":"https://e/x.zip","artifacts":[{"app":["./X.app"]}]}
+    );
+    ok.deinit();
+}
+
+test "parseCask rejects an app name with a control byte" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "X\\u001b[2J.app", "X\\n.app", "X\\u007f.app", "X\\u0085.app" }) |name| {
+        var buf: [256]u8 = undefined;
+        const json = try std.mem.print(&buf, "{{\"token\":\"ok\",\"version\":\"1.0\",\"url\":\"https://e/x.zip\",\"artifacts\":[{{\"app\":[\"{s}\"]}}]}}", .{name});
+        try std.testing.expectError(error.ParseFailed, parseCask(a, json));
+    }
+    var ok = try parseCask(a,
+        \\{"token":"ok","version":"1.0","url":"https://e/x.zip","artifacts":[{"app":["Fine App.app"]}]}
+    );
+    ok.deinit();
+}
+
+test "deleteAppTree leaves a path that does not name an app" {
+    var threaded: std.Io.Threaded = .init(std.heap.c_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var base_buf: [64]u8 = undefined;
+    const base = try std.mem.print(&base_buf, "/tmp/malt_dotpath_test_{d}", .{std.c.getpid()});
+    std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    var keep_buf: [96]u8 = undefined;
+    const keep = try std.mem.print(&keep_buf, "{s}/Keep.app", .{base});
+    var file_buf: [96]u8 = undefined;
+    const file = try std.mem.print(&file_buf, "{s}/f", .{keep});
+    try std.Io.Dir.cwd().createDirPath(io, keep);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = "x" });
+    // `.`, `..` and a trailing slash all reach the directory, not one app.
+    for ([_][]const u8{ "{s}/.", "{s}/Keep.app/.", "{s}/Keep.app/..", "{s}/", "{s}/Keep.app/../." }) |shape| {
+        var p_buf: [128]u8 = undefined;
+        const path = if (std.mem.eql(u8, shape, "{s}/"))
+            try std.mem.print(&p_buf, "{s}/", .{base})
+        else if (std.mem.eql(u8, shape, "{s}/."))
+            try std.mem.print(&p_buf, "{s}/.", .{base})
+        else if (std.mem.eql(u8, shape, "{s}/Keep.app/."))
+            try std.mem.print(&p_buf, "{s}/Keep.app/.", .{base})
+        else if (std.mem.eql(u8, shape, "{s}/Keep.app/.."))
+            try std.mem.print(&p_buf, "{s}/Keep.app/..", .{base})
+        else
+            try std.mem.print(&p_buf, "{s}/Keep.app/../.", .{base});
+        deleteAppTree(io, path);
+        try std.Io.Dir.cwd().access(io, file, .{});
+    }
+    deleteAppTree(io, keep);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, keep, .{}));
+}
+
+var app_rig_seq: std.atomic.Value(u32) = .init(0);
+
+/// A scratch tree for `promoteBundle`: `stage/` is the source, `apps/` the
+/// app directory, `outside/` a directory next to it.
+const AppRig = struct {
+    arena: std.heap.ArenaAllocator,
+    threaded: std.Io.Threaded,
+    base: [:0]const u8,
+
+    fn init(tag: []const u8) !*AppRig {
+        const r = try std.testing.allocator.create(AppRig);
+        r.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        r.threaded = .init(std.heap.c_allocator, .{});
+        const a = r.arena.allocator();
+        r.base = try a.printSentinel("/tmp/malt_apprig_{s}_{d}_{d}", .{ tag, std.c.getpid(), app_rig_seq.fetchAdd(1, .monotonic) }, 0);
+        const io = r.threaded.io();
+        std.Io.Dir.cwd().deleteTree(io, r.base) catch {};
+        for ([_][]const u8{ "stage", "apps", "outside", "prefix/db" }) |d|
+            try std.Io.Dir.cwd().createDirPath(io, try a.print("{s}/{s}", .{ r.base, d }));
+        return r;
+    }
+
+    fn deinit(r: *AppRig) void {
+        std.Io.Dir.cwd().deleteTree(r.threaded.io(), r.base) catch {};
+        r.threaded.deinit();
+        r.arena.deinit();
+        std.testing.allocator.destroy(r);
+    }
+
+    fn path(r: *AppRig, comptime fmt: []const u8) []const u8 {
+        return r.arena.allocator().print("{s}" ++ fmt, .{r.base}) catch @panic("OOM");
+    }
+
+    fn put(r: *AppRig, sub: []const u8, data: []const u8) !void {
+        const full = try r.arena.allocator().print("{s}/{s}", .{ r.base, sub });
+        if (std.Io.Dir.path.dirname(full)) |dir| try std.Io.Dir.cwd().createDirPath(r.threaded.io(), dir);
+        try std.Io.Dir.cwd().writeFile(r.threaded.io(), .{ .sub_path = full, .data = data });
+    }
+
+    fn exists(r: *AppRig, sub: []const u8) bool {
+        const full = r.arena.allocator().print("{s}/{s}", .{ r.base, sub }) catch @panic("OOM");
+        return if (std.Io.Dir.accessAbsolute(r.threaded.io(), full, .{})) |_| true else |_| false;
+    }
+
+    fn place(r: *AppRig, app_name: []const u8) !void {
+        var cask = try parseCask(r.arena.allocator(),
+            \\{"token":"half","name":["Half"],"version":"1.0","url":"https://example.invalid/half.zip","sha256":"no_check","artifacts":[]}
+        );
+        defer cask.deinit();
+        var installer: CaskInstaller = .{
+            .allocator = r.arena.allocator(),
+            .io = r.threaded.io(),
+            .environ = .empty,
+            .prefix = try r.arena.allocator().printSentinel("{s}/prefix", .{r.base}, 0),
+            .cache_dir = unused_cache_dir,
+            .db = undefined,
+            .progress = null,
+        };
+        _ = try installer.promoteBundle(r.path("/stage"), app_name, r.path("/apps"), &cask, null);
+    }
+};
+
+test "placing an app named for the app directory leaves the other apps" {
+    const r = try AppRig.init("dot");
+    defer r.deinit();
+    try r.put("stage/x", "new");
+    try r.put("apps/Other.app/f", "keep");
+    // Parsing refuses such a name; a row or a caller could still hand one over.
+    r.place(".") catch {};
+    try std.testing.expect(r.exists("apps/Other.app/f"));
+}
+
+test "placing an app whose parent is a link out of the app directory touches nothing outside" {
+    const r = try AppRig.init("link_out");
+    defer r.deinit();
+    const io = r.threaded.io();
+    try r.put("stage/Link/Real.app/x", "new");
+    try r.put("outside/Real.app/keep", "keep");
+    try std.Io.Dir.symLinkAbsolute(io, r.path("/outside"), r.path("/apps/Link"), .{});
+    try std.testing.expectError(error.InstallFailed, r.place("Link/Real.app"));
+    try std.testing.expect(r.exists("outside/Real.app/keep"));
+    try std.testing.expect(!r.exists("outside/Real.app/x"));
+}
+
+test "placing an app whose parent is a link to .. touches nothing above the app directory" {
+    const r = try AppRig.init("link_up");
+    defer r.deinit();
+    const io = r.threaded.io();
+    try r.put("stage/Up/Real.app/x", "new");
+    try r.put("Real.app/keep", "keep");
+    try std.Io.Dir.cwd().symLink(io, "..", r.path("/apps/Up"), .{});
+    try std.testing.expectError(error.InstallFailed, r.place("Up/Real.app"));
+    try std.testing.expect(r.exists("Real.app/keep"));
+}
+
+test "placing an app over a link at the last component that cannot be removed writes nothing through it" {
+    const r = try AppRig.init("last_link");
+    defer r.deinit();
+    const io = r.threaded.io();
+    const a = r.arena.allocator();
+    try r.put("stage/Real.app/x", "new");
+    try r.put("outside/keep", "keep");
+    try std.Io.Dir.symLinkAbsolute(io, r.path("/outside"), r.path("/apps/Real.app"), .{});
+    // The link stays because the directory holding it is read-only.
+    try child_mod.runOrFail(io, a, &.{ system_tools.chmod, "555", r.path("/apps") });
+    defer child_mod.runOrFail(io, a, &.{ system_tools.chmod, "755", r.path("/apps") }) catch {};
+    try std.testing.expectError(error.InstallFailed, r.place("Real.app"));
+    try std.testing.expect(!r.exists("outside/x"));
+    try std.testing.expect(r.exists("outside/keep"));
+}
+
+test "placing an app works when the app directory itself is a link" {
+    const r = try AppRig.init("appdir_link");
+    defer r.deinit();
+    const io = r.threaded.io();
+    try r.put("stage/Real.app/x", "new");
+    try std.Io.Dir.cwd().createDirPath(io, r.path("/real_apps"));
+    try std.Io.Dir.cwd().deleteDir(io, r.path("/apps"));
+    try std.Io.Dir.symLinkAbsolute(io, r.path("/real_apps"), r.path("/apps"), .{});
+    try r.place("Real.app");
+    try std.testing.expect(r.exists("real_apps/Real.app/x"));
+}
+
+/// Runs the tarball placement directly, without the checks `install` runs first.
+fn placeTarball(r: *AppRig, app_name: []const u8) !void {
+    const a = r.arena.allocator();
+    const archive = r.path("/stage.tar.gz");
+    try child_mod.runOrFail(r.threaded.io(), a, &.{ "/usr/bin/tar", "-czf", archive, "-C", r.path("/stage"), "." });
+    const json = try a.print(
+        \\{{"token":"half","name":["Half"],"version":"1.0","url":"https://example.invalid/half.tar.gz","sha256":"no_check","artifacts":[{{"app":["{s}"]}}]}}
+    , .{app_name});
+    var cask = try parseCask(a, json);
+    defer cask.deinit();
+    var installer: CaskInstaller = .{
+        .allocator = a,
+        .io = r.threaded.io(),
+        .environ = .empty,
+        .prefix = try a.printSentinel("{s}/prefix", .{r.base}, 0),
+        .cache_dir = unused_cache_dir,
+        .db = undefined,
+        .progress = null,
+    };
+    _ = try installer.installTarball(archive, r.path("/apps"), &cask, .tar_gz);
+}
+
+test "a tarball placement refuses a parent link out of the app directory" {
+    const r = try AppRig.init("tar_link_out");
+    defer r.deinit();
+    try r.put("stage/Link/Real.app/Contents/x", "new");
+    try r.put("outside/Real.app/keep", "keep");
+    try std.Io.Dir.symLinkAbsolute(r.threaded.io(), r.path("/outside"), r.path("/apps/Link"), .{});
+    try std.testing.expectError(error.InstallFailed, placeTarball(r, "Link/Real.app"));
+    try std.testing.expect(r.exists("outside/Real.app/keep"));
+    try std.testing.expect(!r.exists("outside/Real.app/Contents"));
+}
+
+test "a tarball placement refuses a parent link to .." {
+    const r = try AppRig.init("tar_link_up");
+    defer r.deinit();
+    try r.put("stage/Up/Real.app/Contents/x", "new");
+    try r.put("Real.app/keep", "keep");
+    try std.Io.Dir.cwd().symLink(r.threaded.io(), "..", r.path("/apps/Up"), .{});
+    try std.testing.expectError(error.InstallFailed, placeTarball(r, "Up/Real.app"));
+    try std.testing.expect(r.exists("Real.app/keep"));
+    try std.testing.expect(!r.exists("Real.app/Contents"));
+}
+
+test "a tarball placement over a link at the last component that cannot be removed writes nothing through it" {
+    const r = try AppRig.init("tar_last_link");
+    defer r.deinit();
+    const io = r.threaded.io();
+    const a = r.arena.allocator();
+    try r.put("stage/Real.app/Contents/x", "new");
+    try r.put("outside/keep", "keep");
+    try std.Io.Dir.symLinkAbsolute(io, r.path("/outside"), r.path("/apps/Real.app"), .{});
+    try child_mod.runOrFail(io, a, &.{ system_tools.chmod, "555", r.path("/apps") });
+    defer child_mod.runOrFail(io, a, &.{ system_tools.chmod, "755", r.path("/apps") }) catch {};
+    try std.testing.expectError(error.InstallFailed, placeTarball(r, "Real.app"));
+    try std.testing.expect(!r.exists("outside/Contents"));
+}
+
+test "placing an app with an ordinary nested name still installs" {
+    const r = try AppRig.init("nested");
+    defer r.deinit();
+    try r.put("stage/Sub/Real.app/x", "new");
+    try r.place("Sub/Real.app");
+    try std.testing.expect(r.exists("apps/Sub/Real.app/x"));
 }
 
 test "parseCask rejects path-traversal in a binary artifact" {
@@ -4894,6 +5274,45 @@ test "binary sidecar round-trips when its path exceeds 512 bytes" {
     defer spec.deinit(a);
     try std.testing.expectEqual(@as(usize, 1), spec.entries.len);
     try std.testing.expectEqualStrings("bin/tool", spec.entries[0].source);
+}
+
+test "writeSpec replaces a link planted at its name and never writes through it" {
+    const io = std.Options.debug_io;
+    const a = std.testing.allocator;
+    const root = try a.print("/tmp/malt_spec_link_{d}", .{std.c.getpid()});
+    defer a.free(root);
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const cache = try a.print("{s}/spec_dir", .{root});
+    defer a.free(cache);
+    const cask_dir = try a.print("{s}/Cask", .{cache});
+    defer a.free(cask_dir);
+    try std.Io.Dir.cwd().createDirPath(io, cask_dir);
+    const victim = try a.print("{s}/victim", .{root});
+    defer a.free(victim);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = victim, .data = "keep" });
+    const spec = try a.print("{s}/Cask/tok-1.0.binaries", .{cache});
+    defer a.free(spec);
+    try std.Io.Dir.symLinkAbsolute(io, victim, spec, .{});
+
+    var installer: CaskInstaller = .{
+        .allocator = a,
+        .io = io,
+        .environ = .empty,
+        .prefix = "/opt/h",
+        .cache_dir = cache,
+        .db = undefined,
+        .progress = null,
+    };
+    const entries = [_]BinaryEntry{.{ .source = "bin/tool", .target = null }};
+    try installer.writeSpec("tok", "1.0", ".binaries", &entries);
+
+    const kept = try cask_font.readManifest(io, a, victim);
+    defer a.free(kept);
+    try std.testing.expectEqualStrings("keep", kept);
+    var spec_read = (try installer.readBinarySpec("tok", "1.0")) orelse return error.TestUnexpectedResult;
+    defer spec_read.deinit(a);
+    try std.testing.expectEqualStrings("bin/tool", spec_read.entries[0].source);
 }
 
 test "applicationsDir keeps a near-limit sandbox prefix out of /Applications" {

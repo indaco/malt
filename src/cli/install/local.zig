@@ -1067,6 +1067,14 @@ pub fn formatTapDownloadName(
     return std.mem.print(buf, "{s}/tmp/tap_download.{d}{s}", .{ prefix, pid, ext });
 }
 
+/// The staging name is predictable, so what sits there is cleared and the
+/// file is made new: a link planted under the name never takes the bytes, and
+/// a leftover of an earlier run does not fail the install.
+fn createStagingFile(io: std.Io, path: []const u8) !std.Io.File {
+    std.Io.Dir.cwd().deleteTree(io, path) catch {};
+    return std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true });
+}
+
 /// Shared "from parsed `.rb` to linked keg" path, used by the tap and
 /// local installers. Does the network fetch for the archive, SHA256
 /// verification, cellar materialisation, and DB + linker commit.
@@ -1237,7 +1245,7 @@ pub fn materializeRubyFormula(
         const tmp_archive = formatTapDownloadName(&tmp_buf, prefix, archive_ext, std.c.getpid()) catch
             return InstallError.DownloadFailed;
 
-        const tmp_file = std.Io.Dir.createFileAbsolute(ctx.io, tmp_archive, .{}) catch return InstallError.DownloadFailed;
+        const tmp_file = createStagingFile(ctx.io, tmp_archive) catch return InstallError.DownloadFailed;
         tmp_file.writeStreamingAll(ctx.io, download_resp.body) catch {
             tmp_file.close(ctx.io);
             std.Io.Dir.cwd().deleteFile(ctx.io, tmp_archive) catch {};
@@ -1705,9 +1713,11 @@ fn materializeTapCask(
         installer.checkLinkConflicts(&cask) catch |e| {
             if (sp) |*s| s.bar.finish();
             sink.err("Failed to prepare cask {s}: {s}", .{ cask.token, @errorName(e) });
+            // Not through the sink: an upgrade runs this pass quiet, and the reason must show.
+            if (e == error.AppThroughLink) post_install_mod.reportLinkedApp(&installer, true);
             if (installer.conflictPath()) |p| sink.err("{s} is not this cask's link; remove it first", .{p});
             return switch (e) {
-                error.LinkConflict => InstallError.LinkFailed,
+                error.LinkConflict, error.AppThroughLink => InstallError.LinkFailed,
                 error.OutOfMemory => InstallError.RecordFailed,
                 else => InstallError.CaskNotFound,
             };
@@ -1980,6 +1990,34 @@ test "formatTapDownloadName distinct pids produce distinct paths" {
     const path_a = try formatTapDownloadName(&a, "/opt/h", ".zip", 1);
     const path_b = try formatTapDownloadName(&b, "/opt/h", ".zip", 2);
     try std.testing.expect(!std.mem.eql(u8, path_a, path_b));
+}
+
+test "createStagingFile replaces a link planted under the staging name and a leftover of an earlier run" {
+    const a = std.testing.allocator;
+    const root = try a.print("/tmp/malt_stagelink_{d}", .{std.c.getpid()});
+    defer a.free(root);
+    std.Io.Dir.cwd().deleteTree(test_io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(test_io, root) catch {};
+    try std.Io.Dir.cwd().createDirPath(test_io, root);
+    const victim = try a.print("{s}/victim", .{root});
+    defer a.free(victim);
+    try std.Io.Dir.cwd().writeFile(test_io, .{ .sub_path = victim, .data = "keep" });
+    const staging = try a.print("{s}/tap_download.1.tar.gz", .{root});
+    defer a.free(staging);
+
+    try std.Io.Dir.symLinkAbsolute(test_io, victim, staging, .{});
+    {
+        const f = try createStagingFile(test_io, staging);
+        defer f.close(test_io);
+        try f.writeStreamingAll(test_io, "new");
+    }
+    const kept = try std.Io.Dir.cwd().readFileAlloc(test_io, victim, a, .limited(16));
+    defer a.free(kept);
+    try std.testing.expectEqualStrings("keep", kept);
+
+    // A leftover file of the same name does not fail the install.
+    const f2 = try createStagingFile(test_io, staging);
+    f2.close(test_io);
 }
 
 test "formatTapDownloadName surfaces NoSpaceLeft instead of truncating" {
