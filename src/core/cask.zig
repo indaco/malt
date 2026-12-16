@@ -1539,6 +1539,25 @@ pub const CaskInstaller = struct {
         return self.shortfallIfCopied(path, tmp, !clonefile.canClone(path, tmp));
     }
 
+    /// Which image of an upgrade has no room for its private copy.
+    pub const UpgradeShortfall = struct {
+        /// True when the put-back of the installed version is short, not the incoming one.
+        installed: bool,
+        space: SpaceShortfall,
+    };
+
+    /// `copyShortfall` for both images an upgrade copies: the incoming one,
+    /// and the cached image of the installed version that a failed upgrade
+    /// puts back. Both are checked before the old app is removed.
+    pub fn upgradeShortfall(self: *CaskInstaller, token: []const u8, installed_version: []const u8, incoming: []const u8) ?UpgradeShortfall {
+        if (self.copyShortfall(incoming)) |space| return .{ .installed = false, .space = space };
+        var row = (lookupCaskVersion(self.allocator, self.db, token, installed_version) catch return null) orelse return null;
+        defer row.deinit(self.allocator);
+        const cached = row.cache_path orelse return null;
+        const space = self.copyShortfall(cached) orelse return null;
+        return .{ .installed = true, .space = space };
+    }
+
     /// `copyShortfall` with the clone decision given, so a test needs no
     /// second volume.
     fn shortfallIfCopied(self: *CaskInstaller, path: []const u8, tmp: []const u8, full_copy: bool) ?SpaceShortfall {

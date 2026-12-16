@@ -2113,6 +2113,56 @@ test "a tap-routed upgrade whose licensed image cannot be copied leaves the old 
     try expectVersion(io, fx, "plain", fx.p("Applications/Plain.app/Contents/MacOS/bin"), "1.0");
 }
 
+test "an upgrade refuses when the installed image, not the new one, has no room for its put-back" {
+    // A failed upgrade copies the installed licensed image back; no room
+    // there would leave the user with no app at all.
+    if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
+    var fx = try Fixture.init("upgrade_putback_no_room");
+    defer fx.deinit();
+    try enterPrefix(&fx);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    try mountSmallTmp(io, &fx);
+    defer unmountSmallTmp(io, &fx);
+    const plain = try fx.arena.allocator().alloc(u8, 64 << 10);
+    @memset(plain, 0);
+    try seedBoxToDmg(io, &fx, plain);
+    try seedDmgHistory(io, &fx, "box", "1.0", try oversizedLicensedDmg(fx.arena.allocator(), 8 << 20));
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = fx.environ, .offline = true };
+    try testing.expectError(error.Aborted, captureUpgrade(&ctx, "box", &captured));
+    try testing.expect(std.mem.find(u8, captured.items, no_room_text ++ "box: a failed upgrade could not put back 1.0") != null);
+    try testing.expect(std.mem.find(u8, captured.items, "back in place") == null);
+    try expectVersion(io, &fx, "box", fx.p("Applications/Box.app/Contents/MacOS/box"), "1.0");
+    // The new image has a digest, so the next try reuses it.
+    try std.Io.Dir.accessAbsolute(io, fx.p("cache/Cask/box-2.0.dmg"), .{});
+}
+
+test "a tap-routed upgrade refuses when the installed image has no room for its put-back" {
+    if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
+    const rig = try TapUpgradeRig.init("tap_putback_no_room", plain_rb, "Plain.app");
+    defer rig.deinit();
+    const io = rig.io();
+    const fx = &rig.fx;
+    _ = test_io.c.setenv("MALT_PREFIX", fx.base.ptr, 1);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    try mountSmallTmp(io, fx);
+    defer unmountSmallTmp(io, fx);
+    try seedDmgHistory(io, fx, "plain", "1.0", try oversizedLicensedDmg(fx.arena.allocator(), 8 << 20));
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = rig.environ, .offline = false };
+    try testing.expectError(error.Aborted, captureUpgrade(&ctx, "plain", &captured));
+    try testing.expect(std.mem.find(u8, captured.items, no_room_text ++ "plain: a failed upgrade could not put back 1.0") != null);
+    try testing.expect(std.mem.find(u8, captured.items, "back in place") == null);
+    try expectVersion(io, fx, "plain", fx.p("Applications/Plain.app/Contents/MacOS/bin"), "1.0");
+}
+
 test "an install whose licensed image cannot be copied reports a full disk" {
     // Without the mapping the user would read a bare InstallFailed.
     if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;

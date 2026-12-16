@@ -1504,7 +1504,7 @@ fn upgradeRoutedTapCask(
     installer.offline = ctx.offline;
     // Spares the prefetched artefact from the uninstall's cache sweep.
     installer.prefetched_artifact = prefetched;
-    if (prefetched) |p| try requireCopySpace(&installer, token, p);
+    if (prefetched) |p| try requireCopySpace(&installer, ctx.io, token, installed_version, p, if (rb_info.checksum_opted_out) null else rb_info.sha256);
     // Keep the old version reachable: a failed install below puts it back.
     installer.retain_history = true;
     installer.allow_running_app = true;
@@ -1567,16 +1567,40 @@ fn upgradeRoutedTapCask(
     return .upgraded;
 }
 
-/// Refuse an upgrade whose licensed image has no room for its private copy.
-/// After the uninstall it is too late: the put-back needs the same disk.
-fn requireCopySpace(installer: *cask_mod.CaskInstaller, token: []const u8, image: []const u8) error{Aborted}!void {
-    const short = installer.copyShortfall(image) orelse return;
+/// Refuse an upgrade when a licensed image has no room for its private copy:
+/// the incoming one, or the installed one that a failed upgrade puts back.
+/// After the uninstall it is too late. An image with no digest is fetched
+/// again on the next try, so a refused one is dropped from the cache.
+fn requireCopySpace(
+    installer: *cask_mod.CaskInstaller,
+    io: std.Io,
+    token: []const u8,
+    installed_version: []const u8,
+    image: []const u8,
+    sha256: ?[]const u8,
+) error{Aborted}!void {
+    const short = installer.upgradeShortfall(token, installed_version, image) orelse return;
+    dropUnreusableImage(io, image, sha256);
     const mb = 1024 * 1024;
-    output.err(
-        "Not enough disk space to upgrade {s}: its disk image needs a {d} MB copy and {d} MB are free (installed version left in place)",
-        .{ token, short.needed / mb, short.free / mb },
-    );
+    if (short.installed) {
+        output.err(
+            "Not enough disk space to upgrade {s}: a failed upgrade could not put back {s}, whose disk image needs a {d} MB copy and {d} MB are free (installed version left in place)",
+            .{ token, installed_version, short.space.needed / mb, short.space.free / mb },
+        );
+    } else {
+        output.err(
+            "Not enough disk space to upgrade {s}: its disk image needs a {d} MB copy and {d} MB are free (installed version left in place)",
+            .{ token, short.space.needed / mb, short.space.free / mb },
+        );
+    }
     return error.Aborted;
+}
+
+/// A digest-pinned image is reused by the next try. One without a digest is
+/// fetched again, so its cache entry only takes disk.
+fn dropUnreusableImage(io: std.Io, image: []const u8, sha256: ?[]const u8) void {
+    if (cask_mod.artifactIntegrity(sha256) == .digest_pinned) return;
+    std.Io.Dir.deleteFileAbsolute(io, image) catch {};
 }
 
 /// Backfill the `casks.tap` column once we've discovered the owning tap
@@ -1977,7 +2001,7 @@ fn upgradeCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []const 
     // Consumed by `install` below and spared by `uninstall`, so the bytes are
     // fetched exactly once even when the cask pins no digest to revalidate.
     installer.prefetched_artifact = prefetched;
-    try requireCopySpace(&installer, token, prefetched);
+    try requireCopySpace(&installer, ctx.io, token, old_version, prefetched, parsed_cask.sha256);
 
     db.beginTransaction() catch |txn_err| {
         output.err(
@@ -3748,4 +3772,26 @@ test "a cask upgrade never takes a same-named formula's pin as its own" {
     const after = try replayCaskUpgradePin(true, false);
     try std.testing.expect(!after.cask);
     try std.testing.expect(after.keg);
+}
+
+test "dropUnreusableImage removes an image with no digest and keeps a pinned one" {
+    var scratch = try Scratch.init("drop_image");
+    defer scratch.deinit();
+    const pinned_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const cases = [_]struct { sha: ?[]const u8, kept: bool }{
+        .{ .sha = null, .kept = false },
+        .{ .sha = "no_check", .kept = false },
+        .{ .sha = pinned_digest, .kept = true },
+    };
+    for (cases) |c| {
+        const image = scratch.p("/image.dmg");
+        const file = try std.Io.Dir.createFileAbsolute(fs_test_io, image, .{});
+        file.close(fs_test_io);
+        dropUnreusableImage(fs_test_io, image, c.sha);
+        const present = if (std.Io.Dir.accessAbsolute(fs_test_io, image, .{})) true else |_| false;
+        try std.testing.expectEqual(c.kept, present);
+        std.Io.Dir.deleteFileAbsolute(fs_test_io, image) catch {};
+    }
+    // A missing image is not an error.
+    dropUnreusableImage(fs_test_io, scratch.p("/gone.dmg"), null);
 }
