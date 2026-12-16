@@ -1143,7 +1143,7 @@ fn copyFailure(e: anyerror) CaskError {
 /// A private copy of the cached image with its license masked. A clone keeps
 /// the mode of the source, so a read-only cache entry still takes the write.
 fn copyWithoutLicense(io: std.Io, src: []const u8, dst: []const u8, stop: ?clonefile.StopFn) !void {
-    try clonefile.cloneFileUntil(io, src, dst, stop);
+    try clonefile.cloneFile(io, src, dst, stop);
     const file = try std.Io.Dir.openFileAbsolute(io, dst, .{});
     defer file.close(io);
     try file.setPermissions(io, std.Io.File.Permissions.fromMode(0o600));

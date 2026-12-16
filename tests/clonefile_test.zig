@@ -315,7 +315,7 @@ test "cloneFile copies the bytes and leaves the source unchanged" {
     const src = try std.mem.print(&src_buf, "{s}/src/hello.txt", .{root});
     var dst_buf: [512]u8 = undefined;
     const dst = try std.mem.print(&dst_buf, "{s}/copy.txt", .{root});
-    try clonefile.cloneFile(std.Options.debug_io, src, dst);
+    try clonefile.cloneFile(std.Options.debug_io, src, dst, null);
 
     // A write to the copy must not reach the source: a clone shares blocks.
     const f = try test_io.cwd().openFile(std.Options.debug_io, dst, .{ .mode = .read_write });
@@ -338,15 +338,15 @@ test "cloneFile refuses an existing destination and a missing source" {
     const src = try std.mem.print(&src_buf, "{s}/src/hello.txt", .{root});
     var dst_buf: [512]u8 = undefined;
     const dst = try std.mem.print(&dst_buf, "{s}/copy.txt", .{root});
-    try clonefile.cloneFile(std.Options.debug_io, src, dst);
+    try clonefile.cloneFile(std.Options.debug_io, src, dst, null);
     // A planted destination must not be written through.
-    try testing.expectError(error.AlreadyExists, clonefile.cloneFile(std.Options.debug_io, src, dst));
+    try testing.expectError(error.AlreadyExists, clonefile.cloneFile(std.Options.debug_io, src, dst, null));
 
     var gone_buf: [512]u8 = undefined;
     const gone = try std.mem.print(&gone_buf, "{s}/nope.txt", .{root});
     var dst2_buf: [512]u8 = undefined;
     const dst2 = try std.mem.print(&dst2_buf, "{s}/copy2.txt", .{root});
-    try testing.expectError(error.IoError, clonefile.cloneFile(std.Options.debug_io, gone, dst2));
+    try testing.expectError(error.IoError, clonefile.cloneFile(std.Options.debug_io, gone, dst2, null));
 }
 
 test "cloneFile falls back to a copy on a non-APFS volume" {
@@ -363,9 +363,9 @@ test "cloneFile falls back to a copy on a non-APFS volume" {
     const dst = try std.mem.print(&dst_buf, "{s}/malt_clonefile_nonapfs_file", .{non_apfs_dir});
     test_io.deleteTreeAbsolute(std.Options.debug_io, dst) catch {};
     defer test_io.deleteTreeAbsolute(std.Options.debug_io, dst) catch {};
-    try clonefile.cloneFile(std.Options.debug_io, src, dst);
+    try clonefile.cloneFile(std.Options.debug_io, src, dst, null);
     // A second call must not replace the first copy.
-    try testing.expectError(error.AlreadyExists, clonefile.cloneFile(std.Options.debug_io, src, dst));
+    try testing.expectError(error.AlreadyExists, clonefile.cloneFile(std.Options.debug_io, src, dst, null));
 }
 
 test "cloneFile copies across volumes when clonefile(2) answers XDEV" {
@@ -378,13 +378,13 @@ test "cloneFile copies across volumes when clonefile(2) answers XDEV" {
     var dst_buf: [512]u8 = undefined;
     const dst = try std.mem.print(&dst_buf, "{s}/echo", .{root});
 
-    try clonefile.cloneFile(std.Options.debug_io, "/bin/echo", dst);
+    try clonefile.cloneFile(std.Options.debug_io, "/bin/echo", dst, null);
 
     const src_stat = try std.Io.Dir.cwd().statFile(std.Options.debug_io, "/bin/echo", .{});
     const dst_stat = try std.Io.Dir.cwd().statFile(std.Options.debug_io, dst, .{});
     try testing.expectEqual(src_stat.size, dst_stat.size);
     // A copy must not replace a file that is already there.
-    try testing.expectError(error.AlreadyExists, clonefile.cloneFile(std.Options.debug_io, "/bin/echo", dst));
+    try testing.expectError(error.AlreadyExists, clonefile.cloneFile(std.Options.debug_io, "/bin/echo", dst, null));
 }
 
 // The copy step runs in-process after the uninstall of an upgrade, so it
@@ -466,6 +466,52 @@ test "copyFileExclusive stops between chunks and removes the partial file" {
     stop_after_polls = 2;
     try testing.expectError(error.Stopped, clonefile.copyFileExclusive(std.Options.debug_io, src, dst, stopAfterPolls));
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.Options.debug_io, dst, .{}));
+}
+
+test "copyFileExclusive copies an empty source to an empty file" {
+    // A zero-byte image must not skip the exclusive create or fail on no chunk.
+    var root: []const u8 = undefined;
+    var src_buf: [512]u8 = @splat(0);
+    var dst_buf: [512]u8 = @splat(0);
+    try copyFixture("copy_empty", 0, &root, &src_buf, &dst_buf);
+    defer testing.allocator.free(root);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, root) catch {};
+    const src = std.mem.sliceTo(&src_buf, 0);
+    const dst = std.mem.sliceTo(&dst_buf, 0);
+
+    try clonefile.copyFileExclusive(std.Options.debug_io, src, dst, null);
+
+    const stat = try std.Io.Dir.cwd().statFile(std.Options.debug_io, dst, .{});
+    try testing.expectEqual(@as(u64, 0), stat.size);
+}
+
+test "copyFileExclusive reports a full volume and removes the partial file" {
+    // A half-written image left behind would fill the disk for good.
+    if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
+    var root: []const u8 = undefined;
+    var src_buf: [512]u8 = @splat(0);
+    var dst_buf: [512]u8 = @splat(0);
+    try copyFixture("copy_full", 8 << 20, &root, &src_buf, &dst_buf);
+    defer testing.allocator.free(root);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, root) catch {};
+    const src = std.mem.sliceTo(&src_buf, 0);
+
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const volume = try a.print("{s}/volume", .{root});
+    const image = try a.print("{s}/small.dmg", .{root});
+    const dst = try a.print("{s}/dst.bin", .{volume});
+    try test_io.cwd().createDirPath(io, volume);
+    try malt.child.runOrFail(io, a, &.{ "/usr/bin/hdiutil", "create", "-quiet", "-size", "4m", "-fs", "HFS+", "-volname", "smallcopy", image });
+    try malt.child.runOrFail(io, a, &.{ "/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", volume, image });
+    defer _ = malt.child.run(io, a, &.{ "/usr/bin/hdiutil", "detach", volume, "-quiet", "-force" }) catch {};
+
+    try testing.expectError(error.NoSpace, clonefile.copyFileExclusive(io, src, dst, null));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, dst, .{}));
 }
 
 test "copyFileExclusive reports a missing source and makes no destination" {

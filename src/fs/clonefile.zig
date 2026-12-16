@@ -43,13 +43,9 @@ pub fn cloneTree(io: std.Io, allocator: std.mem.Allocator, src_path: []const u8,
 }
 
 /// Clone one regular file. The cache and the prefix can sit on different
-/// volumes, so a cross-device or non-COW target gets a plain copy.
-pub fn cloneFile(io: std.Io, src_path: []const u8, dst_path: []const u8) CloneError!void {
-    return cloneFileUntil(io, src_path, dst_path, null);
-}
-
-/// `cloneFile` whose copy fallback polls `stop` between chunks.
-pub fn cloneFileUntil(io: std.Io, src_path: []const u8, dst_path: []const u8, stop: ?StopFn) CloneError!void {
+/// volumes, so a cross-device or non-COW target gets a plain copy, which
+/// polls `stop` between chunks.
+pub fn cloneFile(io: std.Io, src_path: []const u8, dst_path: []const u8, stop: ?StopFn) CloneError!void {
     const src_z = std.posix.toPosixPath(src_path) catch return error.IoError;
     const dst_z = std.posix.toPosixPath(dst_path) catch return error.IoError;
     if (c.clonefile(&src_z, &dst_z, 0) == 0) return;
@@ -114,22 +110,11 @@ pub fn copyFileExclusive(io: std.Io, src_path: []const u8, dst_path: []const u8,
         if ((src.readPositionalAll(io, buf[0..n], offset) catch return error.IoError) != n) return error.IoError;
         dst.writePositionalAll(io, buf[0..n], offset) catch |err| return switch (err) {
             error.NoSpaceLeft, error.DiskQuota => error.NoSpace,
-            else => copyFailure(io, src_path, dst_path),
+            else => error.IoError,
         };
         offset += n;
     }
     whole = true;
-}
-
-/// The stdlib copy reports a full disk as `error.Unexpected` on Darwin, so
-/// the free space decides whether a failed copy ran out of room.
-fn copyFailure(io: std.Io, src_path: []const u8, dst_path: []const u8) CloneError {
-    const dir = std.fs.path.dirname(dst_path) orelse return error.IoError;
-    const free = freeBytes(dir) orelse return error.IoError;
-    const file = std.Io.Dir.openFileAbsolute(io, src_path, .{}) catch return error.IoError;
-    defer file.close(io);
-    const size = (file.stat(io) catch return error.IoError).size;
-    return if (free < size) error.NoSpace else error.IoError;
 }
 
 /// The bytes a normal user can still write on the volume at `path`; null when
