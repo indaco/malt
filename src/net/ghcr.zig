@@ -294,6 +294,7 @@ pub const GhcrClient = struct {
                 error.ResponseTooLarge,
                 error.ReadFailed,
                 error.HeadTimeout,
+                error.BodyTimeout,
                 error.Canceled,
                 => return GhcrError.DownloadFailed,
                 error.WatchdogSpawnFailed => return GhcrError.DownloadLocalResourceExhausted,

@@ -437,3 +437,128 @@ test "getToWriter stops re-dialling when a cancel lands on the retry backoff" {
     // The retry never happened: the cancel ended the wait instead of it.
     try std.testing.expectEqual(@as(usize, 1), stub.get_count);
 }
+
+// Sends the head, waits, then sends the body. `std.http.Server` flushes both
+// together, so it cannot leave the body on the wire.
+const LateStub = struct {
+    io: std.Io,
+    listener: *net.Server,
+    status_line: []const u8,
+    body: []const u8,
+};
+
+fn serveLate(s: *LateStub) void {
+    const stream = s.listener.accept(s.io) catch return;
+    defer stream.close(s.io);
+    var rbuf: [4 * 1024]u8 = undefined;
+    var wbuf: [4 * 1024]u8 = undefined;
+    var reader = stream.reader(s.io, &rbuf);
+    var writer = stream.writer(s.io, &wbuf);
+    var srv = std.http.Server.init(&reader.interface, &writer.interface);
+    _ = srv.receiveHead() catch return;
+    const w = &writer.interface;
+    w.print("HTTP/1.1 {s}\r\ncontent-length: {d}\r\n\r\n", .{ s.status_line, s.body.len }) catch return;
+    w.flush() catch return;
+    std.Io.sleep(s.io, std.Io.Duration.fromNanoseconds(50 * std.time.ns_per_ms), .awake) catch {};
+    w.writeAll(s.body) catch return;
+    w.flush() catch return;
+    // Keep the socket open until the client has read the body.
+    _ = reader.interface.peekByte() catch {};
+}
+
+fn lateBody(len: usize) ![]u8 {
+    const buf = try std.testing.allocator.alloc(u8, len);
+    for (buf, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+    return buf;
+}
+
+// One late-body GET into `sink` under `cap`; returns the client result.
+fn lateGetToWriter(status_line: []const u8, body: []const u8, cap: usize, sink: *std.Io.Writer) anyerror!u16 {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var addr = try net.IpAddress.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    var stub = LateStub{ .io = io, .listener = &listener, .status_line = status_line, .body = body };
+    const server_thread = try std.Thread.spawn(.{}, serveLate, .{&stub});
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/blobs/sha256:abc", .{port});
+
+    var inner: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    var http = client.HttpClient.initWith(&inner, io, std.process.Environ.empty, std.testing.allocator);
+    http.blob_cap = cap;
+
+    const status = http.getToWriter(url, &.{}, sink, null);
+    http.deinit();
+    // Frees the peer when the client never connected, so `join` cannot hang.
+    if (listener.socket.address.connect(io, .{ .mode = .stream })) |knock| knock.close(io) else |_| {}
+    server_thread.join();
+    return status;
+}
+
+test "getToWriter delivers a body that arrives after the head intact" {
+    const body = try lateBody(200_000);
+    defer std.testing.allocator.free(body);
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink.deinit();
+
+    const status = try lateGetToWriter("200 OK", body, 1 << 20, &sink.writer);
+
+    try std.testing.expectEqual(@as(u16, 200), status);
+    try std.testing.expectEqualSlices(u8, body, sink.writer.buffered());
+}
+
+test "getToWriter accepts a late body that ends exactly at the blob cap" {
+    const body = try lateBody(50_000);
+    defer std.testing.allocator.free(body);
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink.deinit();
+
+    const status = try lateGetToWriter("200 OK", body, body.len, &sink.writer);
+
+    try std.testing.expectEqual(@as(u16, 200), status);
+    try std.testing.expectEqualSlices(u8, body, sink.writer.buffered());
+}
+
+test "getToWriter refuses a late body one byte over the cap and keeps the sink within it" {
+    const body = try lateBody(50_000);
+    defer std.testing.allocator.free(body);
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink.deinit();
+
+    const status = lateGetToWriter("200 OK", body, body.len - 1, &sink.writer);
+
+    try std.testing.expectError(error.ResponseTooLarge, status);
+    try std.testing.expect(sink.writer.buffered().len <= body.len - 1);
+}
+
+test "getToWriter drains a late non-200 body, returns the status and leaves the sink empty" {
+    const body = try lateBody(100);
+    defer std.testing.allocator.free(body);
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink.deinit();
+
+    const status = try lateGetToWriter("404 Not Found", body, 1 << 20, &sink.writer);
+
+    try std.testing.expectEqual(@as(u16, 404), status);
+    try std.testing.expectEqual(@as(usize, 0), sink.writer.buffered().len);
+}
+
+fn failingDrain(_: *std.Io.Writer, _: []const []const u8, _: usize) std.Io.Writer.Error!usize {
+    return error.WriteFailed;
+}
+
+test "getToWriter reports ReadFailed, not ResponseTooLarge, when the sink refuses a late body" {
+    const body = try lateBody(1000);
+    defer std.testing.allocator.free(body);
+    var sink: std.Io.Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = failingDrain } };
+
+    const status = lateGetToWriter("200 OK", body, 1 << 20, &sink);
+
+    try std.testing.expectError(error.ReadFailed, status);
+}
