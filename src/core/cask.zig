@@ -2446,6 +2446,8 @@ pub const CaskInstaller = struct {
     /// delete, so a second try follows a chmod. `-P` keeps chmod on links, and
     /// its output is captured, so a file it cannot change is not reported.
     fn removeApp(self: *CaskInstaller, path: []const u8) void {
+        // A path that ends in `.` names the directory, not one app.
+        if (std.mem.eql(u8, std.Io.Dir.path.basename(path), ".")) return;
         const cwd = std.Io.Dir.cwd();
         cwd.deleteTree(self.io, path) catch {};
         if (goneOrEmptyDirExact(self.io, path)) return;
@@ -5299,6 +5301,24 @@ const PlaceRig = struct {
         _ = try installer.promoteBundle(r.path("/stage"), "Real.app", r.path("/apps"), &cask, null);
     }
 
+    fn remove(r: *PlaceRig, target: []const u8) void {
+        var installer: CaskInstaller = .{
+            .allocator = r.arena.allocator(),
+            .io = r.threaded.io(),
+            .environ = .empty,
+            .prefix = r.arena.allocator().printSentinel("{s}/prefix", .{r.base}, 0) catch @panic("OOM"),
+            .cache_dir = unused_cache_dir,
+            .db = undefined,
+            .progress = null,
+        };
+        installer.removeApp(target);
+    }
+
+    fn mode(r: *PlaceRig, target: []const u8) ![]const u8 {
+        const report = try child_mod.run(r.threaded.io(), r.arena.allocator(), &.{ "/usr/bin/stat", "-f", "%Lp", target });
+        return std.mem.trim(u8, report.stdout, " \n");
+    }
+
     fn exists(r: *PlaceRig, p: []const u8) bool {
         return if (std.Io.Dir.accessAbsolute(r.threaded.io(), p, .{})) |_| true else |_| false;
     }
@@ -5416,6 +5436,55 @@ test "a failed copy deletes nothing more when part of the old app could not be d
     try std.testing.expect(r.exists(pinned));
     // What the copy wrote before it failed stays, as it did before any cleanup.
     for (0..12) |i| try std.testing.expect(r.exists(try a.print("{s}/apps/Real.app/d{d}/x", .{ r.base, i })));
+}
+
+test "a failed copy of a new app that holds a read-only directory leaves nothing at the app path" {
+    const r = try PlaceRig.init("fail_new_ro");
+    defer r.deinit();
+    const io = r.threaded.io();
+    try std.Io.Dir.cwd().createDirPath(io, r.path("/stage/Real.app/ro"));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = r.path("/stage/Real.app/ro/f"), .data = "new" });
+    try child_mod.runOrFail(io, r.arena.allocator(), &.{ system_tools.chmod, "555", r.path("/stage/Real.app/ro") });
+    try lockStageFile(r);
+
+    try std.testing.expectError(error.InstallFailed, r.place());
+    // The partial copy keeps a read-only directory, which a plain delete cannot empty.
+    try std.testing.expect(goneOrEmptyDir(io, r.path("/apps/Real.app")));
+}
+
+test "removeApp leaves the app directory when the path ends in a dot" {
+    const r = try PlaceRig.init("dot");
+    defer r.deinit();
+    const io = r.threaded.io();
+    try std.Io.Dir.cwd().createDirPath(io, r.path("/apps/Other.app"));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = r.path("/apps/Other.app/f"), .data = "keep" });
+    r.remove(r.path("/apps/."));
+    r.remove(r.path("/apps/Other.app/."));
+    try std.testing.expect(r.exists(r.path("/apps/Other.app/f")));
+    r.remove(r.path("/apps/Other.app"));
+    try std.testing.expect(!r.exists(r.path("/apps/Other.app")));
+}
+
+test "removeApp changes no mode outside the bundle through a link inside it" {
+    const r = try PlaceRig.init("chmod_links");
+    defer r.deinit();
+    const io = r.threaded.io();
+    const a = r.arena.allocator();
+    try std.Io.Dir.cwd().createDirPath(io, r.path("/outside/dir"));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = r.path("/outside/file"), .data = "x" });
+    try child_mod.runOrFail(io, a, &.{ system_tools.chmod, "444", r.path("/outside/file") });
+    try child_mod.runOrFail(io, a, &.{ system_tools.chmod, "500", r.path("/outside/dir") });
+    // The read-only directory keeps its links, so the first delete stops and the chmod runs.
+    try std.Io.Dir.cwd().createDirPath(io, r.path("/apps/Real.app/ro"));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = r.path("/apps/Real.app/ro/f"), .data = "x" });
+    try std.Io.Dir.symLinkAbsolute(io, r.path("/outside/file"), r.path("/apps/Real.app/ro/link_file"), .{});
+    try std.Io.Dir.symLinkAbsolute(io, r.path("/outside/dir"), r.path("/apps/Real.app/ro/link_dir"), .{});
+    try child_mod.runOrFail(io, a, &.{ system_tools.chmod, "555", r.path("/apps/Real.app/ro") });
+
+    r.remove(r.path("/apps/Real.app"));
+    try std.testing.expect(!r.exists(r.path("/apps/Real.app")));
+    try std.testing.expectEqualStrings("444", try r.mode(r.path("/outside/file")));
+    try std.testing.expectEqualStrings("500", try r.mode(r.path("/outside/dir")));
 }
 
 test "goneOrEmptyDir: missing and empty read as gone, a file or a filled directory does not" {
