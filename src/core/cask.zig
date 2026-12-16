@@ -1553,9 +1553,11 @@ pub const CaskInstaller = struct {
         if (self.copyShortfall(incoming)) |space| return .{ .installed = false, .space = space };
         var row = (lookupCaskVersion(self.allocator, self.db, token, installed_version) catch return null) orelse return null;
         defer row.deinit(self.allocator);
-        // The put-back opens the computed path, not the row's: a moved cache leaves the row stale.
-        const cached = self.versionCachePath(token, row.version, artifactExtension(artifactTypeFromTag(row.artifact_type))) catch return null;
-        defer self.allocator.free(cached);
+        // The put-back opens the computed path, so size it. After a cache move
+        // only the row may still name the image.
+        const computed = self.versionCachePath(token, row.version, artifactExtension(artifactTypeFromTag(row.artifact_type))) catch return null;
+        defer self.allocator.free(computed);
+        const cached = if (pathExists(self.io, computed)) computed else row.cache_path orelse return null;
         const space = self.copyShortfall(cached) orelse return null;
         return .{ .installed = true, .space = space };
     }
@@ -2100,6 +2102,11 @@ pub const CaskInstaller = struct {
     /// `verified` marks a cache hit whose hash was already checked here, so
     /// `downloadOnly` does not hash the same payload a second time.
     const CachedArtifact = struct { path: []const u8, verified: bool };
+
+    fn pathExists(io: std.Io, path: []const u8) bool {
+        std.Io.Dir.accessAbsolute(io, path, .{}) catch return false;
+        return true;
+    }
 
     /// Names a version's cached artefact the way `downloadToCache` does, so the
     /// put-back size check opens the file the put-back opens.

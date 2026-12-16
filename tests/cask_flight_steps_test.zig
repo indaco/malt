@@ -2237,6 +2237,40 @@ test "an upgrade sizes the image the put-back opens, not a stale path in its his
     try expectVersion(io, &fx, "box", fx.p("Applications/Box.app/Contents/MacOS/box"), "1.0");
 }
 
+test "an upgrade sizes the image the put-back opens, and falls back to its history row when the cache moved" {
+    // After MALT_CACHE changes the image may sit only at the row path;
+    // a missing computed path must not read as "fits".
+    if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
+    var fx = try Fixture.init("upgrade_row_path_only");
+    defer fx.deinit();
+    try enterPrefix(&fx);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    try mountSmallTmp(io, &fx);
+    defer unmountSmallTmp(io, &fx);
+    const plain = try fx.arena.allocator().alloc(u8, 64 << 10);
+    @memset(plain, 0);
+    try seedBoxToDmg(io, &fx, plain);
+    try seedDmgHistory(io, &fx, "box", "1.0", try oversizedLicensedDmg(fx.arena.allocator(), 8 << 20));
+    const old_image = fx.p("old-cache/Cask/box-1.0.dmg");
+    try putFile(io, old_image, try oversizedLicensedDmg(fx.arena.allocator(), 8 << 20));
+    try std.Io.Dir.cwd().deleteFile(io, fx.p("cache/Cask/box-1.0.dmg"));
+    {
+        var db = try sqlite.Database.open(fx.p("db/malt.db"));
+        defer db.close();
+        try db.exec(try fx.arena.allocator().printSentinel("UPDATE cask_versions SET cache_path='{s}' WHERE token='box' AND version='1.0';", .{old_image}, 0));
+    }
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = fx.environ, .offline = true };
+    try testing.expectError(error.Aborted, captureUpgrade(&ctx, "box", &captured));
+    try testing.expect(std.mem.find(u8, captured.items, no_room_text ++ "box: a failed upgrade could not put back 1.0") != null);
+    try expectVersion(io, &fx, "box", fx.p("Applications/Box.app/Contents/MacOS/box"), "1.0");
+}
+
 test "the stale-copy sweep frees its room before the space check measures it" {
     // A killed run's copy can be what fills the disk; measuring first would refuse a fitting image.
     if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
