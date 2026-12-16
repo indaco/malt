@@ -560,11 +560,23 @@ pub fn restoreStillNeeded(io: std.Io, allocator: std.mem.Allocator, db: *sqlite.
 /// back to it needs the same consent as installing it. An API cask never
 /// needed it, and the put-back of a failed upgrade does not come through here.
 fn requireUnpinnedConsent(allocator: std.mem.Allocator, db: *sqlite.Database, token: []const u8, version: []const u8, allowed: bool) error{Aborted}!void {
-    const row = (cask_mod.lookupInstalledChecked(db, token) catch return) orelse return;
+    // A read error must not open the gate.
+    const row = (cask_mod.lookupInstalledChecked(db, token) catch |e| {
+        output.err("cannot read {s}: {s}", .{ token, cask_mod.lookupDetail(e, db) });
+        return error.Aborted;
+    }) orelse return;
     if (row.tap() == null) return;
-    var hist = (cask_mod.lookupCaskVersion(allocator, db, token, version) catch null) orelse return;
+    var hist = (cask_mod.lookupCaskVersion(allocator, db, token, version) catch {
+        output.err("cannot read the history of {s}: {s}", .{ token, db.errMsg() });
+        return error.Aborted;
+    }) orelse return;
     defer hist.deinit(allocator);
     if (cask_mod.artifactIntegrity(hist.sha256) != .transport_only) return;
+    // Root would run an installer that only TLS protects; install refuses it too.
+    if (cask_mod.artifactTypeFromTag(hist.artifact_type) == .pkg) {
+        output.err("{s} {s} is a pkg with no sha256; malt does not run it as root", .{ token, version });
+        return error.Aborted;
+    }
     if (!allowed) {
         output.err("{s} {s} declares sha256 :no_check; pass --allow-unpinned to roll it back unverified", .{ token, version });
         return error.Aborted;

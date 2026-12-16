@@ -2091,6 +2091,105 @@ test "the put-back of a failed upgrade restores an unpinned tap cask with no fla
     try testing.expect(std.mem.find(u8, err_buf.items, "--allow-unpinned") == null);
 }
 
+test "a failed put-back of an unpinned tap cask prints a command rollback accepts" {
+    if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
+    const rig = try TapUpgradeRig.init("tap_putback_hint", plain_dmg_rb, "Plain.app");
+    defer rig.deinit();
+    const fx = &rig.fx;
+    const io = rig.io();
+    try enterPrefix(fx);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    const zip = try test_io.readFileAbsoluteAlloc(io, testing.allocator, fx.p("cache/Cask/plain-2.0.zip"), 1 << 20);
+    defer testing.allocator.free(zip);
+    try putFile(io, fx.p("cache/Cask/plain-2.0.dmg"), zip);
+    try seedBrokenDmgHistory(io, fx, "plain", "1.0");
+    // 1.0 has no digest, and an http origin is refused fast, so the put-back fails with no network.
+    {
+        var db = try sqlite.Database.open(fx.p("db/malt.db"));
+        defer db.close();
+        try db.exec("UPDATE cask_versions SET sha256 = 'no_check', url = 'http://127.0.0.1:9/plain-1.0.dmg' WHERE token = 'plain';");
+    }
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = rig.environ, .offline = false };
+    try testing.expectError(error.Aborted, captureUpgrade(&ctx, "plain", &captured));
+    // Without the flag, rollback refuses the very command that is printed.
+    try testing.expect(std.mem.find(u8, captured.items, "run `mt rollback --cask plain --to '1.0' --allow-unpinned`") != null);
+}
+
+fn mountSmallVolume(io: std.Io, fx: *Fixture, sub: []const u8) !void {
+    const a = fx.arena.allocator();
+    const at = fx.p(sub);
+    try test_io.cwd().createDirPath(io, at);
+    const image = try a.print("{s}/{s}.small.dmg", .{ fx.base, sub });
+    try malt.child.runOrFail(io, a, &.{ "/usr/bin/hdiutil", "create", "-quiet", "-size", "4m", "-fs", "HFS+", "-volname", "smallapps", image });
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        const report = try malt.child.run(io, a, &.{ "/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", at, image });
+        if (report.code == 0) return;
+        _ = malt.child.run(io, a, &.{ "/usr/bin/hdiutil", "detach", at, "-quiet", "-force" }) catch {};
+        if (attempt == 4) return error.SmallVolumeAttachFailed;
+        try io.sleep(.fromMilliseconds(@as(i64, 250) << @intCast(attempt)), .awake);
+    }
+}
+
+test "a restore of a tarball cask that fails halfway leaves no app for the next run to call installed" {
+    if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
+    var fx = try Fixture.init("rollback_tarball_partial");
+    defer fx.deinit();
+    _ = test_io.c.setenv("MALT_PREFIX", fx.base.ptr, 1);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    const environ = try lostPlainEnviron(&fx);
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = fx.arena.allocator();
+    try mountSmallVolume(io, &fx, "Applications");
+    defer _ = malt.child.run(io, a, &.{ "/usr/bin/hdiutil", "detach", fx.p("Applications"), "-quiet", "-force" }) catch {};
+
+    // An 8 MB app cannot be copied onto the 4 MB apps volume.
+    const stage = try a.print("{s}/stage/Plain.app/Contents/MacOS", .{fx.base});
+    try test_io.cwd().createDirPath(io, stage);
+    const big = try a.alloc(u8, 8 << 20);
+    @memset(big, 0);
+    try putFile(io, try a.print("{s}/bin", .{stage}), big);
+    try test_io.cwd().createDirPath(io, fx.p("cache/Cask"));
+    try test_io.cwd().createDirPath(io, fx.p("tmp"));
+    const tgz = fx.p("cache/Cask/plain-1.0.tar.gz");
+    try malt.child.runOrFail(io, a, &.{ "/usr/bin/tar", "-czf", tgz, "-C", try a.print("{s}/stage", .{fx.base}), "Plain.app" });
+    const bytes = try test_io.readFileAbsoluteAlloc(io, testing.allocator, tgz, 1 << 20);
+    defer testing.allocator.free(bytes);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    const sha = std.fmt.bytesToHex(digest, .lower);
+    const app = try a.print("{s}/Applications/Plain.app", .{fx.base});
+    {
+        try test_io.cwd().createDirPath(io, fx.p("db"));
+        var db = try sqlite.Database.open(fx.p("db/malt.db"));
+        defer db.close();
+        try schema.initSchema(&db);
+        var c1 = try cask.parseCaskWithMajor(testing.allocator, try a.print(
+            \\{{"token":"plain","name":["Plain"],"version":"1.0","url":"https://example.invalid/plain-1.0.tar.gz","sha256":"{s}","artifacts":[{{"app":["Plain.app"]}}]}}
+        , .{sha}), null);
+        defer c1.deinit();
+        try cask.recordInstall(&db, &c1, app, null);
+        try cask.recordCaskVersion(&db, "plain", "1.0", c1.url, c1.sha256, "tar_gz", tgz);
+    }
+
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = environ, .offline = true };
+    var err_buf: std.ArrayList(u8) = .empty;
+    defer err_buf.deinit(testing.allocator);
+    malt.output.beginStderrCapture(testing.allocator, &err_buf);
+    defer malt.output.endStderrCapture();
+
+    try testing.expectError(error.Aborted, malt.cli_rollback.execute(&ctx, testing.allocator, &.{ "plain", "--to", "1.0" }));
+    try testing.expect(!exists(io, app));
+    // A truncated bundle at the recorded path would make this run answer "already at".
+    try testing.expectError(error.Aborted, malt.cli_rollback.execute(&ctx, testing.allocator, &.{ "plain", "--to", "1.0" }));
+    try testing.expect(std.mem.find(u8, err_buf.items, "already at") == null);
+}
+
 /// Seeds box 1.0 (a zip in history) as installed and serves 2.0 as a
 /// cached file that is not a disk image, so the 2.0 attach fails at once.
 fn seedBoxToBrokenDmg(io: std.Io, fx: *Fixture) !void {
@@ -2246,7 +2345,7 @@ test "a Ctrl-C upgrade does not stop the attach that puts a disk image back" {
     // hdiutil's refusal, not the Ctrl-C, is the cause the user sees.
     try testing.expect(std.mem.find(u8, captured.items, "box 1.0 could not be reinstalled (InstallFailed)") != null);
     // A bare name would pick a formula of the same name.
-    try testing.expect(std.mem.find(u8, captured.items, "run `mt rollback --cask box --to 1.0`") != null);
+    try testing.expect(std.mem.find(u8, captured.items, "run `mt rollback --cask box --to '1.0'`") != null);
 }
 
 test "a Ctrl-C during an upgrade --dry-run of all packages writes no outdated snapshot" {
@@ -2576,7 +2675,7 @@ test "a Ctrl-C tap cask upgrade does not stop the attach that puts a disk image 
         return e;
     };
     try testing.expect(std.mem.find(u8, captured.items, "plain 1.0 could not be reinstalled (InstallFailed)") != null);
-    try testing.expect(std.mem.find(u8, captured.items, "run `mt rollback --cask plain --to 1.0`") != null);
+    try testing.expect(std.mem.find(u8, captured.items, "run `mt rollback --cask plain --to '1.0'`") != null);
 }
 
 test "a Ctrl-C while an upgrade walks a suffix-less URL is not a failure" {

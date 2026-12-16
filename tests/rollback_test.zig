@@ -649,6 +649,72 @@ fn execSql(prefix: [:0]const u8, sql: [:0]const u8) !void {
     try db.exec(sql);
 }
 
+test "rollback refuses a restore when an upgrade moved the row while it waited for the lock" {
+    var pbuf: [64]u8 = undefined;
+    const prefix = rbPrefix(&pbuf, "cask_lock_race");
+    try makeSandbox(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    try seedCaskPlaced(prefix, "box", "1.0", "/nonexistent/malt-lost/Test.app", "zip");
+
+    setPrefix(prefix);
+    defer unsetPrefix();
+    var err_buf: std.ArrayList(u8) = .empty;
+    defer err_buf.deinit(testing.allocator);
+    output.beginStderrCapture(testing.allocator, &err_buf);
+    defer output.endStderrCapture();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = .empty, .offline = true };
+
+    // Hold the lock as the upgrade does; rollback decides to restore, then waits.
+    var lock_buf: [128]u8 = undefined;
+    const lock_path = try std.mem.print(&lock_buf, "{s}/db/malt.lock", .{prefix});
+    var held = try lock.LockFile.acquire(io, lock_path, 1000);
+    const Runner = struct {
+        fn run(cx: *const malt.app_ctx.AppCtx, out: *?anyerror) void {
+            rollback.execute(cx, testing.allocator, &.{ "box", "--to", "1.0" }) catch |e| {
+                out.* = e;
+                return;
+            };
+            out.* = null;
+        }
+    };
+    var result: ?anyerror = error.StillRunning;
+    const t = try std.Thread.spawn(.{}, Runner.run, .{ &ctx, &result });
+    try io.sleep(.fromMilliseconds(500), .awake);
+    // The upgrade commits 2.0, then lets go.
+    try execSql(prefix, "UPDATE casks SET version = '2.0';");
+    held.release(io);
+    t.join();
+
+    try testing.expectEqual(@as(?anyerror, error.Aborted), result);
+    try testing.expect(std.mem.find(u8, err_buf.items, "changed while waiting for the lock") != null);
+}
+
+test "rollback refuses an unpinned tap pkg even with --allow-unpinned" {
+    var pbuf: [64]u8 = undefined;
+    const prefix = rbPrefix(&pbuf, "cask_unpinned_pkg");
+    try makeSandbox(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    try seedCaskPlaced(prefix, "pk", "1.0", "/nonexistent/malt-lost/pk.pkg", "pkg");
+    try execSql(prefix, "UPDATE casks SET tap = 'u/r'; UPDATE cask_versions SET sha256 = 'no_check';");
+
+    setPrefix(prefix);
+    defer unsetPrefix();
+    var err_buf: std.ArrayList(u8) = .empty;
+    defer err_buf.deinit(testing.allocator);
+    output.beginStderrCapture(testing.allocator, &err_buf);
+    defer output.endStderrCapture();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const ctx: malt.app_ctx.AppCtx = .{ .io = threaded.io(), .environ = .empty, .offline = true };
+
+    // Root would run an installer that only TLS protects, as `mt install` already refuses.
+    try testing.expectError(error.Aborted, rollback.execute(&ctx, testing.allocator, &.{ "pk", "--to", "1.0", "--allow-unpinned" }));
+    try testing.expect(std.mem.find(u8, err_buf.items, "does not run it as root") != null);
+}
+
 test "rollback <cask> --to <current> with the app gone and no history row says so" {
     var pbuf: [64]u8 = undefined;
     const prefix = rbPrefix(&pbuf, "cask_lost_no_history");
