@@ -13,6 +13,12 @@ fail() {
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 bin="${MALT_BIN:-$ROOT/zig-out/bin/malt}"
+# The hermetic CI job runs no build step, and `zig build test-bin` installs
+# no binary.
+if [[ -z "${MALT_BIN:-}" ]]; then
+  (cd "$ROOT" && zig build >/dev/null 2>&1) || fail "could not build malt"
+fi
+[[ -x "$bin" ]] || fail "malt binary not found at $bin - run \"zig build\" first."
 prefix=$(mktemp -d /tmp/mt.XXXXXXXX)
 srv=""
 trap '[[ -z $srv ]] || kill "$srv" 2>/dev/null; rm -rf "$prefix"' EXIT
