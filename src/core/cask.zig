@@ -2101,8 +2101,8 @@ pub const CaskInstaller = struct {
     /// `downloadOnly` does not hash the same payload a second time.
     const CachedArtifact = struct { path: []const u8, verified: bool };
 
-    /// The one place that names a version's cached artefact, so the download
-    /// and the put-back size check agree on it.
+    /// Names a version's cached artefact the way `downloadToCache` does, so the
+    /// put-back size check opens the file the put-back opens.
     fn versionCachePath(self: *CaskInstaller, token: []const u8, version: []const u8, ext: []const u8) ![]u8 {
         return self.allocator.print("{s}/Cask/{s}-{s}{s}", .{ self.cache_dir, token, version, ext });
     }

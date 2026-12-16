@@ -2265,10 +2265,10 @@ test "the stale-copy sweep frees its room before the space check measures it" {
     try testing.expectError(error.FileNotFound, test_io.cwd().statFile(io, fx.p("tmp/cask_convert_stale"), .{}));
 }
 
-/// Installs `image` as box 2.0 over the small tmp volume with Ctrl-C already
-/// pressed, and returns the error. `skipped` says whether the license copy ran to its end.
 const CtrlCOutcome = struct { err: anyerror, skipped: bool };
 
+/// Installs `image` as box 2.0 over the small tmp volume with Ctrl-C already
+/// pressed, and returns the error. `skipped` says whether the license copy ran to its end.
 fn installFailureUnderCtrlC(io: std.Io, fx: *Fixture, image: []const u8, put_back: bool) !CtrlCOutcome {
     const a = fx.arena.allocator();
     try test_io.cwd().createDirPath(io, fx.p("cache/Cask"));
