@@ -1565,7 +1565,7 @@ fn upgradeRoutedTapCask(
         } else |re_err| switch (re_err) {
             error.LinksIncomplete => output.warn("{s} {s} is back in place, but its command-line links could not be created", .{ token, installed_version }),
             else => {
-                output.err("{s} {s} could not be reinstalled ({s}); run `mt rollback --cask {s} --to {f}{s}`", .{ token, installed_version, install_mod.installErrorText(re_err), token, output.shellQuoted(installed_version), rollbackFlags(installer.db, allocator, token, installed_version) });
+                reportPutBackFailed(installer.db, allocator, token, installed_version, install_mod.installErrorText(re_err));
                 return error.Aborted;
             },
         }
@@ -1634,6 +1634,17 @@ fn rollbackRefused(db: *sqlite.Database, allocator: std.mem.Allocator, token: []
     var hist = (cask_mod.lookupCaskVersion(allocator, db, token, version) catch return false) orelse return false;
     defer hist.deinit(allocator);
     return cask_mod.artifactIntegrity(hist.sha256) == .transport_only and cask_mod.artifactTypeFromTag(hist.artifact_type) == .pkg;
+}
+
+/// Say the put-back failed. The command to run is left out when rollback
+/// would refuse it, so no printed command fails the same way.
+fn reportPutBackFailed(db: *sqlite.Database, allocator: std.mem.Allocator, token: []const u8, version: []const u8, reason: []const u8) void {
+    const row_tap = if (cask_mod.lookupInstalledChecked(db, token) catch null) |row| row.tap() else null;
+    if (rollbackRefused(db, allocator, token, version, row_tap)) {
+        output.err("{s} {s} could not be reinstalled ({s})", .{ token, version, reason });
+        return;
+    }
+    output.err("{s} {s} could not be reinstalled ({s}); run `mt rollback --cask {s} --to {f}{s}`", .{ token, version, reason, token, output.shellQuoted(version), rollbackFlags(db, allocator, token, version) });
 }
 
 /// An opted-out recipe pins nothing, whatever digest it still lists.
@@ -2131,7 +2142,7 @@ fn upgradeCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []const 
         } else |re_err| switch (re_err) {
             error.LinksIncomplete => output.warn("{s} {s} is back in place, but its command-line links could not be created", .{ token, old_version }),
             else => {
-                output.err("{s} {s} could not be reinstalled ({s}); run `mt rollback --cask {s} --to {f}{s}`", .{ token, old_version, install_mod.installErrorText(re_err), token, output.shellQuoted(old_version), rollbackFlags(installer.db, allocator, token, old_version) });
+                reportPutBackFailed(installer.db, allocator, token, old_version, install_mod.installErrorText(re_err));
                 return error.Aborted;
             },
         }
@@ -3907,6 +3918,26 @@ test "rollbackFlags names --allow-unpinned only for a tap cask with no digest" {
     try std.testing.expectEqualStrings("", rollbackFlagsFor(&db, a, "unp", "1.0", null));
     const w = downgradeWarning(&buf, "unp", "1.0", "0.9", undo) orelse return error.ExpectedWarning;
     try std.testing.expect(std.mem.find(u8, w, "`mt rollback --cask unp --allow-unpinned`") != null);
+}
+
+test "a failed put-back of an unpinned tap pkg prints no command that rollback would refuse" {
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    try db.exec(
+        \\INSERT INTO casks(token,name,version,url,sha256,tap) VALUES ('pk','pk','1.0','https://e.invalid/a.pkg','no_check','u/r'),('dm','dm','1.0','https://e.invalid/a.dmg','no_check','u/r');
+        \\INSERT INTO cask_versions(token,version,url,sha256,artifact_type) VALUES ('pk','1.0','https://e.invalid/a.pkg','no_check','pkg'),('dm','1.0','https://e.invalid/a.dmg','no_check','dmg');
+    );
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    output.beginStderrCapture(std.testing.allocator, &buf);
+    defer output.endStderrCapture();
+    reportPutBackFailed(&db, std.testing.allocator, "pk", "1.0", "boom");
+    try std.testing.expect(std.mem.find(u8, buf.items, "could not be reinstalled (boom)") != null);
+    try std.testing.expect(std.mem.find(u8, buf.items, "mt rollback") == null);
+    // A dmg from the same tap is still rolled back with the flag.
+    reportPutBackFailed(&db, std.testing.allocator, "dm", "1.0", "boom");
+    try std.testing.expect(std.mem.find(u8, buf.items, "mt rollback --cask dm --to '1.0' --allow-unpinned") != null);
 }
 
 test "a backward move of an unpinned pkg that lands in a tap offers no undo command" {
