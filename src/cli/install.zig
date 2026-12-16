@@ -356,7 +356,8 @@ fn openExistingDb(ctx: *const AppCtx, prefix: []const u8) ?sqlite.Database {
 
 /// Presence probe for a `--cask` name. The `casks` row is the marker rather
 /// than `Caskroom/<token>`: `recordCaskroom` is best-effort, so the
-/// directory can be absent under a genuinely installed cask.
+/// directory can be absent under a genuinely installed cask. Rollback still
+/// relies on it for a pkg.
 fn caskPresent(ctx: *const AppCtx, prefix: []const u8, token: []const u8) bool {
     var db = openExistingDb(ctx, prefix) orelse return false;
     defer db.close();
