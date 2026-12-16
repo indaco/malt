@@ -2895,6 +2895,18 @@ test "reportCaskInstallFailure says a Ctrl-C stopped the install, not that it fa
     try std.testing.expectEqualStrings("Interrupted.", cap.lines.items[0]);
 }
 
+test "reportCaskInstallFailure says a full disk is a full disk, not an error name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c = try cask_mod.parseCask(arena.allocator(), gogs_wrapper_json);
+    defer c.deinit();
+    var cap: FailureCapture = .{};
+    defer cap.deinit();
+    reportCaskInstallFailure(std.testing.allocator, &c, error.NoSpace, cap.sink());
+    try std.testing.expectEqual(@as(usize, 1), cap.lines.items.len);
+    try std.testing.expectEqualStrings("Not enough disk space to install cask gogs", cap.lines.items[0]);
+}
+
 const WarnCapture = struct {
     lines: std.ArrayList([]u8) = .empty,
 

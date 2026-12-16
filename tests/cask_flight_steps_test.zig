@@ -2047,7 +2047,17 @@ fn mountSmallTmp(io: std.Io, fx: *Fixture) !void {
     try test_io.cwd().createDirPath(io, fx.p("tmp"));
     const image = fx.p("small.dmg");
     try malt.child.runOrFail(io, a, &.{ "/usr/bin/hdiutil", "create", "-quiet", "-size", "4m", "-fs", "HFS+", "-volname", "smalltmp", image });
-    try malt.child.runOrFail(io, a, &.{ "/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", fx.p("tmp"), image });
+    // hdiutil can fail with "Resource temporarily unavailable" while a
+    // parallel test run holds the disk image service: retry before failing.
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        const report = try malt.child.run(io, a, &.{ "/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", fx.p("tmp"), image });
+        if (report.code == 0) return;
+        // A failed attach can still leave the volume mounted.
+        unmountSmallTmp(io, fx);
+        if (attempt == 4) return error.SmallTmpAttachFailed;
+        try io.sleep(.fromMilliseconds(@as(i64, 250) << @intCast(attempt)), .awake);
+    }
 }
 
 fn unmountSmallTmp(io: std.Io, fx: *Fixture) void {

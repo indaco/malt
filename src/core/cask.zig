@@ -5009,9 +5009,14 @@ test "shortfallIfCopied sizes a licensed image against the free space, and spare
     const base = try a.printSentinel("/tmp/malt_cask_short_{d}_{d}", .{ std.c.getpid(), dmg_test_seq.fetchAdd(1, .monotonic) }, 0);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     var installer = try tempTreeInstaller(io, a, base);
+    // A copy a killed run left holds disk that the free-space check would count as used.
+    const stale = try a.print("{s}/tmp/cask_convert_stale", .{installer.prefix});
+    try std.Io.Dir.cwd().createDirPath(io, stale);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try a.print("{s}/image.dmg", .{stale}), .data = "x" });
     const short = installer.shortfallIfCopied(path, "/tmp", true) orelse return error.TestExpectedShortfall;
     try std.testing.expect(short.needed > hole);
     try std.testing.expect(short.free < short.needed);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, stale, .{}));
     // A clone takes no new space, so it needs no check.
     try std.testing.expect(installer.shortfallIfCopied(path, "/tmp", false) == null);
 
