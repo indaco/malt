@@ -516,6 +516,7 @@ fn dispatchCask(
     // See the keg path: the downgraded cask is not in the snapshot to prune.
     reconcileOutdatedSnapshot(ctx.io, allocator, db, .casks, token, target_pkg_version);
     output.info("{s} rolled back to {s}", .{ token, target_pkg_version });
+    install_mod.warnSkippedLicense(&installer, token, install_sink_mod.terminal);
 }
 
 /// Read the currently-installed cask version for `token` so the rollback

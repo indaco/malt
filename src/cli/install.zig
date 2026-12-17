@@ -1812,13 +1812,18 @@ pub fn reportCaskInstallFailure(allocator: std.mem.Allocator, c: *const cask_mod
             warnSkippedWrappers(allocator, c, sink);
         },
         error.UserInterrupted => sink.warn("Interrupted.", .{}),
+        error.NoSpace => sink.err("Not enough disk space to install cask {s}", .{c.token}),
         else => sink.err("Failed to install cask {s}: {s}", .{ c.token, @errorName(e) }),
     }
 }
 
 /// The reason an install error shows to the user; upgrade and rollback have no cask to name.
 pub fn installErrorText(e: anyerror) []const u8 {
-    return if (e == error.NothingToPlace) "nothing malt can install" else @errorName(e);
+    return switch (e) {
+        error.NothingToPlace => "nothing malt can install",
+        error.NoSpace => "not enough disk space",
+        else => @errorName(e),
+    };
 }
 
 pub fn printExpandedCaveats(name: []const u8, expanded: []const u8, sink: OutputSink) void {
@@ -2860,6 +2865,8 @@ test "reportCaskInstallFailure gives one line when an empty install has no wrapp
 test "installErrorText explains an empty install and keeps other names" {
     try std.testing.expectEqualStrings("nothing malt can install", installErrorText(error.NothingToPlace));
     try std.testing.expectEqualStrings("InstallFailed", installErrorText(error.InstallFailed));
+    // A full disk must not read as a bare error name in an upgrade or a put-back.
+    try std.testing.expectEqualStrings("not enough disk space", installErrorText(error.NoSpace));
 }
 
 test "reportCaskInstallFailure keeps the error name for other failures and skips the wrapper warning" {
@@ -2886,6 +2893,18 @@ test "reportCaskInstallFailure says a Ctrl-C stopped the install, not that it fa
     // Same words as a Ctrl-C during the download URL walk.
     try std.testing.expectEqual(@as(usize, 1), cap.lines.items.len);
     try std.testing.expectEqualStrings("Interrupted.", cap.lines.items[0]);
+}
+
+test "reportCaskInstallFailure says a full disk is a full disk, not an error name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c = try cask_mod.parseCask(arena.allocator(), gogs_wrapper_json);
+    defer c.deinit();
+    var cap: FailureCapture = .{};
+    defer cap.deinit();
+    reportCaskInstallFailure(std.testing.allocator, &c, error.NoSpace, cap.sink());
+    try std.testing.expectEqual(@as(usize, 1), cap.lines.items.len);
+    try std.testing.expectEqualStrings("Not enough disk space to install cask gogs", cap.lines.items[0]);
 }
 
 const WarnCapture = struct {
