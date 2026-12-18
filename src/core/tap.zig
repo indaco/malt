@@ -1610,6 +1610,15 @@ pub fn getRawFile(
     forge_kind: forge.Forge,
     rb_url: []const u8,
 ) !client_mod.Response {
+    var response = try requestRawFile(http, environ, forge_kind, rb_url);
+    if (response.status != 404) return response;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const sharded = forge.shardedCaskUrl(&buf, rb_url) orelse return response;
+    response.deinit();
+    return requestRawFile(http, environ, forge_kind, sharded);
+}
+
+fn requestRawFile(http: *client_mod.HttpClient, environ: std.process.Environ, forge_kind: forge.Forge, rb_url: []const u8) !client_mod.Response {
     // Generous fixed cap so realistic long tokens fit; overflow propagates
     // as a loud error rather than a silent anonymous fetch.
     var auth_buf: [8 * 1024]u8 = undefined;
