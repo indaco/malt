@@ -35,6 +35,7 @@ const Fixture = struct {
     expected: usize,
     // Whether the lowercase `/formula/` dir holds the file.
     has_lower: bool = false,
+    saw_shard: bool = false,
 };
 
 // Serves `fx.expected` requests, routing by target: any `/Formula/` or
@@ -55,6 +56,7 @@ fn serveProbes(fx: *Fixture) void {
         var srv = std.http.Server.init(&reader.interface, &writer.interface);
         var req = srv.receiveHead() catch return;
         const target = req.head.target;
+        if (std.mem.endsWith(u8, target, "/Casks/y/yabai.rb")) fx.saw_shard = true;
         const is_lower = std.mem.find(u8, target, "/formula/") != null;
         const is_subdir = std.mem.find(u8, target, "/Formula/") != null or
             std.mem.find(u8, target, "/Casks/") != null or
@@ -81,9 +83,12 @@ test "tap probe selection: Formula/ + Casks/ double-404 falls back to the root-l
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
 
-    var fx = Fixture{ .io = io, .listener = &listener, .root_body = root_body, .expected = 4 };
+    var fx = Fixture{ .io = io, .listener = &listener, .root_body = root_body, .expected = 5 };
     const server_thread = try std.Thread.spawn(.{}, serveProbes, .{&fx});
-    defer server_thread.join();
+    defer {
+        server_thread.join();
+        std.debug.assert(fx.saw_shard);
+    }
 
     var base_buf: [64]u8 = undefined;
     const raw_base = try std.mem.print(&base_buf, "http://127.0.0.1:{d}", .{port});
@@ -100,19 +105,19 @@ test "tap probe selection: Formula/ + Casks/ double-404 falls back to the root-l
     defer formula_resp.deinit();
     try testing.expectEqual(@as(u16, 404), formula_resp.status);
 
-    // Probe 2 — Casks/ : also absent → 404. Pre-fix the resolver gave up here.
+    // Probes 2 and 3 — both flat and sharded Casks/ are absent.
     const cask_url = try forge.rawFileUrl(&url_buf, .github, raw_base, fixture_sha, .cask, "yabai");
     var cask_resp = try tap.getRawFile(&http, .empty, .github, cask_url);
     defer cask_resp.deinit();
     try testing.expectEqual(@as(u16, 404), cask_resp.status);
 
-    // Probe 3 — formula/ : a lowercase dir, absent here → 404.
+    // Probe 4 — formula/ : a lowercase dir, absent here → 404.
     const lower_url = try forge.rawFileUrl(&url_buf, .github, raw_base, fixture_sha, .formula_lower, "yabai");
     var lower_resp = try tap.getRawFile(&http, .empty, .github, lower_url);
     defer lower_resp.deinit();
     try testing.expectEqual(@as(u16, 404), lower_resp.status);
 
-    // Probe 4 — root `<name>.rb` : the added fallback resolves the formula.
+    // Probe 5 — root `<name>.rb` : the added fallback resolves the formula.
     const root_url = try forge.rawFileUrl(&url_buf, .github, raw_base, fixture_sha, .formula_root, "yabai");
     var root_resp = try tap.getRawFile(&http, .empty, .github, root_url);
     defer root_resp.deinit();
@@ -135,10 +140,13 @@ test "tap probe selection: a lowercase formula/ dir resolves before the root lay
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
 
-    // Formula/, Casks/, then formula/ answers: the chain stops at three.
-    var fx = Fixture{ .io = io, .listener = &listener, .root_body = root_body, .expected = 3, .has_lower = true };
+    // Formula/, both Casks/ layouts, then formula/ answers.
+    var fx = Fixture{ .io = io, .listener = &listener, .root_body = root_body, .expected = 4, .has_lower = true };
     const server_thread = try std.Thread.spawn(.{}, serveProbes, .{&fx});
-    defer server_thread.join();
+    defer {
+        server_thread.join();
+        std.debug.assert(fx.saw_shard);
+    }
 
     var base_buf: [64]u8 = undefined;
     const raw_base = try std.mem.print(&base_buf, "http://127.0.0.1:{d}", .{port});
