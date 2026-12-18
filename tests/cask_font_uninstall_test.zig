@@ -170,3 +170,64 @@ test "uninstall survives a missing manifest and still clears the DB row" {
     try installer.uninstall("font-x");
     try testing.expect(!try cask.isInstalled(&db, "font-x"));
 }
+
+test "uninstall removes only a name that sits directly in the fonts directory" {
+    const io = std.Options.debug_io;
+    var fx = try Fixture.init("manifest_scope");
+    defer fx.deinit();
+
+    // The manifest is a file the cask's own steps can write, so a line is
+    // only a request: it counts when it names one entry of the fonts dir.
+    try putFile(io, fx.p("Fonts/A.ttf"), "AAA");
+    try putFile(io, fx.p("Fonts/sub/B.ttf"), "BBB");
+    try putFile(io, fx.p("outside/keep"), "keep");
+    const manifest_path = fx.p("Caskroom/font-x/1.0/" ++ cask_font.MANIFEST_NAME);
+    const body = try testing.allocator.print("{s}\n{s}\n{s}\n{s}/../outside/keep\n", .{ fx.p("Fonts/A.ttf"), fx.p("Fonts/sub/B.ttf"), fx.p("outside/keep"), fx.p("Fonts") });
+    defer testing.allocator.free(body);
+    try cask_font.writeManifest(io, manifest_path, body);
+
+    var c = try cask.parseCask(testing.allocator, font_cask_json);
+    defer c.deinit();
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    try cask.recordInstall(&db, &c, manifest_path, null);
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = testEnviron() });
+    defer threaded.deinit();
+    var installer = newInstaller(&threaded, &db, &fx);
+
+    try installer.uninstall("font-x");
+
+    try testing.expectError(error.FileNotFound, test_io.openFileAbsolute(io, fx.p("Fonts/A.ttf"), .{}));
+    (try test_io.openFileAbsolute(io, fx.p("Fonts/sub/B.ttf"), .{})).close(io);
+    (try test_io.openFileAbsolute(io, fx.p("outside/keep"), .{})).close(io);
+}
+
+test "uninstall removes nothing through a fonts directory that is a link" {
+    const io = std.Options.debug_io;
+    var fx = try Fixture.init("fonts_link");
+    defer fx.deinit();
+
+    // A cask's own steps can make the fonts directory a link; the manifest
+    // then names files in a directory malt never placed them in.
+    try putFile(io, fx.p("outside/A.ttf"), "AAA");
+    try std.Io.Dir.symLinkAbsolute(io, fx.p("outside"), fx.p("Fonts"), .{});
+    const manifest_path = fx.p("Caskroom/font-x/1.0/" ++ cask_font.MANIFEST_NAME);
+    const body = try testing.allocator.print("{s}\n", .{fx.p("Fonts/A.ttf")});
+    defer testing.allocator.free(body);
+    try cask_font.writeManifest(io, manifest_path, body);
+
+    var c = try cask.parseCask(testing.allocator, font_cask_json);
+    defer c.deinit();
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    try cask.recordInstall(&db, &c, manifest_path, null);
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = testEnviron() });
+    defer threaded.deinit();
+    var installer = newInstaller(&threaded, &db, &fx);
+
+    try installer.uninstall("font-x");
+
+    (try test_io.openFileAbsolute(io, fx.p("outside/A.ttf"), .{})).close(io);
+}

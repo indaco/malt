@@ -1709,6 +1709,38 @@ test "swapKeg keeps the links of a keg-only formula the user linked by hand" {
     try testing.expect(std.mem.find(u8, buf[0..n], "/Cellar/foo/1.0/") != null);
 }
 
+test "swapKeg leaves a user's file alone when a parent of its link is a link" {
+    var s = try Scratch.init("rollback_parent_link");
+    defer s.deinit();
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    try db.exec(
+        \\INSERT INTO kegs (id, name, full_name, version, store_sha256, cellar_path)
+        \\VALUES (1, 'foo', 'foo', '2.0', 'sha-cur', '/nonexistent/Cellar/foo/2.0');
+    );
+    try std.Io.Dir.cwd().createDirPath(fs_test_io, s.p("/pfx/share"));
+    try std.Io.Dir.cwd().createDirPath(fs_test_io, s.p("/Cellar/foo/1.0/bin"));
+    try std.Io.Dir.cwd().createDirPath(fs_test_io, s.p("/Cellar/foo/1.0/share/man/man1"));
+    (try std.Io.Dir.createFileAbsolute(fs_test_io, s.p("/Cellar/foo/1.0/bin/foo"), .{})).close(fs_test_io);
+    (try std.Io.Dir.createFileAbsolute(fs_test_io, s.p("/Cellar/foo/1.0/share/man/man1/foo.1"), .{})).close(fs_test_io);
+    try std.Io.Dir.cwd().createDirPath(fs_test_io, s.p("/outside/man1"));
+    try std.Io.Dir.cwd().writeFile(fs_test_io, .{ .sub_path = s.p("/outside/man1/foo.1"), .data = "user data" });
+    try std.Io.Dir.symLinkAbsolute(fs_test_io, s.p("/outside"), s.p("/pfx/share/man"), .{});
+    var linker = linker_mod.Linker.init(fs_test_io, testing.allocator, &db, s.p("/pfx"));
+    const target: Entry = .{ .pkg_version = "1.0", .sha256 = "sha-old", .mtime_ns = 0 };
+
+    try db.beginTransaction();
+    try swapKeg(&db, &linker, 1, "foo", target, s.p("/Cellar/foo/1.0"), false, false);
+    try db.commit();
+
+    var buf: [64]u8 = undefined;
+    const kept = try std.Io.Dir.cwd().readFile(fs_test_io, s.p("/outside/man1/foo.1"), &buf);
+    try testing.expectEqualStrings("user data", kept);
+    var lbuf: [512]u8 = undefined;
+    _ = try std.Io.Dir.readLinkAbsolute(fs_test_io, s.p("/pfx/bin/foo"), &lbuf);
+}
+
 test "Undo does not take a keg-only slot back from a successor" {
     var s = try Scratch.init("rollback_undo_clash");
     defer s.deinit();

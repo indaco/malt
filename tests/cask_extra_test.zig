@@ -360,6 +360,56 @@ test "downloadOnly reports a missing cask digest as its own error, not a mismatc
     try testing.expectError(error.Sha256Missing, installer.downloadOnly(&c));
 }
 
+test "downloadOnly replaces a link planted at the cached name and never writes through it" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = testEnviron() });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.getPort();
+
+    const body = "ARTIFACT BYTES";
+    var stub = BodyStub{ .io = io, .listener = &listener, .body = body };
+    const t = try std.Thread.spawn(.{}, serveBody, .{&stub});
+    defer t.join();
+    defer listener.deinit(io);
+
+    var fx = try Fixture.init("dl_link");
+    defer fx.deinit();
+    try test_io.cwd().createDirPath(std.Options.debug_io, fx.p("cache/Cask"));
+    {
+        const f = try test_io.createFileAbsolute(std.Options.debug_io, fx.p("victim"), .{});
+        defer f.close(std.Options.debug_io);
+        try f.writeStreamingAll(std.Options.debug_io, "keep");
+    }
+    try std.Io.Dir.symLinkAbsolute(std.Options.debug_io, fx.p("victim"), fx.p("cache/Cask/dl-1.0.zip"), .{});
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(body, &digest, .{});
+    const json = try testing.allocator.print(
+        "{{\"token\":\"dl\",\"version\":\"1.0\",\"url\":\"http://127.0.0.1:{d}/dl.zip\",\"sha256\":\"{x}\"}}",
+        .{ port, digest },
+    );
+    defer testing.allocator.free(json);
+    var c = try cask.parseCask(testing.allocator, json);
+    defer c.deinit();
+
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    var installer = cask.CaskInstaller.init(io, testEnviron(), testing.allocator, &db, fx.base, fx.p("cache"));
+    const fetched = try installer.downloadOnly(&c);
+    testing.allocator.free(fetched);
+
+    const kept = try malt.cask_font.readManifest(std.Options.debug_io, testing.allocator, fx.p("victim"));
+    defer testing.allocator.free(kept);
+    try testing.expectEqualStrings("keep", kept);
+    const cached = try malt.cask_font.readManifest(std.Options.debug_io, testing.allocator, fx.p("cache/Cask/dl-1.0.zip"));
+    defer testing.allocator.free(cached);
+    try testing.expectEqualStrings(body, cached);
+}
+
 test "downloadOnly reports a cleartext origin as its own error, not a download failure" {
     // A cask that opts out of hashing and is served over cleartext is the one
     // case the transport is all that stands behind the artifact. Refusing it

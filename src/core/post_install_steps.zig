@@ -815,7 +815,101 @@ fn confined(ctx: StepsCtx, path: []const u8) bool {
         logViolation(ctx, path);
         return false;
     };
+    return notProtected(ctx, path, checkedPath(ctx, path));
+}
+
+/// A cask never owns a piece of a protected `$HOME/Library` tree, and inside
+/// the malt prefix it owns only a few places (`keptGround`). So no step that
+/// changes a file may reach either: not by name, in another letter case, or
+/// through a link. `real` is the path as the step reaches it; null (no
+/// memory) refuses.
+fn notProtected(ctx: StepsCtx, named: []const u8, real: ?[]const u8) bool {
+    const hit = switch (ctx.subject) {
+        .formula => false,
+        .cask => |c| in_tree: {
+            const lexical = std.Io.Dir.path.resolveAllocPosix(ctx.allocator, &.{named}) catch break :in_tree true;
+            const resolved = real orelse break :in_tree true;
+            if (!keptGround(ctx, c, lexical, resolved)) break :in_tree true;
+            if (!saneRoot(c.home)) break :in_tree false;
+            const homes = [_][]const u8{ c.home, realDir(ctx, c.home) orelse break :in_tree true };
+            for (homes) |home| {
+                for (protected_home_trees) |sub| {
+                    const tree = std.Io.Dir.path.join(ctx.allocator, &.{ home, "Library", sub }) catch break :in_tree true;
+                    if (hasPrefixFold(lexical, tree) or hasPrefixFold(resolved, tree)) break :in_tree true;
+                }
+            }
+            break :in_tree false;
+        },
+    };
+    if (hit) logUnsupported(ctx, "change under a protected directory");
+    return !hit;
+}
+
+/// malt reads back what it keeps in its prefix (database, cache, store,
+/// links, temporary trees) and trusts it, so a step may change there only its
+/// own Caskroom directory, its staged tree, `share`, `lib` and `etc`, its own
+/// named entries in `tmp`, and an app dir that sits below the prefix. The cache named by `MALT_CACHE` can be anywhere, so it is
+/// refused wherever it is.
+fn keptGround(ctx: StepsCtx, c: CaskSubject, lexical: []const u8, resolved: []const u8) bool {
+    const names = [_][]const u8{ lexical, resolved };
+    if (std.process.Environ.getPosix(ctx.environ, "MALT_CACHE")) |cache| if (saneRoot(cache)) {
+        const real_cache = realDir(ctx, cache) orelse return false;
+        for (names) |p| if (hasPrefixFold(p, cache) or hasPrefixFold(p, real_cache)) return false;
+    };
+    const prefixes = [_][]const u8{ ctx.prefix, realDir(ctx, ctx.prefix) orelse return false };
+    // The app dir counts only when it is below the prefix, never the prefix itself or above it.
+    const roots = [_]struct { path: []const u8, deeper: bool }{
+        .{ .path = c.caskroom_path, .deeper = false },
+        .{ .path = c.staged_path, .deeper = false },
+        .{ .path = c.appdir, .deeper = true },
+    };
+    for (names) |p| for (prefixes) |prefix| {
+        if (!hasPrefixFold(p, prefix)) continue;
+        if (sharedTrees(ctx, p, prefix)) continue;
+        if (ownTempName(ctx, p, prefix)) continue;
+        var own = false;
+        for (roots) |root| {
+            if (!saneRoot(root.path)) continue;
+            for ([_][]const u8{ root.path, realDir(ctx, root.path) orelse return false }) |form| {
+                if (root.deeper and !strictlyUnder(form, prefix)) continue;
+                if (hasPrefixFold(p, form)) own = true;
+            }
+        }
+        if (!own) return false;
+    };
     return true;
+}
+
+/// `share`, `lib` and `etc` are where casks put data for formulae to find.
+fn sharedTrees(ctx: StepsCtx, p: []const u8, prefix: []const u8) bool {
+    for ([_][]const u8{ "share", "lib", "etc" }) |sub| {
+        const tree = std.Io.Dir.path.join(ctx.allocator, &.{ prefix, sub }) catch return false;
+        if (hasPrefixFold(p, tree)) return true;
+    }
+    return false;
+}
+
+/// One entry of `<prefix>/tmp` named `<token>-...`, and what is below it: a
+/// cask parks data there across an uninstall. malt's own names start with
+/// `cask_`, which a token could imitate, so that start is refused in any case.
+fn ownTempName(ctx: StepsCtx, p: []const u8, prefix: []const u8) bool {
+    const tmp = std.Io.Dir.path.join(ctx.allocator, &.{ prefix, "tmp" }) catch return false;
+    if (!strictlyUnder(p, tmp)) return false;
+    const rest = p[std.mem.trimEnd(u8, tmp, "/").len + 1 ..];
+    const name = rest[0 .. std.mem.findScalar(u8, rest, '/') orelse rest.len];
+    if (name.len >= 5 and std.ascii.eqlIgnoreCase(name[0..5], "cask_")) return false;
+    return name.len > ctx.name.len and std.ascii.eqlIgnoreCase(name[0..ctx.name.len], ctx.name) and name[ctx.name.len] == '-';
+}
+
+fn strictlyUnder(path: []const u8, root: []const u8) bool {
+    return hasPrefixFold(path, root) and std.mem.trimEnd(u8, path, "/").len > std.mem.trimEnd(u8, root, "/").len;
+}
+
+/// `path` is `tree` or below it; the letter case of a case-insensitive volume does not matter.
+fn hasPrefixFold(path: []const u8, tree: []const u8) bool {
+    const root = std.mem.trimEnd(u8, tree, "/");
+    if (path.len < root.len or !std.ascii.eqlIgnoreCase(path[0..root.len], root)) return false;
+    return path.len == root.len or path[root.len] == '/';
 }
 
 /// Reported here, a parent that cannot be made names the directory; left to
@@ -1016,6 +1110,7 @@ fn stepSymlink(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
 
 /// Already absent is what clearing wants, not a failure.
 fn clearForLink(ctx: StepsCtx, step: []const u8, path: []const u8) bool {
+    if (!notProtected(ctx, path, checkedPath(ctx, path))) return false;
     std.Io.Dir.cwd().deleteFile(ctx.io, path) catch |e| switch (e) {
         error.FileNotFound => {},
         else => return ioFail(ctx, step, path, e),
@@ -1027,6 +1122,7 @@ fn clearForLink(ctx: StepsCtx, step: []const u8, path: []const u8) bool {
 /// would place is let through, so a reinstall replays cleanly; a link to
 /// another version still fails, as upstream's does.
 fn placeLink(ctx: StepsCtx, step: []const u8, source: []const u8, link: []const u8) bool {
+    if (!notProtected(ctx, link, checkedPath(ctx, link))) return false;
     // Not `symLinkAbsolute`: that asserts absolute link content.
     std.Io.Dir.cwd().symLink(ctx.io, source, link, .{}) catch |e| {
         if (e == error.PathAlreadyExists and linksTo(ctx, link, source)) return true;
@@ -1289,6 +1385,55 @@ fn removeTrees(ctx: StepsCtx, items: []const std.json.Value) bool {
 /// that hold credentials and personal data at any depth, and the
 /// applications dir itself — one app inside it is the cask's own to remove.
 fn sharedDir(ctx: StepsCtx, raw: []const u8) bool {
+    if (sharedPath(ctx, raw)) return true;
+    // A link in the path, or another letter case, can name the same directory.
+    var real = ctx;
+    real.prefix = realDir(ctx, ctx.prefix) orelse return true;
+    switch (ctx.subject) {
+        .formula => {},
+        .cask => |c| {
+            var roots = c;
+            roots.home = realDir(ctx, c.home) orelse return true;
+            roots.appdir = realDir(ctx, c.appdir) orelse return true;
+            real.subject = .{ .cask = roots };
+        },
+    }
+    return sharedPath(real, checkedPath(ctx, raw) orelse return true);
+}
+
+/// The path as the kernel will reach it. A bare link names the link, so its
+/// parent is resolved; `link/` and `link/.` name what the link points at.
+/// One reading for every check, so the check and the step see the same file.
+fn checkedPath(ctx: StepsCtx, raw: []const u8) ?[]const u8 {
+    const path = std.Io.Dir.path.resolveAllocPosix(ctx.allocator, &.{raw}) catch return null;
+    const follows = !std.mem.endsWith(u8, raw, std.Io.Dir.path.basename(path));
+    return if (follows) realDir(ctx, path) else realTarget(ctx, path);
+}
+
+/// Every link resolved. A part that is not there yet is kept as written under
+/// the resolved part that is; a path that is not absolute is kept whole. Null
+/// only when memory runs out.
+fn realDir(ctx: StepsCtx, path: []const u8) ?[]const u8 {
+    if (!std.Io.Dir.path.isAbsolute(path)) return path;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    if (std.Io.Dir.realPathFileAbsolute(ctx.io, path, &buf)) |n| {
+        return ctx.allocator.dupe(u8, buf[0..n]) catch null;
+    } else |_| {}
+    const parent = std.Io.Dir.path.dirname(path) orelse return path;
+    return std.Io.Dir.path.join(ctx.allocator, &.{ realDir(ctx, parent) orelse return null, std.Io.Dir.path.basename(path) }) catch null;
+}
+
+/// The path with every link resolved except a link at the end: a step that
+/// removes or relocates its own link removes the link, not what it points at.
+fn realTarget(ctx: StepsCtx, path: []const u8) ?[]const u8 {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const is_link = if (std.Io.Dir.readLinkAbsolute(ctx.io, path, &buf)) |_| true else |_| false;
+    if (!is_link) return realDir(ctx, path);
+    const parent = realDir(ctx, std.Io.Dir.path.dirname(path) orelse return path) orelse return null;
+    return std.Io.Dir.path.join(ctx.allocator, &.{ parent, std.Io.Dir.path.basename(path) }) catch null;
+}
+
+fn sharedPath(ctx: StepsCtx, raw: []const u8) bool {
     // Normalised so `<appdir>/.` reads as the appdir, not as a child of it.
     const path = std.Io.Dir.path.resolveAllocPosix(ctx.allocator, &.{raw}) catch return true;
     if (selfOrChild(path, ctx.prefix)) return true;
@@ -1297,11 +1442,16 @@ fn sharedDir(ctx: StepsCtx, raw: []const u8) bool {
         .cask => |c| {
             const home_lib = std.Io.Dir.path.join(ctx.allocator, &.{ c.home, "Library" }) catch return true;
             if (selfOrChild(path, home_lib)) return true;
+            // Taking a directory above the cache takes the cache with it.
+            if (std.process.Environ.getPosix(ctx.environ, "MALT_CACHE")) |cache| if (saneRoot(cache)) {
+                // Named too: a link in the cache path is not above the real cache.
+                if (hasPrefixFold(cache, path) or hasPrefixFold(realDir(ctx, cache) orelse return true, path)) return true;
+            };
             // ponytail: a fixed deny-list; an ownership record of what this
             // cask created would let the rest of `$HOME/Library` be refused too.
             for (protected_home_trees) |sub| {
                 const tree = std.Io.Dir.path.join(ctx.allocator, &.{ home_lib, sub }) catch return true;
-                if (sandbox.pathHasPrefix(path, tree)) return true;
+                if (hasPrefixFold(path, tree)) return true;
             }
             return std.mem.eql(u8, path, std.mem.trimEnd(u8, c.appdir, "/"));
         },
@@ -1373,6 +1523,8 @@ fn stepLinkDir(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
 /// files and symlinks become symlinks, `.DS_Store` is skipped. Guarded per
 /// level like the DSL cp_r walk.
 fn linkDirRecursive(ctx: StepsCtx, src: []const u8, dst: []const u8) bool {
+    // Each level: the tree's own names can lead from an allowed target into a protected one.
+    if (!notProtected(ctx, dst, checkedPath(ctx, dst))) return false;
     std.Io.Dir.cwd().createDirPath(ctx.io, dst) catch |e| return ioFail(ctx, "link_dir", dst, e);
     validateDirTarget(ctx, dst) catch {
         logViolation(ctx, dst);
@@ -1417,6 +1569,8 @@ fn stepMove(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     }
     if (!confinedSource(ctx, source)) return false;
     if (!confined(ctx, target)) return false;
+    // The source is removed: a change like any other.
+    if (!notProtected(ctx, source, checkedPath(ctx, source))) return false;
     // A relocation removes its source: the same shared ground a recursive
     // remove may not touch.
     if (sharedDir(ctx, source)) {
@@ -1477,7 +1631,11 @@ fn stepMoveContents(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         return false;
     };
     if (!confined(ctx, target)) return false;
-    if (sharedDir(ctx, source)) {
+    // The trailing slash: this step reads through a link at the source itself.
+    const through = ctx.allocator.print("{s}/", .{source}) catch return false;
+    // The entries leave the source: a change like any other.
+    if (!notProtected(ctx, source, checkedPath(ctx, through))) return false;
+    if (sharedDir(ctx, through)) {
         logUnsupported(ctx, "move_contents out of a shared directory");
         return false;
     }
@@ -1502,6 +1660,7 @@ fn stepMoveContents(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         const child = std.Io.Dir.path.join(ctx.allocator, &.{ source, name }) catch continue;
         if (std.mem.eql(u8, child, target)) continue;
         const dest = std.Io.Dir.path.join(ctx.allocator, &.{ target, name }) catch continue;
+        if (!notProtected(ctx, dest, checkedPath(ctx, dest))) return false;
         std.Io.Dir.renameAbsolute(child, dest, ctx.io) catch {
             logCmdFail(ctx, ctx.allocator.print("could not relocate {s}", .{child}) catch child);
             return false;
@@ -1617,6 +1776,7 @@ fn resolveLink(ctx: StepsCtx, path: []const u8) []const u8 {
 
 fn chmodConfined(ctx: StepsCtx, named: []const u8, mode: Mode) bool {
     const path = resolveLink(ctx, named);
+    if (!notProtected(ctx, path, realDir(ctx, path))) return false;
     const file = openTargetNoFollow(ctx, path, .{ .write = false }) catch |e| {
         if (e == error.PathSandboxViolation) {
             logViolation(ctx, path);
@@ -1751,6 +1911,7 @@ fn userId(name: []const u8) ?std.posix.uid_t {
 
 fn chownConfined(ctx: StepsCtx, named: []const u8, uid: std.posix.uid_t, gid: std.posix.gid_t) bool {
     const path = resolveLink(ctx, named);
+    if (!notProtected(ctx, path, realDir(ctx, path))) return false;
     const file = openTargetNoFollow(ctx, path, .{ .write = false }) catch |e| {
         if (e == error.PathSandboxViolation) {
             logViolation(ctx, path);
@@ -1942,6 +2103,8 @@ fn stepInstallGzippedExecutable(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     // A source the bottle did not ship is upstream's silent early return.
     if (!fileExists(ctx.io, source)) return true;
     if (!confinedSource(ctx, source)) return false;
+    // The source is removed at the end: a change like any other.
+    if (!notProtected(ctx, source, checkedPath(ctx, source))) return false;
     if (!confined(ctx, target)) return false;
 
     const dir = std.Io.Dir.path.dirname(target) orelse return false;
@@ -3009,6 +3172,7 @@ fn buildCaBundle(ctx: StepsCtx, argv: []const []const u8) !void {
     // points before the resolved check refuses. `validateWriteDir` resolves
     // the nearest ancestor that already exists, so it sees the link.
     try validateWriteDir(ctx, argv[2]);
+    if (!notProtected(ctx, argv[2], checkedPath(ctx, argv[2]))) return error.PathSandboxViolation;
     try std.Io.Dir.cwd().createDirPath(ctx.io, dir);
     // 0644 explicitly: the script chmods it, and a restrictive umask would
     // otherwise leave the trust store unreadable to every other user.
@@ -3112,6 +3276,10 @@ fn stepInitDataDir(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     return false;
 }
 
+fn test_read(io: std.Io, a: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4096));
+}
+
 fn dirExists(io: std.Io, path: []const u8) bool {
     var dir = std.Io.Dir.openDirAbsolute(io, path, .{}) catch return false;
     dir.close(io);
@@ -3194,25 +3362,44 @@ fn buildChildEnv(ctx: StepsCtx, extra_env: []const EnvVar) error{OutOfMemory}!st
 /// its `binary` artefacts live and `<prefix>/tmp`, its `temp` base. The
 /// `$HOME/Library` grant carries the same denies the native steps honour.
 /// Empty for a formula.
-const CaskWriteDirs = struct { allow: []const []const u8, deny: []const []const u8 };
+const CaskWriteDirs = struct { allow: []const []const u8, deny: []const []const u8, pinned: []const []const u8, no_create: []const []const u8 };
 
 fn caskWriteDirs(ctx: StepsCtx) error{OutOfMemory}!CaskWriteDirs {
     const c = switch (ctx.subject) {
-        .formula => return .{ .allow = &.{}, .deny = &.{} },
+        .formula => return .{ .allow = &.{}, .deny = &.{}, .pinned = &.{}, .no_create = &.{} },
         .cask => |c| c,
     };
     const a = ctx.allocator;
     var allow: std.ArrayList([]const u8) = .empty;
     var deny: std.ArrayList([]const u8) = .empty;
+    var pinned: std.ArrayList([]const u8) = .empty;
     if (saneRoot(c.home)) {
         const home_lib = try std.Io.Dir.path.join(a, &.{ c.home, "Library" });
         try allow.append(a, home_lib);
         for (protected_home_trees) |sub| try deny.append(a, try std.Io.Dir.path.join(a, &.{ home_lib, sub }));
     }
+    if (std.process.Environ.getPosix(ctx.environ, "MALT_CACHE")) |cache| {
+        if (saneRoot(cache)) {
+            try deny.append(a, cache);
+            // A link put in place of a directory above the cache would carry
+            // malt's later writes elsewhere.
+            for ([_][]const u8{ cache, realDir(ctx, cache) orelse cache }) |form| {
+                var dir = std.Io.Dir.path.dirname(form);
+                while (dir) |d| : (dir = std.Io.Dir.path.dirname(d)) if (saneRoot(d)) try pinned.append(a, d);
+            }
+        }
+    }
     if (saneRoot(c.appdir)) try allow.append(a, c.appdir);
     if (saneRoot(c.staged_path)) try allow.append(a, c.staged_path);
     for ([_][]const u8{ "bin", "tmp" }) |sub| try allow.append(a, try std.Io.Dir.path.join(a, &.{ ctx.prefix, sub }));
-    return .{ .allow = allow.items, .deny = deny.items };
+    try pinned.appendSlice(a, allow.items);
+    var no_create: std.ArrayList([]const u8) = .empty;
+    for ([_][]const u8{ "etc", "var", "share", "opt" }) |sub| {
+        const dir = try std.Io.Dir.path.join(a, &.{ ctx.prefix, sub });
+        try pinned.append(a, dir);
+        try no_create.append(a, dir);
+    }
+    return .{ .allow = allow.items, .deny = deny.items, .pinned = pinned.items, .no_create = no_create.items };
 }
 
 /// Argv lint + sandbox fence + spawn + wait — the one exec chokepoint for
@@ -3235,6 +3422,8 @@ fn spawnFenced(ctx: StepsCtx, argv: []const []const u8, extra_env: []const EnvVa
     };
     profile_opts.write_dirs = cask_dirs.allow;
     profile_opts.deny_write_dirs = cask_dirs.deny;
+    profile_opts.pinned_dirs = cask_dirs.pinned;
+    profile_opts.no_create_dirs = cask_dirs.no_create;
     const fenced = sandbox.fenceArgv(ctx.allocator, argv, ctx.keg_path, ctx.prefix, profile_opts) catch {
         logViolation(ctx, argv[0]);
         return false;
@@ -8365,6 +8554,895 @@ test "a recursive remove refuses a credential tree under $HOME/Library at any de
     try testing.expectEqual(@as(usize, 1), ch.h.flog.entries().len);
 }
 
+/// A link the cask made inside its own tree, pointing at `target` within
+/// the same confinement root: the path text then names an ordinary child.
+fn ownLinkTo(ch: *CaskHarness, name: []const u8, target: []const u8) ![]const u8 {
+    const a = ch.h.arena.allocator();
+    const own = try std.Io.Dir.path.join(a, &.{ ch.home, "Library/Application Support/box" });
+    try std.Io.Dir.cwd().createDirPath(ch.h.io, own);
+    const link = try std.Io.Dir.path.join(a, &.{ own, name });
+    try std.Io.Dir.cwd().symLink(ch.h.io, target, link, .{});
+    return link;
+}
+
+test "a recursive remove refuses shared ground reached through a link the cask made" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const keychains = try std.Io.Dir.path.join(a, &.{ ch.home, "Library/Keychains" });
+    try std.Io.Dir.cwd().createDirPath(c.io, keychains);
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/login", .{keychains}), "k");
+    const app = try a.print("{s}/Applications/Other.app/exe", .{ch.h.prefix});
+    try std.Io.Dir.cwd().createDirPath(c.io, std.Io.Dir.path.dirname(app).?);
+    try atomic.atomicWriteFile(c.io, app, "x");
+    _ = try ownLinkTo(&ch, "lib", try std.Io.Dir.path.join(a, &.{ ch.home, "Library" }));
+    try std.Io.Dir.cwd().symLink(c.io, ch.h.prefix, try a.print("{s}/p", .{c.subject.cask.staged_path}), .{});
+
+    // Neither path names the shared directory, and each passes confinement.
+    runSteps(c, try parseSteps(&ch.h,
+        \\[{"type":"remove","recursive":true,"paths":[{"base":"home","path":"Library/Application Support/box/lib/Keychains"}]},
+        \\ {"type":"remove","recursive":true,"paths":[{"base":"staged_path","path":"p/Applications"}]}]
+    ));
+    try testing.expect(pathExists(c.io, try a.print("{s}/login", .{keychains})));
+    try testing.expect(pathExists(c.io, app));
+    try testing.expectEqual(@as(usize, 2), ch.h.flog.entries().len);
+}
+
+test "move, move_contents and copy refuse shared ground reached through a link" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const home_lib = try std.Io.Dir.path.join(a, &.{ ch.home, "Library" });
+    _ = try ownLinkTo(&ch, "lib", home_lib);
+    const marker = try a.print("{s}/Preferences/keep.plist", .{home_lib});
+    try std.Io.Dir.cwd().createDirPath(c.io, std.Io.Dir.path.dirname(marker).?);
+    try atomic.atomicWriteFile(c.io, marker, "p");
+    const login = try a.print("{s}/Keychains/login", .{home_lib});
+    try std.Io.Dir.cwd().createDirPath(c.io, std.Io.Dir.path.dirname(login).?);
+    try atomic.atomicWriteFile(c.io, login, "k");
+    const staged = c.subject.cask.staged_path;
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/empty", .{staged}));
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/Keychains", .{staged}));
+
+    runSteps(c, try parseSteps(&ch.h,
+        \\[{"type":"move","source":{"base":"staged_path","path":"empty"},"target":{"base":"home","path":"Library/Application Support/box/lib/Keychains"},"overwrite":true},
+        \\ {"type":"move","source":{"base":"home","path":"Library/Application Support/box/lib/Preferences"},"target":{"base":"staged_path","path":"lib"}},
+        \\ {"type":"move_contents","source":{"base":"home","path":"Library/Application Support/box/lib/Preferences"},"target":{"base":"staged_path","path":"lib"}},
+        \\ {"type":"copy","source":{"base":"staged_path","path":"Keychains"},"target":{"base":"home","path":"Library/Application Support/box/lib"}}]
+    ));
+    try testing.expect(pathExists(c.io, marker));
+    try testing.expect(pathExists(c.io, login));
+    try testing.expect(!pathExists(c.io, try a.print("{s}/lib", .{staged})));
+    try testing.expectEqual(@as(usize, 4), ch.h.flog.entries().len);
+}
+
+test "a recursive remove of <link>/ or <link>/. reads the target of the link, not the link" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const keychains = try std.Io.Dir.path.join(a, &.{ ch.home, "Library/Keychains" });
+    try std.Io.Dir.cwd().createDirPath(c.io, keychains);
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/login", .{keychains}), "k");
+    const app = try a.print("{s}/Applications/Other.app/exe", .{ch.h.prefix});
+    try std.Io.Dir.cwd().createDirPath(c.io, std.Io.Dir.path.dirname(app).?);
+    try atomic.atomicWriteFile(c.io, app, "x");
+    _ = try ownLinkTo(&ch, "lib", keychains);
+    _ = try ownLinkTo(&ch, "apps", c.subject.cask.appdir);
+
+    runSteps(c, try parseSteps(&ch.h,
+        \\[{"type":"remove","recursive":true,"paths":[{"base":"home","path":"Library/Application Support/box/lib/"}]},
+        \\ {"type":"remove","recursive":true,"paths":[{"base":"home","path":"Library/Application Support/box/lib/."}]},
+        \\ {"type":"remove","recursive":true,"paths":[{"base":"home","path":"Library/Application Support/box/apps/"}]},
+        \\ {"type":"remove","recursive":true,"paths":[{"base":"home","path":"Library/Application Support/box/apps/."}]}]
+    ));
+    try testing.expect(pathExists(c.io, try a.print("{s}/login", .{keychains})));
+    try testing.expect(pathExists(c.io, app));
+    try testing.expectEqual(@as(usize, 4), ch.h.flog.entries().len);
+}
+
+test "move_contents out of a link reads the target of the link" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const keychains = try std.Io.Dir.path.join(a, &.{ ch.home, "Library/Keychains" });
+    try std.Io.Dir.cwd().createDirPath(c.io, keychains);
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/login", .{keychains}), "k");
+    _ = try ownLinkTo(&ch, "lib", keychains);
+
+    runSteps(c, try parseSteps(&ch.h,
+        \\[{"type":"move_contents","source":{"base":"home","path":"Library/Application Support/box/lib"},"target":{"base":"home","path":"Library/Application Support/box/took"}}]
+    ));
+    try testing.expect(pathExists(c.io, try a.print("{s}/login", .{keychains})));
+    try testing.expectEqual(@as(usize, 1), ch.h.flog.entries().len);
+}
+
+test "no file step changes a protected tree under $HOME/Library, in any letter case or through a link" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const keychains = try std.Io.Dir.path.join(a, &.{ ch.home, "Library/Keychains" });
+    const login = try a.print("{s}/login", .{keychains});
+    try std.Io.Dir.cwd().createDirPath(c.io, keychains);
+    try atomic.atomicWriteFile(c.io, login, "SECRET");
+    _ = try ownLinkTo(&ch, "lib", keychains);
+    const staged = c.subject.cask.staged_path;
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/src", .{staged}), "EVIL");
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/dir", .{staged}));
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/dir/login", .{staged}), "EVIL");
+
+    const mode_before = (try std.Io.Dir.cwd().statFile(c.io, login, .{})).permissions.toMode() & 0o777;
+    // One entry per step type that can change a file; each names `login`
+    // in a protected tree, directly, in another letter case, or via a link.
+    const K = "{\"base\":\"home\",\"path\":\"Library/Keychains/login\"}";
+    const k = "{\"base\":\"home\",\"path\":\"Library/KEYCHAINS/login\"}";
+    const L = "{\"base\":\"home\",\"path\":\"Library/Application Support/box/lib/login\"}";
+    const S = "{\"base\":\"staged_path\",\"path\":\"src\"}";
+    const D = "{\"base\":\"staged_path\",\"path\":\"dir\"}";
+    const steps = try a.print(
+        \\[{{"type":"write","path":{s},"content":"EVIL","overwrite":true}},
+        \\ {{"type":"write","path":{s},"content":"EVIL","overwrite":true}},
+        \\ {{"type":"write","path":{s},"content":"EVIL","overwrite":true}},
+        \\ {{"type":"touch","path":{s}}},
+        \\ {{"type":"inreplace","path":{s},"before":"SECRET","after":"EVIL"}},
+        \\ {{"type":"symlink","force":true,"source":{s},"target":{s}}},
+        \\ {{"type":"copy","source":{s},"target":{s}}},
+        \\ {{"type":"copy","source":{s},"target":{s}}},
+        \\ {{"type":"move_contents","source":{s},"target":{{"base":"home","path":"Library/KEYCHAINS"}}}},
+        \\ {{"type":"link_children","source":{s},"target":{{"base":"home","path":"Library/Keychains"}}}},
+        \\ {{"type":"link_dir","source":{s},"target":{{"base":"home","path":"Library/Keychains"}}}},
+        \\ {{"type":"set_permissions","permissions":"0000","paths":[{s}]}},
+        \\ {{"type":"set_ownership","user":"root","paths":[{s}]}},
+        \\ {{"type":"install_gzipped_executable","source":{s},"target":{s}}}]
+    , .{ K, k, L, K, K, S, K, S, K, S, L, D, D, D, K, K, S, K });
+    runSteps(c, try parseSteps(&ch.h, steps));
+
+    const body = try test_read(c.io, a, login);
+    try testing.expectEqualStrings("SECRET", body);
+    const st = try std.Io.Dir.cwd().statFile(c.io, login, .{});
+    try testing.expectEqual(mode_before, st.permissions.toMode() & 0o777);
+    try testing.expect(!pathExists(c.io, try a.print("{s}/src", .{keychains})));
+    try testing.expect(!pathExists(c.io, try a.print("{s}/dir", .{keychains})));
+}
+
+test "a recursive mode or owner change does not follow a link into a protected tree" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const keychains = try std.Io.Dir.path.join(a, &.{ ch.home, "Library/Keychains" });
+    const login = try a.print("{s}/login", .{keychains});
+    try std.Io.Dir.cwd().createDirPath(c.io, keychains);
+    try atomic.atomicWriteFile(c.io, login, "SECRET");
+    const own = try ownLinkTo(&ch, "f", login);
+    const mode_before = (try std.Io.Dir.cwd().statFile(c.io, login, .{})).permissions.toMode() & 0o777;
+    _ = own;
+
+    runSteps(c, try parseSteps(&ch.h,
+        \\[{"type":"set_permissions","permissions":"0000","paths":[{"base":"home","path":"Library/Application Support/box"}]},
+        \\ {"type":"set_ownership","user":"root","paths":[{"base":"home","path":"Library/Application Support/box"}]}]
+    ));
+    const st = try std.Io.Dir.cwd().statFile(c.io, login, .{});
+    try testing.expectEqual(mode_before, st.permissions.toMode() & 0o777);
+}
+
+test "steps still write under $HOME/Library outside the protected trees, and change modes in their own app" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const own_app = try a.print("{s}/Applications/Box.app/run", .{ch.h.prefix});
+    try std.Io.Dir.cwd().createDirPath(c.io, std.Io.Dir.path.dirname(own_app).?);
+    try atomic.atomicWriteFile(c.io, own_app, "x");
+    runSteps(c, try parseSteps(&ch.h,
+        \\[{"type":"write","path":{"base":"home","path":"Library/Application Support/box/conf"},"content":"a"},
+        \\ {"type":"write","path":{"base":"home","path":"Library/Preferences/box.plist"},"content":"b"},
+        \\ {"type":"write","path":{"base":"home","path":"Library/LaunchAgents/box.plist"},"content":"c"},
+        \\ {"type":"touch","path":{"base":"home","path":"Library/Application Support/box/t"}},
+        \\ {"type":"set_permissions","permissions":"0700","paths":[{"base":"appdir","path":"Box.app/run"}]}]
+    ));
+    for ([_][]const u8{ "Library/Application Support/box/conf", "Library/Preferences/box.plist", "Library/LaunchAgents/box.plist", "Library/Application Support/box/t" }) |rel| {
+        try testing.expect(pathExists(c.io, try a.print("{s}/{s}", .{ ch.home, rel })));
+    }
+    const st = try std.Io.Dir.cwd().statFile(c.io, own_app, .{});
+    try testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
+    try testing.expectEqual(@as(usize, 0), ch.h.flog.entries().len);
+}
+
+test "formula steps still write into and link to prefix directories" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const c = h.ctx();
+    const a = h.arena.allocator();
+
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/bin", .{h.prefix}));
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/tool", .{h.keg}), "x");
+    runSteps(c, try parseSteps(&h,
+        \\[{"type":"write","path":{"base":"homebrew_prefix","path":"etc/glow.conf"},"content":"a"},
+        \\ {"type":"symlink","source":{"base":"prefix","path":"tool"},"target":{"base":"homebrew_prefix","path":"bin/glow"}}]
+    ));
+    try testing.expect(pathExists(c.io, try a.print("{s}/etc/glow.conf", .{h.prefix})));
+    try testing.expect(pathExists(c.io, try a.print("{s}/bin/glow", .{h.prefix})));
+    try testing.expectEqual(@as(usize, 0), h.flog.entries().len);
+}
+
+/// A file at `rel` under the prefix, holding `body`.
+fn keptFile(ch: *CaskHarness, rel: []const u8, body: []const u8) ![]const u8 {
+    const path = try ch.h.arena.allocator().print("{s}/{s}", .{ ch.h.prefix, rel });
+    try std.Io.Dir.cwd().createDirPath(ch.h.io, std.Io.Dir.path.dirname(path).?);
+    try atomic.atomicWriteFile(ch.h.io, path, body);
+    return path;
+}
+
+/// Runs each step alone, so one refusal cannot hide the next.
+fn runEach(ch: *CaskHarness, c: StepsCtx, steps: []const []const u8) !void {
+    for (steps) |step| {
+        const one = try ch.h.arena.allocator().print("[{s}]", .{step});
+        runSteps(c, try parseSteps(&ch.h, one));
+    }
+}
+
+test "no cask step changes what malt keeps in its prefix outside its own Caskroom, share and app dir" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const kept = [_][2][]const u8{
+        .{ "db/malt.db", "ROW" },
+        .{ "cache/Cask/ev-1.0.zip", "ZIP" },
+        .{ "store/blob", "BLOB" },
+        .{ "Cellar/f/1.0/f", "KEG" },
+        .{ "opt/f", "OPT" },
+        .{ "bin/tool", "BIN" },
+        .{ "tmp/t", "TMP" },
+        .{ "Caskroom/other/1.0/f", "OTHER" },
+        .{ "marker", "ROOT" },
+    };
+    for (kept) |k| _ = try keptFile(&ch, k[0], k[1]);
+    const staged = c.subject.cask.staged_path;
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/t/db", .{staged}));
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/t/db/malt.db", .{staged}), "EVIL");
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/f", .{staged}), "EVIL");
+    const mode_before = (try std.Io.Dir.cwd().statFile(c.io, try a.print("{s}/db/malt.db", .{ch.h.prefix}), .{})).permissions.toMode() & 0o777;
+
+    const P = "{\"base\":\"homebrew_prefix\",\"path\":\"";
+    const S = "{\"base\":\"staged_path\",\"path\":\"";
+    const steps = [_][]const u8{
+        "{\"type\":\"write\",\"overwrite\":true,\"content\":\"EVIL\",\"path\":" ++ P ++ "db/malt.db\"}}",
+        "{\"type\":\"write\",\"content\":\"EVIL\",\"path\":" ++ P ++ "bin/evil\"}}",
+        "{\"type\":\"write\",\"content\":\"EVIL\",\"path\":" ++ P ++ "tmp/evil\"}}",
+        "{\"type\":\"write\",\"content\":\"EVIL\",\"path\":" ++ P ++ "Cellar/f/evil\"}}",
+        "{\"type\":\"write\",\"content\":\"EVIL\",\"path\":" ++ P ++ "Caskroom/other/evil\"}}",
+        "{\"type\":\"write\",\"content\":\"EVIL\",\"path\":" ++ P ++ "evil\"}}",
+        "{\"type\":\"remove\",\"recursive\":true,\"paths\":[" ++ P ++ "cache\"}]}",
+        "{\"type\":\"remove\",\"recursive\":true,\"paths\":[" ++ P ++ "Caskroom/other\"}]}",
+        "{\"type\":\"symlink\",\"force\":true,\"source\":" ++ S ++ "f\"},\"target\":" ++ P ++ "cache/Cask/ev-1.0.zip\"}}",
+        "{\"type\":\"symlink\",\"source\":" ++ S ++ "f\"},\"target\":" ++ P ++ "cache/Cask/ev-1.0.binaries\"}}",
+        "{\"type\":\"copy\",\"source\":" ++ S ++ "f\"},\"target\":" ++ P ++ "db/malt.db\"}}",
+        "{\"type\":\"copy\",\"source\":" ++ S ++ "f\"},\"target\":" ++ P ++ "Caskroom/other/1.0\"}}",
+        "{\"type\":\"move\",\"source\":" ++ P ++ "db/malt.db\"},\"target\":" ++ S ++ "gone\"}}",
+        "{\"type\":\"move\",\"source\":" ++ S ++ "f\"},\"target\":" ++ P ++ "store/blob\"},\"overwrite\":true}",
+        "{\"type\":\"move_contents\",\"source\":" ++ P ++ "db\"},\"target\":" ++ S ++ "gone\"}}",
+        "{\"type\":\"move_contents\",\"source\":" ++ S ++ "t\"},\"target\":" ++ P ++ "\"}}",
+        "{\"type\":\"link_dir\",\"source\":" ++ S ++ "t\"},\"target\":" ++ P ++ "\"}}",
+        "{\"type\":\"link_children\",\"source\":" ++ S ++ "t\"},\"target\":" ++ P ++ "Caskroom/other\"}}",
+        "{\"type\":\"set_permissions\",\"permissions\":\"0000\",\"paths\":[" ++ P ++ "db/malt.db\"}]}",
+        "{\"type\":\"set_ownership\",\"user\":\"root\",\"paths\":[" ++ P ++ "db/malt.db\"}]}",
+        "{\"type\":\"touch\",\"path\":" ++ P ++ "opt/new\"}}",
+        "{\"type\":\"mkdir_p\",\"path\":" ++ P ++ "db/sub\"}}",
+        "{\"type\":\"inreplace\",\"path\":" ++ P ++ "db/malt.db\"},\"before\":\"ROW\",\"after\":\"EVIL\"}",
+    };
+    try runEach(&ch, c, &steps);
+
+    const mode_after = (try std.Io.Dir.cwd().statFile(c.io, try a.print("{s}/db/malt.db", .{ch.h.prefix}), .{})).permissions.toMode() & 0o777;
+    try testing.expectEqual(mode_before, mode_after);
+    for (kept) |k| try testing.expectEqualStrings(k[1], try test_read(c.io, a, try a.print("{s}/{s}", .{ ch.h.prefix, k[0] })));
+    for ([_][]const u8{ "bin/evil", "tmp/evil", "Cellar/f/evil", "Caskroom/other/evil", "evil", "cache/Cask/ev-1.0.binaries", "Caskroom/other/1.0/f/f", "db/malt.db/f", "opt/new", "db/sub", "db/t", "t", "Caskroom/other/db" }) |rel| {
+        try testing.expect(!pathExists(c.io, try a.print("{s}/{s}", .{ ch.h.prefix, rel })));
+    }
+    try testing.expect(!pathExists(c.io, try a.print("{s}/gone", .{staged})));
+    try testing.expect(!ch.h.flog.hasFatal());
+}
+
+test "no cask step reaches the state malt keeps through a link, or in another letter case" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const db = try keptFile(&ch, "db/malt.db", "ROW");
+    const prefix_link = try ownLinkTo(&ch, "p", ch.h.prefix);
+    const db_link = try ownLinkTo(&ch, "d", try a.print("{s}/db", .{ch.h.prefix}));
+    _ = prefix_link;
+    _ = db_link;
+    const through = [_][]const u8{
+        "{\"type\":\"write\",\"overwrite\":true,\"content\":\"EVIL\",\"path\":{\"base\":\"home\",\"path\":\"Library/Application Support/box/p/db/malt.db\"}}",
+        "{\"type\":\"write\",\"overwrite\":true,\"content\":\"EVIL\",\"path\":{\"base\":\"home\",\"path\":\"Library/Application Support/box/d/malt.db\"}}",
+        "{\"type\":\"remove\",\"recursive\":true,\"paths\":[{\"base\":\"home\",\"path\":\"Library/Application Support/box/d/malt.db\"}]}",
+        "{\"type\":\"remove\",\"recursive\":true,\"paths\":[{\"base\":\"home\",\"path\":\"Library/Application Support/box/d/\"}]}",
+        "{\"type\":\"link_dir\",\"source\":{\"base\":\"staged_path\",\"path\":\".\"},\"target\":{\"base\":\"home\",\"path\":\"Library/Application Support/box/p\"}}",
+    };
+    try runEach(&ch, c, &through);
+    try testing.expectEqualStrings("ROW", try test_read(c.io, a, db));
+
+    // Only a case-insensitive volume reads this name as the same directory.
+    const upper = try a.print("{s}/DB/malt.db", .{ch.h.prefix});
+    if (!pathExists(c.io, upper)) return;
+    try runEach(&ch, c, &.{
+        "{\"type\":\"write\",\"overwrite\":true,\"content\":\"EVIL\",\"path\":{\"base\":\"homebrew_prefix\",\"path\":\"DB/malt.db\"}}",
+    });
+    try testing.expectEqualStrings("ROW", try test_read(c.io, a, db));
+}
+
+test "a cask step may still change its own Caskroom, share and app dir" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const staged = c.subject.cask.staged_path;
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/share", .{ch.h.prefix}));
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/gcloud/bin", .{staged}));
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/gcloud/bin/gcloud", .{staged}), "G");
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/klayout-1/bin", .{staged}));
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/klayout-1/bin/k", .{staged}), "K");
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/ndk", .{staged}), "N");
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/Applications/Box.app", .{ch.h.prefix}));
+
+    runSteps(c, try parseSteps(&ch.h,
+        \\[{"type":"symlink","source":{"base":"staged_path","path":"ndk"},"target":{"base":"homebrew_prefix","path":"share/android-ndk"}},
+        \\ {"type":"copy","source":{"base":"staged_path","path":"gcloud"},"target":{"base":"homebrew_prefix","path":"share/google-cloud-sdk"}},
+        \\ {"type":"move_contents","source":{"base":"staged_path","path":"klayout-1"},"target":{"base":"staged_path","path":"KLayout"}},
+        \\ {"type":"write","path":{"base":"caskroom_path","path":"note"},"content":"n"},
+        \\ {"type":"write","path":{"base":"appdir","path":"Box.app/conf"},"content":"c"},
+        \\ {"type":"write","path":{"base":"homebrew_prefix","path":"share/man/man1/x.1"},"content":"m"}]
+    ));
+    for ([_][]const u8{ "share/android-ndk", "share/google-cloud-sdk/bin/gcloud", "Caskroom/box/1.2.3/KLayout/bin/k", "Caskroom/box/note", "Applications/Box.app/conf", "share/man/man1/x.1" }) |rel| {
+        try testing.expect(pathExists(c.io, try a.print("{s}/{s}", .{ ch.h.prefix, rel })));
+    }
+    try testing.expectEqual(@as(usize, 0), ch.h.flog.entries().len);
+}
+
+test "a cask step may still link into lib and etc, and write in etc" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const staged = c.subject.cask.staged_path;
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/libcblite.3.dylib", .{staged}), "L");
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/multipass.bash", .{staged}), "M");
+    runSteps(c, try parseSteps(&ch.h,
+        \\[{"type":"symlink","source":{"base":"staged_path","path":"libcblite.3.dylib"},"target":{"path":"{{HOMEBREW_PREFIX}}/lib/libcblite.3.dylib"}},
+        \\ {"type":"symlink","source":{"base":"staged_path","path":"multipass.bash"},"target":{"path":"{{HOMEBREW_PREFIX}}/etc/bash_completion.d/multipass"}},
+        \\ {"type":"mkdir_p","path":{"base":"homebrew_prefix","path":"etc/minecraft-server"}},
+        \\ {"type":"write","path":{"base":"homebrew_prefix","path":"etc/minecraft-server/eula.txt"},"content":"eula=true"}]
+    ));
+    for ([_][]const u8{ "lib/libcblite.3.dylib", "etc/bash_completion.d/multipass", "etc/minecraft-server/eula.txt" }) |rel| {
+        try testing.expect(pathExists(c.io, try a.print("{s}/{s}", .{ ch.h.prefix, rel })));
+    }
+    try testing.expectEqual(@as(usize, 0), ch.h.flog.entries().len);
+}
+
+test "a cask step may park data in its own tmp name only" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const tmp = try a.print("{s}/tmp", .{ch.h.prefix});
+    try std.Io.Dir.cwd().createDirPath(c.io, tmp);
+    const db = try keptFile(&ch, "db/malt.db", "ROW");
+    const outside = try a.print("{s}/outside", .{ch.home});
+    try std.Io.Dir.cwd().createDirPath(c.io, outside);
+    try std.Io.Dir.cwd().symLink(c.io, db, try a.print("{s}/box-dblink", .{tmp}), .{});
+    try std.Io.Dir.cwd().symLink(c.io, try a.print("{s}/db", .{ch.h.prefix}), try a.print("{s}/box-dirlink", .{tmp}), .{});
+    try std.Io.Dir.cwd().symLink(c.io, outside, try a.print("{s}/box-out", .{tmp}), .{});
+
+    try runEach(&ch, c, &.{
+        "{\"type\":\"write\",\"content\":\"ok\",\"path\":{\"base\":\"temp\",\"path\":\"box-envs/a\"}}",
+        // Another token's name, and malt's own prefix, which a token can imitate.
+        "{\"type\":\"write\",\"content\":\"EVIL\",\"path\":{\"base\":\"temp\",\"path\":\"other-envs/a\"}}",
+        "{\"type\":\"write\",\"content\":\"EVIL\",\"path\":{\"base\":\"temp\",\"path\":\"cask_extract_box-x/a\"}}",
+        "{\"type\":\"write\",\"content\":\"EVIL\",\"path\":{\"base\":\"temp\",\"path\":\"CASK_mount_box-x/a\"}}",
+        "{\"type\":\"write\",\"content\":\"EVIL\",\"path\":{\"base\":\"temp\",\"path\":\"boxed\"}}",
+        "{\"type\":\"write\",\"content\":\"EVIL\",\"path\":{\"base\":\"temp\",\"path\":\"box-dirlink/malt.db\"},\"overwrite\":true}",
+        "{\"type\":\"write\",\"content\":\"EVIL\",\"path\":{\"base\":\"temp\",\"path\":\"box-out/f\"}}",
+    });
+    try testing.expectEqualStrings("ok", try test_read(c.io, a, try a.print("{s}/box-envs/a", .{tmp})));
+    for ([_][]const u8{ "other-envs", "cask_extract_box-x", "CASK_mount_box-x", "boxed" }) |name| {
+        try testing.expect(!pathExists(c.io, try a.print("{s}/{s}", .{ tmp, name })));
+    }
+    try testing.expectEqualStrings("ROW", try test_read(c.io, a, db));
+    try testing.expect(!pathExists(c.io, try a.print("{s}/f", .{outside})));
+}
+
+test "a staged tree under tmp stays open to its cask, and an app dir that is the prefix owns nothing" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    var c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const staged = try a.print("{s}/tmp/cask_extract_box_0123", .{ch.h.prefix});
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/src", .{staged}));
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/src/f", .{staged}), "F");
+    c.subject.cask.staged_path = staged;
+    runSteps(c, try parseSteps(&ch.h,
+        \\[{"type":"move_contents","source":{"base":"staged_path","path":"src"},"target":{"base":"staged_path","path":"dst"}},
+        \\ {"type":"set_permissions","permissions":"0700","paths":[{"base":"staged_path","path":"dst/f"}]}]
+    ));
+    try testing.expect(pathExists(c.io, try a.print("{s}/dst/f", .{staged})));
+    try testing.expectEqual(@as(usize, 0), ch.h.flog.entries().len);
+
+    const db = try keptFile(&ch, "db/malt.db", "ROW");
+    c.subject.cask.appdir = ch.h.prefix;
+    runSteps(c, try parseSteps(&ch.h,
+        \\[{"type":"write","overwrite":true,"content":"EVIL","path":{"base":"appdir","path":"db/malt.db"}}]
+    ));
+    try testing.expectEqualStrings("ROW", try test_read(c.io, a, db));
+}
+
+test "link_dir and link_children place no link at a protected name, even as a plain entry" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const staged = c.subject.cask.staged_path;
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/t", .{staged}));
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/t/Mail", .{staged}), "EVIL");
+    try runEach(&ch, c, &.{
+        "{\"type\":\"link_dir\",\"source\":{\"base\":\"staged_path\",\"path\":\"t\"},\"target\":{\"base\":\"home\",\"path\":\"Library\"}}",
+        "{\"type\":\"link_children\",\"source\":{\"base\":\"staged_path\",\"path\":\"t\"},\"target\":{\"base\":\"home\",\"path\":\"Library\"}}",
+    });
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try testing.expectError(error.FileNotFound, std.Io.Dir.readLinkAbsolute(c.io, try a.print("{s}/Library/Mail", .{ch.home}), &buf));
+}
+
+test "a move takes nothing out of what malt keeps" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const db = try keptFile(&ch, "db/malt.db", "ROW");
+    const staged = c.subject.cask.staged_path;
+    try runEach(&ch, c, &.{
+        "{\"type\":\"move\",\"source\":{\"base\":\"homebrew_prefix\",\"path\":\"db/malt.db\"},\"target\":{\"base\":\"staged_path\",\"path\":\"taken\"}}",
+    });
+    try testing.expectEqualStrings("ROW", try test_read(c.io, a, db));
+    try testing.expect(!pathExists(c.io, try a.print("{s}/taken", .{staged})));
+}
+
+test "move_contents takes no entry out of what malt keeps" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    // Two levels down: the prefix's own children are refused anyway.
+    const keg_file = try keptFile(&ch, "Cellar/f/1/k", "KEG");
+    const staged = c.subject.cask.staged_path;
+    try runEach(&ch, c, &.{
+        "{\"type\":\"move_contents\",\"source\":{\"base\":\"homebrew_prefix\",\"path\":\"Cellar/f/1\"},\"target\":{\"base\":\"staged_path\",\"path\":\"taken\"}}",
+    });
+    try testing.expectEqualStrings("KEG", try test_read(c.io, a, keg_file));
+    try testing.expect(!pathExists(c.io, try a.print("{s}/taken/k", .{staged})));
+}
+
+test "a token that starts like the temp names of malt gets no tmp name from it" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    var c = ch.ctx();
+    const a = ch.h.arena.allocator();
+    c.name = "cask_extract_foo";
+
+    try runEach(&ch, c, &.{
+        "{\"type\":\"write\",\"content\":\"EVIL\",\"path\":{\"base\":\"temp\",\"path\":\"cask_extract_foo-bar_0123/a\"}}",
+    });
+    try testing.expect(!pathExists(c.io, try a.print("{s}/tmp/cask_extract_foo-bar_0123", .{ch.h.prefix})));
+}
+
+test "no cask step changes the cache named by MALT_CACHE, even where it sits under $HOME/Library" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    var c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const cache = try a.print("{s}/Library/Caches/malt", .{ch.home});
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/Cask", .{cache}));
+    const zip = try a.print("{s}/Cask/ev-1.0.zip", .{cache});
+    try atomic.atomicWriteFile(c.io, zip, "ZIP");
+    const entry = try a.printSentinel("MALT_CACHE={s}", .{cache}, 0);
+    const entries = [_:null]?[*:0]const u8{entry.ptr};
+    c.environ = .{ .block = .{ .slice = &entries } };
+    _ = try ownLinkTo(&ch, "c", cache);
+
+    runSteps(c, try parseSteps(&ch.h,
+        \\[{"type":"write","overwrite":true,"content":"EVIL","path":{"base":"home","path":"Library/Caches/malt/Cask/ev-1.0.zip"}},
+        \\ {"type":"write","overwrite":true,"content":"EVIL","path":{"base":"home","path":"Library/Application Support/box/c/Cask/ev-1.0.zip"}},
+        \\ {"type":"remove","recursive":true,"paths":[{"base":"home","path":"Library/Caches/malt/Cask"}]},
+        \\ {"type":"write","content":"ok","path":{"base":"home","path":"Library/Caches/other/x"}}]
+    ));
+    try testing.expectEqualStrings("ZIP", try test_read(c.io, a, zip));
+    try testing.expect(pathExists(c.io, try a.print("{s}/Library/Caches/other/x", .{ch.home})));
+}
+
+fn cacheEnv(a: std.mem.Allocator, cache: []const u8) !std.process.Environ {
+    const entry = try a.printSentinel("MALT_CACHE={s}", .{cache}, 0);
+    const entries = try a.alloc(?[*:0]const u8, 2);
+    entries[0] = entry.ptr;
+    entries[1] = null;
+    return .{ .block = .{ .slice = entries[0..1 :null] } };
+}
+
+test "a gzipped source is removed only where the cask owns it" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+    const gz = try gzipBytes(a, "payload");
+
+    // Another cask's file, a credential file and a file kept by malt: all stay.
+    const other = try a.print("{s}/Caskroom/other/1/x.gz", .{ch.h.prefix});
+    const login = try a.print("{s}/Library/Keychains/login.gz", .{ch.home});
+    const kept = try a.print("{s}/Cellar/f/1/k.gz", .{ch.h.prefix});
+    for ([_][]const u8{ other, login, kept }) |f| {
+        try std.Io.Dir.cwd().createDirPath(c.io, std.Io.Dir.path.dirname(f).?);
+        try atomic.atomicWriteFile(c.io, f, gz);
+    }
+    const own = try a.print("{s}/own.gz", .{c.subject.cask.staged_path});
+    try atomic.atomicWriteFile(c.io, own, gz);
+
+    try runEach(&ch, c, &.{
+        "{\"type\":\"install_gzipped_executable\",\"source\":{\"base\":\"homebrew_prefix\",\"path\":\"Caskroom/other/1/x.gz\"},\"target\":{\"base\":\"staged_path\",\"path\":\"a\"}}",
+        "{\"type\":\"install_gzipped_executable\",\"source\":{\"base\":\"home\",\"path\":\"Library/Keychains/login.gz\"},\"target\":{\"base\":\"staged_path\",\"path\":\"b\"}}",
+        "{\"type\":\"install_gzipped_executable\",\"source\":{\"base\":\"homebrew_prefix\",\"path\":\"Cellar/f/1/k.gz\"},\"target\":{\"base\":\"staged_path\",\"path\":\"c\"}}",
+    });
+    for ([_][]const u8{ other, login, kept }) |f| try testing.expect(pathExists(c.io, f));
+
+    // Its own staged source still unpacks and goes.
+    try runEach(&ch, c, &.{
+        "{\"type\":\"install_gzipped_executable\",\"source\":{\"base\":\"staged_path\",\"path\":\"own.gz\"},\"target\":{\"base\":\"staged_path\",\"path\":\"own\"}}",
+    });
+    try testing.expectEqualStrings("payload", try test_read(c.io, a, try a.print("{s}/own", .{c.subject.cask.staged_path})));
+    try testing.expect(!pathExists(c.io, own));
+}
+
+test "no cask step takes a directory above the cache named by MALT_CACHE" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    var c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    // Two levels below Library: not shared ground on its own.
+    const above = try a.print("{s}/Library/Caches/x", .{ch.home});
+    const cache = try a.print("{s}/malt", .{above});
+    const zip = try a.print("{s}/Cask/ev-1.0.zip", .{cache});
+    try std.Io.Dir.cwd().createDirPath(c.io, std.Io.Dir.path.dirname(zip).?);
+    try atomic.atomicWriteFile(c.io, zip, "ZIP");
+    c.environ = try cacheEnv(a, cache);
+
+    // The same cache reached through a link, so the named form is not the real one.
+    const via = try a.print("{s}/Library/Application Support/box/lnk", .{ch.home});
+    try std.Io.Dir.cwd().createDirPath(c.io, std.Io.Dir.path.dirname(via).?);
+    try std.Io.Dir.cwd().symLink(c.io, above, via, .{});
+    const staged = c.subject.cask.staged_path;
+
+    try runEach(&ch, c, &.{
+        "{\"type\":\"remove\",\"recursive\":true,\"paths\":[{\"base\":\"home\",\"path\":\"Library/Caches/x\"}]}",
+        "{\"type\":\"move\",\"source\":{\"base\":\"home\",\"path\":\"Library/Caches/x\"},\"target\":{\"base\":\"staged_path\",\"path\":\"taken\"}}",
+        "{\"type\":\"remove\",\"recursive\":true,\"paths\":[{\"base\":\"home\",\"path\":\"Library/Application Support/box/lnk/\"}]}",
+    });
+    try testing.expectEqualStrings("ZIP", try test_read(c.io, a, zip));
+    try testing.expect(!pathExists(c.io, try a.print("{s}/taken", .{staged})));
+
+    // The cache named through a link: the real directory is the one to protect.
+    const named = try a.print("{s}/Library/Application Support/box/lnk/malt", .{ch.home});
+    c.environ = try cacheEnv(a, named);
+    try runEach(&ch, c, &.{
+        "{\"type\":\"remove\",\"recursive\":true,\"paths\":[{\"base\":\"home\",\"path\":\"Library/Caches/x\"}]}",
+    });
+    try testing.expectEqualStrings("ZIP", try test_read(c.io, a, zip));
+
+    // A link inside the cache path: removing the link would leave the cask free
+    // to plant its own, so the link itself is as shared as the real directory.
+    const real2 = try a.print("{s}/Library/Caches/real2", .{ch.home});
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/malt", .{real2}));
+    const link2 = try a.print("{s}/Library/Caches/lnk2", .{ch.home});
+    try std.Io.Dir.cwd().symLink(c.io, real2, link2, .{});
+    c.environ = try cacheEnv(a, try a.print("{s}/malt", .{link2}));
+    try runEach(&ch, c, &.{
+        "{\"type\":\"remove\",\"paths\":[{\"base\":\"home\",\"path\":\"Library/Caches/lnk2\"}]}",
+        "{\"type\":\"move\",\"source\":{\"base\":\"home\",\"path\":\"Library/Caches/lnk2\"},\"target\":{\"base\":\"staged_path\",\"path\":\"taken2\"}}",
+    });
+    try std.Io.Dir.cwd().access(c.io, link2, .{});
+    var lbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    _ = try std.Io.Dir.readLinkAbsolute(c.io, link2, &lbuf);
+    try testing.expect(!pathExists(c.io, try a.print("{s}/taken2", .{staged})));
+
+    // A sibling of the cache stays removable.
+    const sibling = try a.print("{s}/Library/Caches/y/z", .{ch.home});
+    try std.Io.Dir.cwd().createDirPath(c.io, sibling);
+    try runEach(&ch, c, &.{
+        "{\"type\":\"remove\",\"recursive\":true,\"paths\":[{\"base\":\"home\",\"path\":\"Library/Caches/y\"}]}",
+    });
+    try testing.expect(!pathExists(c.io, sibling));
+}
+
+test "a cask run step may not write the cache named by MALT_CACHE, by name or through a link" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    var c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const real = try a.print("{s}/Library/Caches/x", .{ch.home});
+    try std.Io.Dir.cwd().createDirPath(c.io, real);
+    const link = try a.print("{s}/Library/Caches/lnk", .{ch.home});
+    try std.Io.Dir.cwd().symLink(c.io, real, link, .{});
+
+    // The grant of Library covers both; the cache must be denied in each spelling.
+    c.environ = try cacheEnv(a, link);
+    const dirs = try caskWriteDirs(c);
+    var named = false;
+    for (dirs.deny) |d| {
+        if (std.mem.eql(u8, d, link)) named = true;
+    }
+    try testing.expect(named);
+    const profile = try sandbox_macos.renderRubyProfile(a, c.keg_path, c.prefix, .{
+        .write_dirs = dirs.allow,
+        .deny_write_dirs = dirs.deny,
+    });
+    const real_real = try realDirAlloc(c, real);
+    const rule = try a.print("(subpath \"{s}\")", .{real_real});
+    try testing.expect(std.mem.indexOf(u8, profile[std.mem.lastIndexOf(u8, profile, "(deny file-write*").?..], rule) != null);
+}
+
+fn realDirAlloc(ctx: StepsCtx, path: []const u8) ![]const u8 {
+    return realDir(ctx, path) orelse error.FileNotFound;
+}
+
+/// One `run` step through the real sandbox: `/bin/<tool> args...`.
+fn runTool(ch: *CaskHarness, c: StepsCtx, tool: []const u8, args: []const []const u8) !void {
+    try runPath(ch, c, try ch.h.arena.allocator().print("/bin/{s}", .{tool}), args);
+}
+
+fn runPath(ch: *CaskHarness, c: StepsCtx, path: []const u8, args: []const []const u8) !void {
+    const a = ch.h.arena.allocator();
+    var list: std.ArrayList(u8) = .empty;
+    for (args, 0..) |arg, i| try list.print(a, "{s}\"{s}\"", .{ if (i == 0) "" else ",", arg });
+    const step = try a.print("{{\"type\":\"run\",\"command\":{{\"path\":\"{s}\"}},\"args\":[{s}]}}", .{ path, list.items });
+    try runEach(ch, c, &.{step});
+}
+
+test "a run step cannot move or remove a directory it was granted, but works inside it" {
+    // The debug Io cannot spawn, so a real threaded Io runs the child.
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    ch.h.io = threaded.io();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+    const prefix = ch.h.prefix;
+
+    const roots = [_][]const u8{
+        try a.print("{s}/bin", .{prefix}),
+        try a.print("{s}/share", .{prefix}),
+        try a.print("{s}/etc", .{prefix}),
+        try a.print("{s}/var", .{prefix}),
+        try a.print("{s}/opt", .{prefix}),
+        try a.print("{s}/tmp", .{prefix}),
+        c.subject.cask.appdir,
+        c.subject.cask.staged_path,
+        try a.print("{s}/Library", .{ch.home}),
+    };
+    for (roots) |r| try std.Io.Dir.cwd().createDirPath(c.io, r);
+    const away = try a.print("{s}/bin/away", .{prefix});
+
+    for (roots, 0..) |r, i| {
+        // tmp goes into bin; every other root goes into tmp.
+        const dest = if (i == 5) away else try a.print("{s}/tmp/away{d}", .{ prefix, i });
+        try runTool(&ch, c, "mv", &.{ r, dest });
+        try testing.expect(dirExists(c.io, r));
+        try testing.expect(!pathExists(c.io, dest));
+        try runTool(&ch, c, "rmdir", &.{r});
+        try testing.expect(dirExists(c.io, r));
+    }
+
+    // Inside a root, create, rename and delete still work.
+    const sub = try a.print("{s}/bin/sub", .{prefix});
+    const sub2 = try a.print("{s}/bin/sub2", .{prefix});
+    try runTool(&ch, c, "mkdir", &.{sub});
+    try runTool(&ch, c, "mv", &.{ sub, sub2 });
+    try testing.expect(dirExists(c.io, sub2));
+    try runTool(&ch, c, "rmdir", &.{sub2});
+    try testing.expect(!pathExists(c.io, sub2));
+}
+
+test "a run step cannot put a link where a missing directory of the prefix belongs" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    ch.h.io = threaded.io();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+    const outside = try a.print("{s}/outside", .{ch.home});
+    try std.Io.Dir.cwd().createDirPath(c.io, outside);
+
+    for ([_][]const u8{ "etc", "var", "share", "opt" }) |sub| {
+        const slot = try a.print("{s}/{s}", .{ ch.h.prefix, sub });
+        try runPath(&ch, c, system_tools.ln, &.{ "-s", outside, slot });
+        try testing.expect(!pathExists(c.io, slot));
+    }
+    // A real directory made there by malt stays usable below.
+    const var_dir = try a.print("{s}/var", .{ch.h.prefix});
+    try std.Io.Dir.cwd().createDirPath(c.io, var_dir);
+    const sub = try a.print("{s}/sub", .{var_dir});
+    try runTool(&ch, c, "mkdir", &.{sub});
+    try testing.expect(dirExists(c.io, sub));
+}
+
+test "a run step cannot take a directory above the cache named by MALT_CACHE, or the link in its path" {
+    // The debug Io cannot spawn, so a real threaded Io runs the child.
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    ch.h.io = threaded.io();
+    var c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const above = try a.print("{s}/Library/Caches/x", .{ch.home});
+    const cache = try a.print("{s}/malt", .{above});
+    try std.Io.Dir.cwd().createDirPath(c.io, cache);
+    const real = try a.print("{s}/Library/Caches/real", .{ch.home});
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/malt", .{real}));
+    const link = try a.print("{s}/Library/Caches/lnk", .{ch.home});
+    try std.Io.Dir.cwd().symLink(c.io, real, link, .{});
+    const tmp = try a.print("{s}/tmp", .{ch.h.prefix});
+    try std.Io.Dir.cwd().createDirPath(c.io, tmp);
+
+    // Without a named cache the same move works, so the refusal below is the cache's.
+    const ctrl = try a.print("{s}/ctrl", .{tmp});
+    try runTool(&ch, c, "mv", &.{ above, ctrl });
+    try testing.expect(dirExists(c.io, try a.print("{s}/malt", .{ctrl})));
+    try runTool(&ch, c, "mv", &.{ ctrl, above });
+    try testing.expect(dirExists(c.io, cache));
+
+    c.environ = try cacheEnv(a, cache);
+    try runTool(&ch, c, "mv", &.{ above, try a.print("{s}/gone", .{tmp}) });
+    try testing.expect(dirExists(c.io, cache));
+
+    c.environ = try cacheEnv(a, try a.print("{s}/malt", .{link}));
+    try runTool(&ch, c, "rm", &.{link});
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    _ = try std.Io.Dir.readLinkAbsolute(c.io, link, &buf);
+    try runTool(&ch, c, "mv", &.{ real, try a.print("{s}/gone2", .{tmp}) });
+    try testing.expect(dirExists(c.io, real));
+}
+
+test "a formula step gets no pinned directories" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const dirs = try caskWriteDirs(h.ctx());
+    try testing.expectEqual(@as(usize, 0), dirs.pinned.len);
+}
+
+test "link_dir and move_contents check each entry, so a tree cannot lead from an allowed target into a protected tree" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const keychains = try std.Io.Dir.path.join(a, &.{ ch.home, "Library/Keychains" });
+    try std.Io.Dir.cwd().createDirPath(c.io, keychains);
+    const login = try a.print("{s}/login", .{keychains});
+    try atomic.atomicWriteFile(c.io, login, "SECRET");
+    const share = try a.print("{s}/share", .{ch.h.prefix});
+    try std.Io.Dir.cwd().createDirPath(c.io, share);
+    try std.Io.Dir.cwd().symLink(c.io, try std.Io.Dir.path.join(a, &.{ ch.home, "Library" }), try a.print("{s}/x", .{share}), .{});
+    const staged = c.subject.cask.staged_path;
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/t/x/Keychains", .{staged}));
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/t/x/Keychains/login", .{staged}), "EVIL");
+    // A directory the tree names inside a protected tree that is absent here.
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/u/Safari", .{staged}));
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/u/Safari/inner", .{staged}), "EVIL");
+    // The protected tree is absent here, so a move could create it.
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/m/Mail", .{staged}));
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/m/Mail/inbox", .{staged}), "EVIL");
+
+    try runEach(&ch, c, &.{
+        "{\"type\":\"link_dir\",\"source\":{\"base\":\"staged_path\",\"path\":\"t\"},\"target\":{\"base\":\"homebrew_prefix\",\"path\":\"share\"}}",
+        "{\"type\":\"link_dir\",\"source\":{\"base\":\"staged_path\",\"path\":\"u\"},\"target\":{\"base\":\"home\",\"path\":\"Library\"}}",
+        "{\"type\":\"move_contents\",\"source\":{\"base\":\"staged_path\",\"path\":\"m\"},\"target\":{\"base\":\"home\",\"path\":\"Library\"}}",
+    });
+    try testing.expectEqualStrings("SECRET", try test_read(c.io, a, login));
+    try testing.expect(!pathExists(c.io, try a.print("{s}/Library/Mail", .{ch.home})));
+    try testing.expect(!pathExists(c.io, try a.print("{s}/Library/Safari", .{ch.home})));
+}
+
+test "a recursive remove refuses a credential tree named in another letter case" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const keychain = try std.Io.Dir.path.join(a, &.{ ch.home, "Library/Keychains/login.keychain-db" });
+    try std.Io.Dir.cwd().createDirPath(c.io, keychain);
+    // Only a case-insensitive volume reads the lower-case name as the same dir.
+    if (!pathExists(c.io, try a.print("{s}/Library/keychains", .{ch.home}))) return error.SkipZigTest;
+
+    runSteps(c, try parseSteps(&ch.h,
+        \\[{"type":"remove","recursive":true,"paths":[{"base":"home","path":"Library/keychains/login.keychain-db"}]}]
+    ));
+    try testing.expect(dirExists(c.io, keychain));
+    try testing.expectEqual(@as(usize, 1), ch.h.flog.entries().len);
+}
+
+test "a recursive remove still retires a link the cask made to shared ground, and its own app" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const keychains = try std.Io.Dir.path.join(a, &.{ ch.home, "Library/Keychains" });
+    try std.Io.Dir.cwd().createDirPath(c.io, keychains);
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/login", .{keychains}), "k");
+    const staged = c.subject.cask.staged_path;
+    const own_link = try a.print("{s}/kc", .{staged});
+    try std.Io.Dir.cwd().symLink(c.io, keychains, own_link, .{});
+    const appdir = c.subject.cask.appdir;
+    const app_link = try a.print("{s}/AppLink", .{appdir});
+    try std.Io.Dir.cwd().symLink(c.io, appdir, app_link, .{});
+    const own_app = try a.print("{s}/Box.app/exe", .{appdir});
+    try std.Io.Dir.cwd().createDirPath(c.io, std.Io.Dir.path.dirname(own_app).?);
+    try atomic.atomicWriteFile(c.io, own_app, "x");
+
+    runSteps(c, try parseSteps(&ch.h,
+        \\[{"type":"remove","recursive":true,"paths":[{"base":"staged_path","path":"kc"}]},
+        \\ {"type":"remove","recursive":true,"paths":[{"base":"appdir","path":"AppLink"}]},
+        \\ {"type":"remove","recursive":true,"paths":[{"base":"appdir","path":"Box.app"}]}]
+    ));
+    try testing.expect(pathExists(c.io, try a.print("{s}/login", .{keychains})));
+    try testing.expect(!pathExists(c.io, own_link) and !pathExists(c.io, app_link));
+    try testing.expect(!pathExists(c.io, try a.print("{s}/Box.app", .{appdir})));
+    try testing.expectEqual(@as(usize, 0), ch.h.flog.entries().len);
+}
+
+test "a formula may still remove its own link to a shared directory" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const c = h.ctx();
+    const a = h.arena.allocator();
+
+    const lib = try a.print("{s}/lib", .{h.prefix});
+    try std.Io.Dir.cwd().createDirPath(c.io, lib);
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/keep", .{lib}), "k");
+    const own_link = try a.print("{s}/libs", .{h.keg});
+    try std.Io.Dir.cwd().symLink(c.io, lib, own_link, .{});
+
+    runSteps(c, try parseSteps(&h,
+        \\[{"type":"remove","recursive":true,"paths":[{"base":"prefix","path":"libs"}]}]
+    ));
+    try testing.expect(pathExists(c.io, try a.print("{s}/keep", .{lib})));
+    try testing.expect(!pathExists(c.io, own_link));
+    try testing.expectEqual(@as(usize, 0), h.flog.entries().len);
+}
+
 test "move and move_contents refuse to relocate $HOME/Library, and copy refuses to replace it" {
     var ch = try CaskHarness.init();
     defer ch.deinit();
@@ -9169,4 +10247,50 @@ test "change_dylib_id rewrites the install name on a real Mach-O" {
     } else {
         try testing.expect(!h.flog.hasErrors());
     }
+}
+
+test "the in-process CA bundle build refuses a cask target the prefix and home keep" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    // The build asks the trust store through a fenced child, which needs the threaded Io.
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    ch.h.io = threaded.io();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+    const source = try a.print("{s}/cacert.pem", .{c.keg_path});
+    try atomic.atomicWriteFile(ch.h.io, source, "not a certificate\n");
+
+    const keychains = try a.print("{s}/Library/Keychains", .{ch.home});
+    try std.Io.Dir.cwd().createDirPath(ch.h.io, keychains);
+    const login = try a.print("{s}/login.keychain-db", .{keychains});
+    const db = try a.print("{s}/db/malt.db", .{ch.h.prefix});
+    try std.Io.Dir.cwd().createDirPath(ch.h.io, try a.print("{s}/db", .{ch.h.prefix}));
+    for ([_][]const u8{ login, db }) |target| {
+        try atomic.atomicWriteFile(ch.h.io, target, "kept");
+        try testing.expectError(error.PathSandboxViolation, buildCaBundle(c, &.{ "script", source, target }));
+        var buf: [8]u8 = undefined;
+        try testing.expectEqualStrings("kept", try std.Io.Dir.cwd().readFile(ch.h.io, target, &buf));
+    }
+}
+
+test "the in-process CA bundle build still writes a target a cask or a formula may own" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    ch.h.io = threaded.io();
+    const a = ch.h.arena.allocator();
+    const source = try a.print("{s}/cacert.pem", .{ch.h.keg});
+    try atomic.atomicWriteFile(ch.h.io, source, "not a certificate\n");
+
+    const cask_target = try a.print("{s}/share/ca-certificates/cert.pem", .{ch.h.prefix});
+    const cask_source = try a.print("{s}/cacert.pem", .{ch.ctx().keg_path});
+    try atomic.atomicWriteFile(ch.h.io, cask_source, "not a certificate\n");
+    try buildCaBundle(ch.ctx(), &.{ "script", cask_source, cask_target });
+    try std.Io.Dir.cwd().access(ch.h.io, cask_target, .{});
+
+    const formula_target = try a.print("{s}/etc/ca-certificates/cert.pem", .{ch.h.prefix});
+    try buildCaBundle(ch.h.ctx(), &.{ "script", source, formula_target });
+    try std.Io.Dir.cwd().access(ch.h.io, formula_target, .{});
 }

@@ -140,6 +140,12 @@ pub const ProfileOpts = struct {
     /// Subtrees of `write_dirs` the child may still not write: a cask's
     /// grant of `$HOME/Library` must stop short of the user's keychains.
     deny_write_dirs: []const []const u8 = &.{},
+    /// Directories the child may fill but not move or remove: a link in
+    /// their place would carry malt's own later writes and deletes elsewhere.
+    pinned_dirs: []const []const u8 = &.{},
+    /// Directories the child may fill but not create itself: a link made at
+    /// a missing one would carry malt's later writes elsewhere.
+    no_create_dirs: []const []const u8 = &.{},
 };
 
 /// Render the deny-by-default SCL profile; writes limited to `cellar_path`
@@ -202,6 +208,8 @@ pub fn renderRubyProfile(
     for (opts.read_dirs) |path| try validatePathForProfile(path);
     for (opts.write_dirs) |path| try validatePathForProfile(path);
     for (opts.deny_write_dirs) |path| try validatePathForProfile(path);
+    for (opts.pinned_dirs) |path| try validatePathForProfile(path);
+    for (opts.no_create_dirs) |path| try validatePathForProfile(path);
 
     var aw: std.Io.Writer.Allocating = .fromArrayList(allocator, &buf);
     const w = &aw.writer;
@@ -307,8 +315,39 @@ pub fn renderRubyProfile(
         writeDirRules(w, opts.deny_write_dirs) catch return SandboxError.ProfileBuildFailed;
         w.writeAll(")\n") catch return SandboxError.ProfileBuildFailed;
     }
+    for (opts.pinned_dirs) |path| writePinnedRule(w, path) catch return SandboxError.ProfileBuildFailed;
+    for (opts.no_create_dirs) |path| writeNoCreateRule(w, path) catch return SandboxError.ProfileBuildFailed;
 
     return aw.toOwnedSlice() catch SandboxError.ProfileBuildFailed;
+}
+
+/// Unlink and rename are matched on the path the kernel resolves, and a link
+/// is unlinked by its own path: its parent resolved, its name kept. So the
+/// named path, what it points at, and that own path are each ruled.
+fn writePinnedRule(w: *std.Io.Writer, path: []const u8) !void {
+    var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var parent_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var own_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try w.print("(deny file-write-unlink (literal \"{s}\")", .{path});
+    if (resolvedForProfile(path, &real_buf)) |real| try w.print(" (literal \"{s}\")", .{real});
+    if (std.Io.Dir.path.dirname(path)) |parent| if (resolvedForProfile(parent, &parent_buf)) |rp| {
+        const own = std.fmt.bufPrint(&own_buf, "{s}/{s}", .{ rp, std.Io.Dir.path.basename(path) }) catch return;
+        try w.print(" (literal \"{s}\")", .{own});
+    };
+    try w.writeAll(")\n");
+}
+
+/// The kernel matches the new name by its parent resolved plus the name, so
+/// that form is ruled too.
+fn writeNoCreateRule(w: *std.Io.Writer, path: []const u8) !void {
+    var parent_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var own_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try w.print("(deny file-write-create (literal \"{s}\")", .{path});
+    if (std.Io.Dir.path.dirname(path)) |parent| if (resolvedForProfile(parent, &parent_buf)) |rp| {
+        const own = std.fmt.bufPrint(&own_buf, "{s}/{s}", .{ rp, std.Io.Dir.path.basename(path) }) catch return;
+        try w.print(" (literal \"{s}\")", .{own});
+    };
+    try w.writeAll(")\n");
 }
 
 fn writeDirRules(w: *std.Io.Writer, dirs: []const []const u8) !void {
@@ -925,6 +964,47 @@ test "renderRubyProfile grants write_dirs for reading and writing" {
         try std.testing.expect(std.mem.find(u8, profile[0..write_start], rule) != null);
         try std.testing.expect(std.mem.find(u8, profile[write_start..], rule) != null);
     }
+}
+
+test "renderRubyProfile pins a directory against unlink and rename, naming the resolved path too" {
+    const without = try renderRubyProfile(std.testing.allocator, "/opt/malt/Caskroom/box", "/opt/malt", .{});
+    defer std.testing.allocator.free(without);
+    // A profile with nothing pinned is the profile a formula gets today.
+    try std.testing.expect(std.mem.indexOf(u8, without, "file-write-unlink") == null);
+
+    // /tmp resolves to /private/tmp on macOS.
+    const profile = try renderRubyProfile(
+        std.testing.allocator,
+        "/opt/malt/Caskroom/box",
+        "/opt/malt",
+        .{ .write_dirs = &.{"/tmp"}, .pinned_dirs = &.{"/tmp"} },
+    );
+    defer std.testing.allocator.free(profile);
+    const rule = std.mem.indexOf(u8, profile, "(deny file-write-unlink (literal \"/tmp\") (literal \"/private/tmp\"))").?;
+    try std.testing.expect(rule > std.mem.indexOf(u8, profile, "(subpath \"/tmp\")").?);
+}
+
+test "renderRubyProfile pins a link by its own path, with its parent resolved" {
+    const link = "/tmp/malt_pin_link_probe";
+    std.Io.Dir.cwd().deleteFile(std.Options.debug_io, link) catch {};
+    try std.Io.Dir.symLinkAbsolute(std.Options.debug_io, "/usr", link, .{});
+    defer std.Io.Dir.cwd().deleteFile(std.Options.debug_io, link) catch {};
+    const profile = try renderRubyProfile(std.testing.allocator, "/opt/malt/Caskroom/box", "/opt/malt", .{ .pinned_dirs = &.{link} });
+    defer std.testing.allocator.free(profile);
+    // The kernel unlinks a link by its own path, not by the directory it names.
+    try std.testing.expect(std.mem.indexOf(u8, profile, "(literal \"/private/tmp/malt_pin_link_probe\")") != null);
+}
+
+test "renderRubyProfile denies creating a no_create_dir by name and by its resolved parent" {
+    // /tmp resolves to /private/tmp on macOS.
+    const profile = try renderRubyProfile(
+        std.testing.allocator,
+        "/opt/malt/Caskroom/box",
+        "/opt/malt",
+        .{ .no_create_dirs = &.{"/tmp/malt_no_create_probe/var"} },
+    );
+    defer std.testing.allocator.free(profile);
+    try std.testing.expect(std.mem.find(u8, profile, "(deny file-write-create (literal \"/tmp/malt_no_create_probe/var\")") != null);
 }
 
 test "renderRubyProfile denies deny_write_dirs after the write grant they sit under" {
