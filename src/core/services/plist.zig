@@ -338,7 +338,7 @@ fn writeCalField(writer: *std.Io.Writer, indent: []const u8, key: []const u8, va
     try writer.print("{s}    <key>{s}</key>\n{s}    <integer>{d}</integer>\n", .{ indent, key, indent, v });
 }
 
-fn writeEscaped(writer: *std.Io.Writer, s: []const u8) !void {
+pub fn writeEscaped(writer: *std.Io.Writer, s: []const u8) !void {
     for (s) |c| {
         switch (c) {
             '&' => try writer.writeAll("&amp;"),
