@@ -4,6 +4,119 @@ All notable changes to this project will be documented in this file.
 
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The changelog is generated and managed by [sley](https://github.com/indaco/sley).
 
+## v0.25.10 - 2026-12-18
+
+### Highlights
+
+v0.25.10 is a security release. It makes malt stricter about what a cask may change on your Mac. We recommend that you update. It also fixes problems with cask downloads and disk images.
+
+- **Disk images with a license.** Casks whose disk image includes a license agreement now install and upgrade without a hidden prompt. malt tells you that the agreement was not shown. Thanks to [@Word2VecT](https://github.com/Word2VecT), who reported this and contributed the first fix.
+- **Enough space before an upgrade.** For these casks, malt checks the free disk space before it removes the installed app.
+- **Casks over plain `http`.** These downloads no longer crash malt. A download that ends too early now fails, and malt does not keep the incomplete file.
+
+#### Upgrading
+
+```bash
+mt version update             # standalone install
+brew upgrade --cask malt      # Homebrew install
+```
+
+New to malt? Use the installer or Homebrew:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/indaco/malt/main/scripts/install.sh | bash
+
+# or
+brew install --cask indaco/tap/malt
+```
+
+---
+
+### 🩹 Fixes
+
+- **cask:** install unpinned licensed disk images unattended ([b699ac99](https://github.com/indaco/malt/commit/b699ac99)) ([#1306](https://github.com/indaco/malt/pull/1306))
+- **net:** download casks over plain http without crashing ([71599b0f](https://github.com/indaco/malt/commit/71599b0f)) ([#1305](https://github.com/indaco/malt/pull/1305))
+- **cask:** mount disk images with embedded licenses ([d7e03564](https://github.com/indaco/malt/commit/d7e03564)) ([#1301](https://github.com/indaco/malt/pull/1301))
+- **cask:** validate cask app names ([d6913121](https://github.com/indaco/malt/commit/d6913121))
+
+### 📖 Documentation
+
+- **benchmark:** update results 2026-12-15 ([1b2d849a](https://github.com/indaco/malt/commit/1b2d849a)) ([#1302](https://github.com/indaco/malt/pull/1302))
+- **benchmark:** update results 2026-12-08 ([e6908eee](https://github.com/indaco/malt/commit/e6908eee)) ([#1299](https://github.com/indaco/malt/pull/1299))
+- **benchmark:** update results 2026-11-30 ([c556742a](https://github.com/indaco/malt/commit/c556742a)) ([#1296](https://github.com/indaco/malt/pull/1296))
+
+### ✅ Tests
+
+- **cask:** define the upgrade test helpers once ([fe9af721](https://github.com/indaco/malt/commit/fe9af721))
+- **tui:** retry the paste check when the runner stalls ([42fe132a](https://github.com/indaco/malt/commit/42fe132a)) ([#1304](https://github.com/indaco/malt/pull/1304))
+
+### 🏡 Chores
+
+- **hooks:** catch build, spawn and commit-message errors before they leave the machine ([bde60575](https://github.com/indaco/malt/commit/bde60575)) ([#1295](https://github.com/indaco/malt/pull/1295))
+
+### 🤖 CI
+
+- **scripts:** keep the shell lint green on current tool releases ([aad17f9d](https://github.com/indaco/malt/commit/aad17f9d)) ([#1303](https://github.com/indaco/malt/pull/1303))
+- bump taiki-e/install-action from 2.88.0 to 2.90.11 ([0af293ae](https://github.com/indaco/malt/commit/0af293ae)) ([#1298](https://github.com/indaco/malt/pull/1298))
+- bump sigstore/cosign-installer from 4.1.2 to 4.1.4 ([f9582046](https://github.com/indaco/malt/commit/f9582046)) ([#1297](https://github.com/indaco/malt/pull/1297))
+
+### ❤️ Contributors
+
+- [@indaco](https://github.com/indaco)
+- [@github-actions[bot]](https://github.com/github-actions[bot])
+- [@Word2VecT](https://github.com/Word2VecT)
+- [@dependabot[bot]](https://github.com/dependabot[bot])
+
+## v0.25.9 - 2026-11-28
+
+### Highlights
+
+v0.25.9 is a fix release: PHP installs, DMG casks and `mt doctor` work more reliably.
+
+- **PHP extensions on a relocated install.** `pecl` and `pear` work after malt relocates a PHP bottle, and malt repairs a damaged PEAR configuration.
+- **PHP with a long prefix.** A PHP install with a long prefix now finishes, and malt tells you that `pecl` and `pear` are not set up.
+- **DMG casks when the disk image service is busy.** malt retries the attach, and a failed attach no longer blocks later installs until a reboot.
+- **Correct relocation results.** A bottle or archive can no longer change the relocation result that `mt doctor` shows for its keg.
+
+#### Upgrading
+
+```bash
+mt version update             # standalone install
+brew upgrade --cask malt      # Homebrew install
+```
+
+New to malt? Use the installer or Homebrew:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/indaco/malt/main/scripts/install.sh | bash
+
+# or
+brew install --cask indaco/tap/malt
+```
+
+---
+
+### 🩹 Fixes
+
+- **cellar:** stop an archive from blocking malt's own keg markers ([2d1005871](https://github.com/indaco/malt/commit/2d1005871)) ([#1294](https://github.com/indaco/malt/pull/1294))
+- **cellar:** stop a bottle from marking its own keg as unrelocated ([49212b67e](https://github.com/indaco/malt/commit/49212b67e)) ([#1293](https://github.com/indaco/malt/pull/1293))
+- **install:** finish a php install with a long prefix and say that pecl and pear are not set up ([fcc1f51c6](https://github.com/indaco/malt/commit/fcc1f51c6)) ([#1291](https://github.com/indaco/malt/pull/1291))
+- **install:** keep pecl and pear working after a php bottle is relocated ([f64ab8f17](https://github.com/indaco/malt/commit/f64ab8f17)) ([#1290](https://github.com/indaco/malt/pull/1290))
+- **cask:** keep a busy disk image service from leaving DMG casks uninstallable until reboot ([52d2a0ff4](https://github.com/indaco/malt/commit/52d2a0ff4)) ([#1285](https://github.com/indaco/malt/pull/1285))
+
+### 📖 Documentation
+
+- **benchmark:** update results 2026-11-23 ([397260d77](https://github.com/indaco/malt/commit/397260d77)) ([#1289](https://github.com/indaco/malt/pull/1289))
+
+### ✅ Tests
+
+- **install:** keep the remaining install tests off the network ([0eed71356](https://github.com/indaco/malt/commit/0eed71356)) ([#1286](https://github.com/indaco/malt/pull/1286))
+
+### ❤️ Contributors
+
+- [@indaco](https://github.com/indaco)
+- [@github-actions[bot]](https://github.com/github-actions[bot])
+
 ## v0.25.8 - 2026-11-20
 
 ### Highlights
