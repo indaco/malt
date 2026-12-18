@@ -230,12 +230,17 @@ pub fn parseRubyFormula(rb_content: []const u8) ?RubyFormulaInfo {
     }
 
     if (url != null and sum != null) {
-        if (!hasOnlyExpandableInterpolations(url.?)) return null;
         // Homebrew treats `version` as optional when the tag is encoded
         // in the URL. Mirror that: derive it from the release-asset or
         // archive-tag path so common tap shapes (top-level url+sha256,
         // no `version` line) still install.
         const final_version = version orelse deriveVersionFromUrl(url.?) orelse return null;
+        var rest = url.?;
+        while (std.mem.find(u8, rest, "#{")) |i| {
+            const end = (std.mem.findScalarPos(u8, rest, i, '}') orelse return null) + 1;
+            _ = @import("args.zig").urlField(rest[i..end], final_version, arch_token) orelse return null;
+            rest = rest[end..];
+        }
         return .{
             .version = final_version,
             .revision = revision,
@@ -425,23 +430,6 @@ fn isForeignOpener(line: []const u8) bool {
         std.mem.startsWith(u8, line, "elsif ") or
         std.mem.startsWith(u8, line, "unless ");
     return conditional and std.mem.find(u8, line, "MacOS.version") != null;
-}
-
-/// `interpolateUrl` expands only these two; any other `#{...}` would reach
-/// the fetch as a literal `#` that truncates the url.
-fn hasOnlyExpandableInterpolations(url: []const u8) bool {
-    const version_needle = "#" ++ "{version}";
-    const arch_needle = "#" ++ "{arch}";
-    var rest = url;
-    while (std.mem.find(u8, rest, "#{")) |i| {
-        rest = rest[i..];
-        if (std.mem.startsWith(u8, rest, version_needle)) {
-            rest = rest[version_needle.len..];
-        } else if (std.mem.startsWith(u8, rest, arch_needle)) {
-            rest = rest[arch_needle.len..];
-        } else return false;
-    }
-    return true;
 }
 
 /// True when the trimmed line body starts with a keyword argument the
@@ -2062,7 +2050,7 @@ test "parseRubyFormula: a url with an interpolation malt cannot expand is refuse
         \\  arch arm: "arm64", intel: "x64"
         \\  version "1.2.3,abc"
         \\  sha256 arm: "aaaaaaaa", intel: "iiiiiiii"
-        \\  url "https://example.com/foo-#{version.csv.first}-#{arch}.dmg"
+        \\  url "https://example.com/foo-#{version.unknown}-#{arch}.dmg"
         \\end
     ;
     try std.testing.expect(parseRubyFormula(body) == null);
@@ -2917,4 +2905,16 @@ test "rubyCaveatsText ignores a def caveats that only appears inside another her
         \\end
     ;
     try std.testing.expect((try rubyCaveatsText(std.testing.allocator, src, "/opt/malt", "foo")) == null);
+}
+
+test "tap URL expands CSV fields in one pass alongside architecture" {
+    const info = parseRubyFormula(
+        \\cask "demo" do
+        \\  version "1.2,34,extra"
+        \\  sha256 "abcdef"
+        \\  url "https://e/v#{version.csv.first}/#{version.csv.first}+#{version.csv.second}-#{arch}.zip"
+        \\end
+    ) orelse return error.TestUnexpectedNull;
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("https://e/v1.2/1.2+34-arm.zip", @import("args.zig").interpolateUrl(&buf, info.url, info.version, "arm"));
 }
