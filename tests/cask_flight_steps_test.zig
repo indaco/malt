@@ -808,27 +808,6 @@ fn makeTreeWritable(io: std.Io, fx: *Fixture) void {
     malt.child.runOrFail(io, fx.arena.allocator(), &.{ "/bin/chmod", "-R", "u+rwx", fx.base }) catch {};
 }
 
-fn expectVersion(io: std.Io, fx: *Fixture, token: []const u8, bin: []const u8, want: []const u8) !void {
-    const body = try test_io.readFileAbsoluteAlloc(io, testing.allocator, bin, 64);
-    defer testing.allocator.free(body);
-    try testing.expectEqualStrings(want, body);
-    var db = try sqlite.Database.open(fx.p("db/malt.db"));
-    defer db.close();
-    const row = (try cask.lookupInstalledChecked(&db, token)) orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings(want, row.version());
-}
-
-fn captureUpgrade(ctx: *const malt.app_ctx.AppCtx, token: []const u8, captured: *std.ArrayList(u8)) !void {
-    const prior_quiet = malt.output.isQuiet();
-    malt.output.setQuiet(false);
-    malt.output.beginStderrCapture(testing.allocator, captured);
-    defer {
-        malt.output.endStderrCapture();
-        malt.output.setQuiet(prior_quiet);
-    }
-    return malt.upgrade.execute(ctx, testing.allocator, &.{ "--cask", token });
-}
-
 test "an upgrade whose new app would land through a link is refused while the old version is whole" {
     var fx = try Fixture.init("api_upgrade_link");
     defer fx.deinit();
