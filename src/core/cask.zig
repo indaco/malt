@@ -190,6 +190,7 @@ pub fn parseCaskWithMajor(allocator: std.mem.Allocator, json_bytes: []const u8, 
     // resolves under the keg and symlinks into `<prefix>/bin`. Screen them at
     // the same choke point rather than at each sink.
     try validateArtifactPaths(obj.*);
+    _ = pkgChoices(obj.*, null) catch return error.ParseFailed;
 
     const container: ?std.json.ObjectMap = if (obj.get("container")) |v| switch (v) {
         .object => |o| o,
@@ -564,7 +565,7 @@ pub const ArtifactType = enum { dmg, zip, pkg, tar_gz, tar_xz, unknown };
 pub const cache_extensions = [_][]const u8{ ".dmg", ".zip", ".pkg", ".tar.gz", ".tar.xz" };
 
 /// Per-version stanza sidecars that travel with the artefact and go with it.
-pub const sidecar_extensions = [_][]const u8{ ".fonts", ".binaries" };
+pub const sidecar_extensions = [_][]const u8{ ".fonts", ".binaries", ".pkg-spec" };
 
 /// Canonical suffix a downloaded artefact is staged under. Aliases collapse
 /// here (`.tgz` stages as `.tar.gz`) so the sweep only has to know one name
@@ -964,6 +965,54 @@ fn appendShellWord(out: *std.ArrayList(u8), allocator: std.mem.Allocator, word: 
     try out.append(allocator, '\'');
 }
 
+/// Only a PKG may link out of its staging area. Require a specific install
+/// tree declared by the cask, never all of /Applications or a sibling tree.
+fn pkgBinaryRoot(obj: std.json.ObjectMap, source: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, source, "/Applications/")) return null;
+    _ = firstArtifactArray(obj, "pkg") orelse return null;
+    const uninstall = firstArtifactArray(obj, "uninstall") orelse return null;
+    if (uninstall.items.len == 0 or uninstall.items[0] != .object) return null;
+    const deletes = uninstall.items[0].object.get("delete") orelse return null;
+    const roots = if (deletes == .array) deletes.array.items else &[_]std.json.Value{deletes};
+    if (!path_component.isRelativeSubpath(source[1..]) or
+        path_component.hasControlByte(source) or std.mem.find(u8, source, "/./") != null) return null;
+    for (roots) |candidate| {
+        if (candidate != .string) continue;
+        const root = candidate.string;
+        if (root.len > "/Applications/".len and root.len < source.len and
+            source[root.len] == '/' and std.mem.startsWith(u8, source, root)) return root;
+    }
+    return null;
+}
+
+/// Only selected component changes are supported. Never silently fall back
+/// to installer defaults when a recipe supplied malformed choices.
+fn pkgChoices(obj: std.json.ObjectMap, writer: ?*std.Io.Writer) !bool {
+    const pkg = firstArtifactArray(obj, "pkg") orelse return false;
+    if (pkg.items.len < 2 or pkg.items[1] != .object) return false;
+    const choices = pkg.items[1].object.get("choices") orelse return false;
+    if (choices == .null) return false;
+    if (choices != .array) return error.ParseFailed;
+    if (choices.array.items.len == 0) return false;
+    if (writer) |w| try w.writeAll("<?xml version=\"1.0\"?><plist version=\"1.0\"><array>");
+    for (choices.array.items) |item| {
+        if (item != .object) return error.ParseFailed;
+        const id = getStr(item.object, "choiceIdentifier") orelse return error.ParseFailed;
+        const attr = getStr(item.object, "choiceAttribute") orelse return error.ParseFailed;
+        const value = item.object.get("attributeSetting") orelse return error.ParseFailed;
+        if (id.len == 0 or path_component.hasControlByte(id) or !std.mem.eql(u8, attr, "selected") or
+            value != .integer or (value.integer != 0 and value.integer != 1)) return error.ParseFailed;
+        if (writer) |w| {
+            try w.writeAll("<dict><key>choiceIdentifier</key><string>");
+            try @import("services/plist.zig").writeEscaped(w, id);
+            try w.writeAll("</string><key>choiceAttribute</key><string>selected</string>");
+            try w.print("<key>attributeSetting</key><integer>{d}</integer></dict>", .{value.integer});
+        }
+    }
+    if (writer) |w| try w.writeAll("</array></plist>");
+    return true;
+}
+
 /// Reject any `app`, `binary` or `command_wrapper` artifact string that would
 /// escape the directory it is resolved against. Only the artifact kinds malt
 /// actually turns into paths are screened: `font` has its own sanitizer in
@@ -996,6 +1045,8 @@ fn validateArtifactPaths(obj: std.json.ObjectMap) CaskError!void {
         if (art.get("binary")) |val| if (val == .array) {
             for (val.array.items, 0..) |entry, i| switch (entry) {
                 .string => |s| {
+                    if (i == 0 and pkgBinaryRoot(obj, s) != null and
+                        artifactTypeFromUrl(getStr(obj, "url") orelse "") == .pkg) continue;
                     const rel = if (std.mem.startsWith(u8, s, homebrew_prefix_var))
                         s[homebrew_prefix_var.len..]
                     else
@@ -1645,7 +1696,7 @@ pub const CaskInstaller = struct {
                 // No staging for a package: upstream's staged_path is the
                 // Caskroom dir the .pkg would sit in.
                 try self.preflight(cask, null);
-                break :blk self.installPkg(cache_path) catch return CaskError.InstallFailed;
+                break :blk self.installPkg(cache_path, cask) catch return CaskError.InstallFailed;
             },
             .tar_gz, .tar_xz => self.installTarball(cache_path, app_dir, cask, artifact_type) catch |e| return installError(e),
             .unknown => return CaskError.InstallFailed,
@@ -1681,7 +1732,11 @@ pub const CaskInstaller = struct {
         // rollback re-links offline without the cask JSON. Best-effort, as
         // with the history row: a lost sidecar only degrades that rollback.
         // A record that just failed to link is not worth keeping.
-        if (!self.links_incomplete) self.writeLinkedBinarySpec(cask) catch {};
+        if (artifact_type == .pkg) {
+            // The binary sources need their declared roots, and a rollback
+            // must use this version's component selection.
+            if (!self.restoring) self.writePkgSpec(cask) catch {};
+        } else if (!self.links_incomplete) self.writeLinkedBinarySpec(cask) catch {};
 
         // History row for `mt rollback <cask> --list / --to`. Best-effort:
         // a failed history insert must not undo a successful install.
@@ -1727,10 +1782,8 @@ pub const CaskInstaller = struct {
     /// would create over an entry that is not this cask's own. Public so an
     /// upgrade can ask before it removes the old version.
     pub fn checkLinkConflicts(self: *CaskInstaller, cask: *const Cask) CaskError!void {
-        // Only the stanzas the install will link are screened: a pkg and a
-        // font cask link none.
+        // A font cask links no binaries.
         const obj = cask.parsed.value.object;
-        if ((self.artifact_type_override orelse cask.artifactType()) == .pkg) return;
         if (try cask_font.collectFontArtifacts(self.allocator, obj)) |fonts| {
             self.allocator.free(fonts);
             return;
@@ -1751,6 +1804,8 @@ pub const CaskInstaller = struct {
         else
             null;
         for (entries) |e| {
+            if ((self.artifact_type_override orelse cask.artifactType()) == .pkg and
+                (e.wrapper != null or pkgBinaryRoot(obj, e.source) == null)) continue;
             const name = e.target orelse std.Io.Dir.path.basename(e.source);
             var link_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const link_path = std.mem.print(&link_buf, "{s}/bin/{s}", .{ self.prefix, name }) catch return CaskError.InstallFailed;
@@ -1851,6 +1906,7 @@ pub const CaskInstaller = struct {
         else
             false;
 
+        if (spared) self.removeOwnedLinks(token, version_buf[0..version_len], null, null);
         if (app_path_len > 0 and !spared) {
             const app_path = app_path_buf[0..app_path_len];
 
@@ -1989,14 +2045,17 @@ pub const CaskInstaller = struct {
             return CaskError.InstallFailed;
         defer meta.deinit(self.allocator);
 
-        // Parse "{}" so the synthetic Cask carries a valid (empty)
-        // ObjectMap — `parseAppName` falls through to `findAppInDir`,
-        // which is the same fallback shape used for any cask whose API
-        // payload didn't ship an explicit `app:` artifact. The Parsed
-        // value owns its own arena; one `deinit` releases everything.
-        var parsed_empty = std.json.parseFromSlice(std.json.Value, self.allocator, "{}", .{}) catch
-            return CaskError.OutOfMemory;
-        defer parsed_empty.deinit();
+        const spec = if (at == .pkg) self.readPkgSpec(token, row.version) catch
+            return CaskError.InstallFailed else null;
+        defer if (spec) |bytes| self.allocator.free(bytes);
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, spec orelse "{}", .{}) catch
+            return CaskError.ParseFailed;
+        defer parsed.deinit();
+        if (parsed.value != .object) return CaskError.ParseFailed;
+        if (spec != null) {
+            try validateArtifactPaths(parsed.value.object);
+            _ = pkgChoices(parsed.value.object, null) catch return CaskError.ParseFailed;
+        }
 
         var synthetic: Cask = .{
             .token = row.token,
@@ -2007,7 +2066,7 @@ pub const CaskInstaller = struct {
             .url = row.url,
             .sha256 = if (row.sha256) |s| s else null,
             .auto_updates = meta.auto_updates,
-            .parsed = parsed_empty,
+            .parsed = parsed,
         };
         // The target version's own steps are not on record; the ones the
         // current install stored are the best guide for its later uninstall.
@@ -2027,7 +2086,7 @@ pub const CaskInstaller = struct {
         if (spec_opt) |*s| self.font_entries_override = s.entries;
         defer self.font_entries_override = null;
         // A caller's stand-in stays when the version predates the sidecar.
-        var bin_spec_opt = self.readBinarySpec(row.token, row.version) catch null;
+        var bin_spec_opt = if (at == .pkg) null else self.readBinarySpec(row.token, row.version) catch null;
         defer if (bin_spec_opt) |*s| s.deinit(self.allocator);
         if (bin_spec_opt) |*s| self.binary_entries_override = s.entries;
         defer self.binary_entries_override = null;
@@ -2553,6 +2612,23 @@ pub const CaskInstaller = struct {
         return std.mem.print(buf, "{s}/Cask/{s}-{s}{s}", .{ self.cache_dir, token, version, ext });
     }
 
+    fn writePkgSpec(self: *CaskInstaller, cask: *const Cask) !void {
+        const artifacts = cask.parsed.value.object.get("artifacts") orelse return;
+        const bytes = try std.json.Stringify.valueAlloc(self.allocator, .{ .url = cask.url, .artifacts = artifacts }, .{});
+        defer self.allocator.free(bytes);
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        try atomic.atomicWriteFile(self.io, try self.specPath(cask.token, cask.version, ".pkg-spec", &buf), bytes);
+    }
+
+    fn readPkgSpec(self: *CaskInstaller, token: []const u8, version: []const u8) !?[]u8 {
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try self.specPath(token, version, ".pkg-spec", &buf);
+        return std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => null, // History recorded before PKG sidecars.
+            else => return err,
+        };
+    }
+
     /// Record the stanzas this install linked, so a rollback re-links them
     /// offline. Rollback's own override is recorded back as-is.
     fn writeLinkedBinarySpec(self: *CaskInstaller, cask: *const Cask) !void {
@@ -2796,7 +2872,11 @@ pub const CaskInstaller = struct {
             const root_kind: BinaryRoot = if (in_bundle) .bundle else .caskroom;
             const name = e.target orelse std.Io.Dir.path.basename(e.source);
             if (path_component.isPathComponent(name)) self.noteReplacedLink(&replaced, name);
-            const link = if (e.wrapper) |options|
+            const link = if ((self.artifact_type_override orelse cask.artifactType()) == .pkg) pkg: {
+                if (e.wrapper != null) continue;
+                const dir = pkgBinaryRoot(cask.parsed.value.object, e.source) orelse continue;
+                break :pkg try self.linkPkgBinary(cask.token, caskroom_ver, dir, e.source, name);
+            } else if (e.wrapper) |options|
                 try self.linkCommandWrapper(cask.token, caskroom_ver, root, root_kind, e.source, name, options)
             else
                 try self.linkCaskBinary(cask.token, root, root_kind, e.source, name);
@@ -2919,6 +2999,33 @@ pub const CaskInstaller = struct {
         // chmod may fail on FUSE/NFS mounts; symlink still works if bit was set.
         source.file.setPermissions(self.io, std.Io.File.Permissions.fromMode(0o755)) catch {};
 
+        return self.placeBinLink(cask_token, root, source.path, link_name);
+    }
+
+    /// PKG payloads can be root-owned. Open read-only, never chmod, and
+    /// anchor the link in the version directory for the usual ownership checks.
+    fn linkPkgBinary(self: *CaskInstaller, token: []const u8, room: []const u8, root: []const u8, path: []const u8, name: []const u8) ![]const u8 {
+        if (!path_component.isPathComponent(name) or path_component.hasControlByte(name)) return error.InstallFailed;
+        var source = try confined_source.openFile(self.io, self.allocator, root, path, .read_only);
+        defer source.deinit(self.io);
+        if (!confined_source.pathHasPrefix(source.path, root) or
+            (try source.file.stat(self.io)).permissions.toMode() & 0o111 == 0) return error.InstallFailed;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const real_room = try std.Io.Dir.realPathFileAbsoluteAlloc(self.io, room, self.allocator);
+        defer self.allocator.free(real_room);
+        const anchor = try std.mem.print(&buf, "{s}/.pkg-{s}", .{ real_room, name });
+        std.Io.Dir.symLinkAbsolute(self.io, source.path, anchor, .{}) catch |err| {
+            if (err != error.PathAlreadyExists) return err;
+            var old_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const n = try std.Io.Dir.readLinkAbsolute(self.io, anchor, &old_buf);
+            if (!std.mem.eql(u8, old_buf[0..n], source.path)) return error.InstallFailed;
+            return self.placeBinLink(token, room, anchor, name);
+        };
+        errdefer std.Io.Dir.deleteFileAbsolute(self.io, anchor) catch {};
+        return self.placeBinLink(token, room, anchor, name);
+    }
+
+    fn placeBinLink(self: *CaskInstaller, cask_token: []const u8, root: []const u8, target: []const u8, link_name: []const u8) ![]const u8 {
         // The link name is one entry in `<prefix>/bin`; a `target` carrying a
         // separator would delete and re-create somewhere else entirely.
         if (!path_component.isPathComponent(link_name)) return error.InstallFailed;
@@ -2935,7 +3042,7 @@ pub const CaskInstaller = struct {
         // entry may have changed hands since.
         if (self.binEntryOwner(cask_token, root, link_path) == .foreign) return self.linkConflict(link_path);
         std.Io.Dir.cwd().deleteFile(self.io, link_path) catch {};
-        std.Io.Dir.symLinkAbsolute(self.io, source.path, link_path, .{}) catch return error.InstallFailed;
+        std.Io.Dir.symLinkAbsolute(self.io, target, link_path, .{}) catch return error.InstallFailed;
         return link_path;
     }
 
@@ -3026,13 +3133,25 @@ pub const CaskInstaller = struct {
         return self.linkResolvedBinary(token, caskroom, path, name);
     }
 
-    fn installPkg(self: *CaskInstaller, pkg_path: []const u8) ![]const u8 {
+    fn installPkg(self: *CaskInstaller, pkg_path: []const u8, cask: *const Cask) ![]const u8 {
         // The CLI gate already refused off a TTY and took the user's
         // confirmation, so sudo here has a terminal to prompt on. Inherit
         // stdio (not the captured `run`) so the password prompt and the
         // installer's progress reach the user live, not as a post-mortem dump.
         const argv = [_][]const u8{ system_tools.sudo, system_tools.installer, "-pkg", pkg_path, "-target", "/" };
-        child_mod.runOrFailInherit(self.io, &argv) catch return error.InstallFailed;
+        var xml: std.Io.Writer.Allocating = .init(self.allocator);
+        defer xml.deinit();
+        if (try pkgChoices(cask.parsed.value.object, &xml.writer)) {
+            var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const dir = try self.freshTempDir(&tmp_buf, "choices", cask.token);
+            defer std.Io.Dir.cwd().deleteTree(self.io, dir) catch {};
+            const path = try self.allocator.print("{s}/choices.plist", .{dir});
+            defer self.allocator.free(path);
+            try cask_font.writeManifest(self.io, path, xml.written());
+            try child_mod.runOrFailInherit(self.io, &(argv ++ [_][]const u8{ "-applyChoiceChangesXML", path }));
+        } else try child_mod.runOrFailInherit(self.io, &argv);
+        try self.recordCaskroom(cask);
+        try self.linkPlacedBinaries(cask, pkg_path);
         // PKG installs don't have a single app path — record the pkg location
         return self.allocator.print("{s}", .{pkg_path}) catch return error.OutOfMemory;
     }
@@ -6022,4 +6141,70 @@ test "a content wrapper refuses a name that escapes bin" {
     , .{});
     defer parsed.deinit();
     try std.testing.expectError(error.ParseFailed, collectBinaryArtifacts(std.testing.allocator, parsed.value.object));
+}
+
+test "pkg accepts a binary below its declared installation tree" {
+    var cask = try parseCask(std.testing.allocator,
+        \\{"token":"sdk","url":"https://e/sdk.pkg","artifacts":[{"uninstall":[{"delete":"/Applications/SDK/1"}]},
+        \\{"pkg":["sdk.pkg"]},{"binary":["/Applications/SDK/1/bin/cc"],"target":"$HOMEBREW_PREFIX/bin/cc"}]}
+    );
+    defer cask.deinit();
+}
+
+test "pkg rejects absolute sources outside its installation tree" {
+    for ([_][]const u8{ "/Applications/SDK/11/bin/cc", "/Applications/SDK/1/../cc", "/etc/tool", "/Applications/SDK/1/./cc" }) |source| {
+        const bytes = try std.testing.allocator.print(
+            \\{{"token":"sdk","url":"https://e/sdk.pkg","artifacts":[{{"uninstall":[{{"delete":"/Applications/SDK/1"}}]}},{{"pkg":["sdk.pkg"]}},{{"binary":["{s}"]}}]}}
+        , .{source});
+        defer std.testing.allocator.free(bytes);
+        try std.testing.expectError(error.ParseFailed, parseCask(std.testing.allocator, bytes));
+    }
+}
+
+test "pkg refuses invalid choice settings before invoking installer" {
+    try std.testing.expectError(error.ParseFailed, parseCask(std.testing.allocator,
+        \\{"token":"demo","url":"https://e/a.pkg","artifacts":[{"pkg":["a.pkg",{"choices":[{"choiceIdentifier":"demo","choiceAttribute":"selected","attributeSetting":2}]}]}]}
+    ));
+}
+
+test "pkg choices escape identifiers and preserve selection order" {
+    var cask = try parseCask(std.testing.allocator,
+        \\{"token":"demo","url":"https://e/a.pkg","artifacts":[{"pkg":["a.pkg",{"choices":[
+        \\{"choiceIdentifier":"A&B<","choiceAttribute":"selected","attributeSetting":0},
+        \\{"choiceIdentifier":"core","choiceAttribute":"selected","attributeSetting":1}]}]}]}
+    );
+    defer cask.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expect(try pkgChoices(cask.parsed.value.object, &out.writer));
+    try std.testing.expect(std.mem.find(u8, out.written(), "<string>A&amp;B&lt;</string>") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "<integer>0</integer>") != null);
+    try std.testing.expect(std.mem.endsWith(u8, out.written(), "<integer>1</integer></dict></array></plist>"));
+}
+
+test "pkg links preserve executable mode and reject source symlink escapes" {
+    const io = std.Options.debug_io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const prefix = try a.printSentinel("{s}/prefix", .{base}, 0);
+    const room = try a.print("{s}/Caskroom/sdk/1", .{prefix});
+    const root = try a.print("{s}/payload", .{base});
+    const tool = try a.print("{s}/tool", .{root});
+    try std.Io.Dir.cwd().createDirPath(io, room);
+    try std.Io.Dir.cwd().createDirPath(io, root);
+    const file = try std.Io.Dir.createFileAbsolute(io, tool, .{});
+    defer file.close(io);
+    try file.setPermissions(io, std.Io.File.Permissions.fromMode(0o555));
+    var installer = CaskInstaller.init(io, .empty, a, undefined, prefix, unused_cache_dir);
+    const link = try installer.linkPkgBinary("sdk", room, root, tool, "cli");
+    try std.testing.expectEqualStrings(tool, try std.Io.Dir.realPathFileAbsoluteAlloc(io, link, a));
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o555), (try file.stat(io)).permissions.toMode() & 0o777);
+    try std.testing.expect(installer.binEntryOwner("sdk", null, link) == .owned);
+    const escape = try a.print("{s}/escape", .{root});
+    try std.Io.Dir.symLinkAbsolute(io, "/bin/ls", escape, .{});
+    try std.testing.expectError(error.AccessDenied, installer.linkPkgBinary("sdk", room, root, escape, "foreign"));
 }
