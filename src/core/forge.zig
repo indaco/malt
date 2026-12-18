@@ -80,6 +80,22 @@ pub const RawKind = enum {
     }
 };
 
+/// Some taps group casks by initial. Only a flat cask miss can use this fallback.
+pub fn shardedCaskUrl(buf: []u8, url: []const u8) ?[]const u8 {
+    const split = (std.mem.findScalarLast(u8, url, '/') orelse return null) + 1;
+    if (!std.mem.endsWith(u8, url[0..split], "/Casks/")) return null;
+    const file = url[split..];
+    if (file.len <= 3 or !std.mem.endsWith(u8, file, ".rb") or !std.ascii.isAlphanumeric(file[0])) return null;
+    return std.mem.print(buf, "{s}{c}/{s}", .{ url[0..split], std.ascii.toLower(file[0]), file }) catch null;
+}
+
+test "cask shard preserves the pinned base and only applies to flat casks" {
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("repo/sha/Casks/a/abc.rb", shardedCaskUrl(&buf, "repo/sha/Casks/abc.rb").?);
+    try std.testing.expect(shardedCaskUrl(&buf, "repo/sha/Formula/abc.rb") == null);
+    try std.testing.expect(shardedCaskUrl(&buf, "repo/sha/Casks/a/abc.rb") == null);
+}
+
 /// Build a raw `.rb` URL into `buf` by appending the
 /// `<sha>/<subdir>/<name>.rb` tail to a forge's `raw_base`. GitHub's
 /// raw layout puts the sha right after the base; other forges differ
