@@ -89,6 +89,7 @@ pub const Cask = struct {
     /// Borrowed from `parsed` when present.
     sha256: ?[]const u8,
     auto_updates: bool,
+    git_subtree: ?GitSubtree = null,
     container_type: ArtifactType = .unknown,
     /// Borrowed from `parsed` when present.
     nested_container: ?[]const u8 = null,
@@ -112,6 +113,7 @@ pub const Cask = struct {
     }
 
     pub fn artifactType(self: *const Cask) ArtifactType {
+        if (self.git_subtree != null) return .tar_gz;
         return if (self.container_type != .unknown) self.container_type else artifactTypeFromUrl(self.url);
     }
 };
@@ -153,6 +155,30 @@ fn parseFlightSteps(obj: std.json.ObjectMap) FlightSteps {
     return out;
 }
 
+/// Homebrew resolves artifact paths relative to url_specs.only_path.
+/// A branch and a tree path are distinct from Git revision expressions.
+const GitSubtree = struct {
+    branch: []const u8,
+    path: []const u8,
+
+    fn parse(obj: std.json.ObjectMap, url: []const u8) !?GitSubtree {
+        if (!std.mem.endsWith(u8, url, ".git")) return null;
+        const specs = obj.get("url_specs") orelse return null;
+        if (specs != .object or !specs.object.contains("only_path")) return null;
+        if (!std.mem.startsWith(u8, url, "https://") or path_component.hasControlByte(url) or
+            specs.object.contains("revision") or specs.object.contains("tag")) return error.ParseFailed;
+        const branch = getStr(specs.object, "branch") orelse return error.ParseFailed;
+        const path = getStr(specs.object, "only_path") orelse return error.ParseFailed;
+        if (!path_component.isRelativeSubpath(branch) or branch[0] == '-' or
+            !path_component.isRelativeSubpath(path) or path_component.hasControlByte(path)) return error.ParseFailed;
+        for (branch) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "-._/", c) == null)
+            return error.ParseFailed;
+        var parts = std.mem.splitScalar(u8, path, '/');
+        while (parts.next()) |part| if (std.mem.eql(u8, part, ".")) return error.ParseFailed;
+        return .{ .branch = branch, .path = path };
+    }
+};
+
 /// Parse cask JSON from Homebrew API, resolved for the running macOS.
 pub fn parseCask(allocator: std.mem.Allocator, json_bytes: []const u8) !Cask {
     return parseCaskWithMajor(allocator, json_bytes, cask_variation.runningMacosMajor());
@@ -178,6 +204,7 @@ pub fn parseCaskWithMajor(allocator: std.mem.Allocator, json_bytes: []const u8, 
     if (macos_major) |major| try overlayVariation(parsed.arena.allocator(), obj, major);
 
     const token = getStr(obj.*, "token") orelse return CaskError.ParseFailed;
+    const url = getStr(obj.*, "url") orelse return CaskError.ParseFailed;
     const version = getStr(obj.*, "version") orelse "unknown";
     // `token` and `version` are interpolated verbatim into Caskroom,
     // cache, and mount paths, so a value that escapes its own path
@@ -218,7 +245,8 @@ pub fn parseCaskWithMajor(allocator: std.mem.Allocator, json_bytes: []const u8, 
         .version = version,
         .desc = getStr(obj.*, "desc") orelse "",
         .homepage = getStr(obj.*, "homepage") orelse "",
-        .url = getStr(obj.*, "url") orelse return CaskError.ParseFailed,
+        .url = url,
+        .git_subtree = try GitSubtree.parse(obj.*, url),
         .sha256 = getStr(obj.*, "sha256"),
         .auto_updates = getBool(obj.*, "auto_updates") orelse false,
         .container_type = if (container) |c| if (getStr(c, "type")) |tag| artifactTypeFromTag(tag) else .unknown else .unknown,
@@ -2305,6 +2333,35 @@ pub const CaskInstaller = struct {
         return self.allocator.print("{s}/Cask/{s}-{s}{s}", .{ self.cache_dir, token, version, ext });
     }
 
+    /// A bare partial clone and an archive of one tree avoid a checkout
+    /// and feed the normal cache, digest, extraction and rollback paths.
+    fn downloadGitSubtree(self: *CaskInstaller, url: []const u8, spec: GitSubtree, dest: []const u8) !void {
+        if (self.offline) return error.OfflineRequired;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const dir = try self.freshTempDir(&buf, "git", "repo");
+        defer std.Io.Dir.cwd().deleteTree(self.io, dir) catch {};
+        const git = [_][]const u8{ system_tools.git, "-C", dir } ++ [_][]const u8{
+            "-c", "protocol.allow=never",
+            "-c", "protocol.https.allow=always",
+            "-c", "http.followRedirects=false",
+            "-c", "http.sslVerify=true",
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "credential.helper=",
+            "-c", "credential.interactive=false",
+        };
+        try child_mod.runOrFail(self.io, self.allocator, &(git ++ [_][]const u8{
+            "clone", "--quiet", "--bare", "--depth=1", "--filter=blob:none", "--single-branch", "--branch", spec.branch, "--", url, ".",
+        }));
+        const tree = try self.allocator.print("refs/heads/{s}:{s}", .{ spec.branch, spec.path });
+        defer self.allocator.free(tree);
+        try child_mod.runOrFail(self.io, self.allocator, &(git ++ [_][]const u8{
+            "archive", "--format=tar.gz", "--output=payload.tar.gz", tree,
+        }));
+        const archive = try self.allocator.print("{s}/payload.tar.gz", .{dir});
+        defer self.allocator.free(archive);
+        try atomic.atomicRename(self.io, self.allocator, archive, dest);
+    }
+
     fn downloadToCache(self: *CaskInstaller, cask: *const Cask, cache_dir: []const u8, progress: ?client_mod.ProgressCallback) !CachedArtifact {
         const resolved = self.artifact_type_override orelse cask.artifactType();
         const ext_str = artifactExtension(resolved);
@@ -2324,6 +2381,11 @@ pub const CaskInstaller = struct {
             client_mod.HttpClient.requireSecureOrigin(cask.url, .digest_pinned) catch break :reuse;
             verifyFileSha256(self.io, dest, cask.sha256) catch break :reuse;
             return .{ .path = dest, .verified = true };
+        }
+
+        if (cask.git_subtree) |spec| {
+            try self.downloadGitSubtree(cask.url, spec, dest);
+            return .{ .path = dest, .verified = false };
         }
 
         // Download via HTTP client
@@ -7008,4 +7070,40 @@ test "pkg links preserve executable mode and reject source symlink escapes" {
     const escape = try a.print("{s}/escape", .{root});
     try std.Io.Dir.symLinkAbsolute(io, "/bin/ls", escape, .{});
     try std.testing.expectError(error.AccessDenied, installer.linkPkgBinary("sdk", room, root, escape, "foreign"));
+}
+
+test "Git subtree casks resolve a branch subdirectory without probing the repository as HTTP" {
+    var cask = try parseCask(std.testing.allocator,
+        \\{"token":"assets","url":"https://example.org/assets.git","url_specs":{"branch":"release/1","only_path":"type/files"}}
+    );
+    defer cask.deinit();
+    try std.testing.expectEqual(ArtifactType.tar_gz, cask.artifactType());
+    try std.testing.expectEqualStrings("type/files", cask.git_subtree.?.path);
+    try std.testing.expectEqualStrings("release/1", cask.git_subtree.?.branch);
+}
+
+test "Git subtree casks refuse unsafe paths, option-like refs and conflicting revisions" {
+    for ([_][]const u8{
+        \\{"branch":"main","only_path":"../outside"}
+        ,
+        \\{"branch":"main","only_path":"/absolute"}
+        ,
+        \\{"branch":"--upload-pack","only_path":"dir"}
+        ,
+        \\{"branch":"main","only_path":"dir","revision":"abc"}
+        ,
+    }) |spec| {
+        const json = try std.testing.allocator.print(
+            \\{{"token":"assets","url":"https://example.org/assets.git","url_specs":{s}}}
+        , .{spec});
+        defer std.testing.allocator.free(json);
+        try std.testing.expectError(error.ParseFailed, parseCask(std.testing.allocator, json));
+    }
+}
+
+test "Git subtree casks require HTTPS even with a declared digest" {
+    try std.testing.expectError(error.ParseFailed, parseCask(std.testing.allocator,
+        \\{"token":"test","url":"file:///tmp/assets.git","url_specs":{"branch":"main","only_path":"files"},
+        \\"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+    ));
 }

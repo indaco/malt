@@ -26,3 +26,8 @@ src/core/cask\.zig:[0-9]+: *try bytes\.appendSlice\(self\.allocator, "#!/bin/sh\
 # `chmod` is a DSL keyword naming a builtin, never an argv.
 src/core/dsl/parser\.zig:[0-9]+: *\.\{ "chmod", \{\} \},
 src/core/dsl/builtins/root\.zig:[0-9]+: *\.\{ "chmod", fileutils\.chmod \},
+# Git is also a formula in parser, backup and TUI tests, and a temp directory label.
+src/(core/bundle/brewfile|cli/install/rb_parse)\.zig:[0-9]+: *\\\\ *(brew|depends_on) "git"
+src/(core/bundle/brewfile|cli/backup|tui/search_tab)\.zig:[0-9]+: *try (std\.)?testing\.expectEqualStrings\("git",
+src/tui/search_tab\.zig:[0-9]+:.*(sel\.toggle\(alloc, "git", \.formula|\.name = "git", \.kind = \.formula)
+src/core/cask\.zig:[0-9]+: *const dir = try self\.freshTempDir\(&buf, "git", "repo"\);
