@@ -101,6 +101,11 @@ run_with_timeout() {
 # on name alone and never reads inside the Cellar dir, so empty dirs
 # drive a real migration without needing those kegs locally. Symlinks
 # would NOT work - malt's scanner skips entries whose kind != .directory.
+# The real Homebrew, read before a subset run repoints HOMEBREW_PREFIX.
+BREW_PREFIX=""
+if command -v brew >/dev/null 2>&1; then
+  BREW_PREFIX=$(brew --prefix)
+fi
 SOURCE_CELLAR=""
 if [[ -n "${MIGRATE_KEGS:-}" ]]; then
   read -r -a SUBSET <<<"$MIGRATE_KEGS"
@@ -145,6 +150,36 @@ fi
 # Result file format: TSV `<status>\t<name>\t<bin>\t<flag>\t<detail>`.
 USABILITY_TSV="$WORKDIR/usability.tsv"
 : >"$USABILITY_TSV"
+
+# A temp dir with many entries can stall a tool that scans it, so the help
+# check gives each tool an empty one.
+CHECK_TMP="$WORKDIR/empty-tmp"
+mkdir -p "$CHECK_TMP"
+
+probe() { TMPDIR="$CHECK_TMP" run_with_timeout 5 "$@" </dev/null 2>&1; }
+
+# True when the Homebrew copy of a silent tool is silent too, so the fault is
+# not in malt. A crash of the malt copy alone still counts against malt.
+no_worse_than_brew() {
+  local name="$1" candidate flag rc brew_rc out brew_bin compared=1
+  shift
+  [[ -n "$BREW_PREFIX" ]] || return 1
+  for candidate in "$@"; do
+    brew_bin="$BREW_PREFIX/opt/$name/bin/${candidate##*/}"
+    [[ -x "$brew_bin" ]] || continue
+    for flag in --help -h --version -V; do
+      brew_rc=0
+      out=$(probe "$brew_bin" "$flag") || brew_rc=$?
+      [[ "$brew_rc" -ne 0 && -z "$out" ]] || return 1
+      rc=0
+      out=$(probe "$candidate" "$flag") || rc=$?
+      # 124 is our timeout; above 128 is a signal.
+      [[ "$rc" -le 128 || "$brew_rc" -gt 128 ]] || return 1
+      compared=0
+    done
+  done
+  return "$compared"
+}
 
 usability_check() {
   local migrated_names_file="$1"
@@ -193,7 +228,7 @@ usability_check() {
         # read from stdin (banner-on-tty checks, terminal-size probes)
         # and consume lines from the names file - which silently truncates
         # the loop. Cutting stdin keeps the loop in charge of its own input.
-        out=$(run_with_timeout 5 "$candidate" "$flag" </dev/null 2>&1) || rc=$?
+        out=$(probe "$candidate" "$flag") || rc=$?
         tried="$tried $candidate $flag (rc=$rc)"
         if [[ "$rc" -eq 0 ]] || [[ -n "$out" ]]; then
           printf 'USABLE\t%s\t%s\t%s\trc=%d, %d bytes output\n' \
@@ -202,6 +237,12 @@ usability_check() {
         fi
       done
     done
+
+    if no_worse_than_brew "$name" "${candidates[@]}"; then
+      printf 'SILENT_IN_BREW\t%s\t%s\t-\tHomebrew copy gives no output either;%s\n' \
+        "$name" "${candidates[0]}" "$tried" >>"$USABILITY_TSV"
+      continue
+    fi
 
     printf 'BIN_BROKEN\t%s\t%s\t-\tno --help/--version produced output;%s\n' \
       "$name" "${candidates[0]}" "$tried" >>"$USABILITY_TSV"
@@ -377,6 +418,8 @@ build_report() {
     awk -F'\t' '$1=="USABLE"   {printf "  ✓ %-30s %s %s\n", $2, $4, $3}' \
       "$USABILITY_TSV"
     awk -F'\t' '$1=="NO_BINARY"{printf "  - %-30s %s\n",     $2, $5}' \
+      "$USABILITY_TSV"
+    awk -F'\t' '$1=="SILENT_IN_BREW"{printf "  - %-30s %s\n", $2, $5}' \
       "$USABILITY_TSV"
     if [[ "$broken" -gt 0 ]]; then
       printf '\n'
