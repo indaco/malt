@@ -10,9 +10,9 @@
 # so a skipped cask fails loudly.
 #
 # Usage: scripts/regressions/upgrade-bulk-null-tap-cask.sh
-# Requirements: built malt at $MALT_BIN or zig-out/bin/malt; sqlite3 on PATH;
-# network for the seeding install + upgrade fetch. macOS only (the cask
-# installer relies on hdiutil / ditto).
+# Requirements: built malt at $MALT_BIN or zig-out/bin/malt; sqlite3 and python3
+# on PATH; network for the core API miss on the untapped row. macOS only (the
+# cask installer relies on hdiutil / ditto).
 
 set -euo pipefail
 
@@ -34,25 +34,27 @@ export NO_COLOR=1
 export MALT_NO_EMOJI=1
 unset MALT_OFFLINE MALT_OUTDATED_MAX_AGE CI
 mkdir -p "$PREFIX"
-trap 'rm -rf "$PREFIX"' EXIT
+# shellcheck source=/dev/null
+. "$ROOT/scripts/lib/tap_cask_fixture.sh"
+fixture_up
 
 pass() { printf '  \xe2\x9c\x93 %s\n' "$*"; }
-skip() { printf '  \xe2\x8a\x98 SKIP: %s\n' "$*"; }
+skip() { printf 'SKIP: %s\n' "$*"; }
 fail() {
   printf '  \xe2\x9c\x97 %s\n' "$*" >&2
   exit 1
 }
 
-is_network_blip() { grep -qE "rate limit|Network failure|Could not resolve|timed out" "$1"; }
+is_network_blip() { grep -qE "rate limit|Network failure|Cannot fetch tap|Could not resolve|timed out" "$1"; }
 
-SLUG="yuzeguitarist/deck/deckclip"
+SLUG="$FIXTURE_SLUG"
 TOKEN="${SLUG##*/}"
 SEEDED="0.0.0"
 
 INSTALL_LOG="$PREFIX/install_${TOKEN}.log"
 printf '\xe2\x96\xb8 mt install %s (seeding, logs \xe2\x86\x92 %s)\n' "$SLUG" "$INSTALL_LOG"
 if ! "$BIN" install "$SLUG" >"$INSTALL_LOG" 2>&1; then
-  if grep -qE "rate limit|Network failure|Tap formula/cask not found|Failed to (install|download)|Sha256Mismatch|DownloadFailed|failed to record installed cask" "$INSTALL_LOG"; then
+  if grep -qE "rate limit|Network failure|Cannot fetch tap" "$INSTALL_LOG"; then
     skip "${SLUG}: install hit a classified upstream condition; cannot exercise the bulk path"
     exit 0
   fi

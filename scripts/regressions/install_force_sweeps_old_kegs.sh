@@ -39,11 +39,6 @@ fail() {
   printf '  ✗ %s\n' "$*" >&2
   exit 1
 }
-skip() {
-  printf '  ⊘ %s\n' "$*"
-  exit 0
-}
-
 # ── Resolve current pcre2 version + revision from the live API ──────
 get_rev() {
   curl -fsSL "https://formulae.brew.sh/api/formula/pcre2.json" |
@@ -56,12 +51,13 @@ get_ver() {
 
 REV=$(get_rev)
 VER=$(get_ver)
-if [[ "$REV" == "0" ]]; then
-  skip "pcre2 currently has revision 0 — rerun once a revision bump lands; nothing to sweep"
-fi
-
 KEEP="${VER}_${REV}"
 STALE="$VER"
+# With no revision, any other version dir is a stale sibling.
+if [[ "$REV" == "0" ]]; then
+  KEEP="$VER"
+  STALE="${VER}_old"
+fi
 printf '▸ target: pcre2  (resolver picks %s; seeded stale = %s)\n' "$KEEP" "$STALE"
 
 # ── Seed pcre2 first so we have a real DB row + linker state at the

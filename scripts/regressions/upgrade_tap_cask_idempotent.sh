@@ -28,8 +28,8 @@
 #      two invocations.
 #
 # Usage: scripts/regressions/upgrade_tap_cask_idempotent.sh
-# Requirements: built `malt` at $MALT_BIN or zig-out/bin/malt, network
-# access to GitHub raw + the upstream release host. macOS only.
+# Requirements: built `malt` at $MALT_BIN or zig-out/bin/malt, sqlite3
+# and python3 on PATH. macOS only.
 
 set -euo pipefail
 
@@ -46,27 +46,26 @@ export MALT_PREFIX="$PREFIX"
 export NO_COLOR=1
 export MALT_NO_EMOJI=1
 mkdir -p "$PREFIX"
-trap 'rm -rf "$PREFIX"' EXIT
+# shellcheck source=/dev/null
+. "$ROOT/scripts/lib/tap_cask_fixture.sh"
+fixture_up
 
 pass() { printf '  \xe2\x9c\x93 %s\n' "$*"; }
-skip() { printf '  - %s\n' "$*"; }
+skip() { printf 'SKIP: %s\n' "$*"; }
 fail() {
   printf '  \xe2\x9c\x97 %s\n' "$*" >&2
   exit 1
 }
 
-# A third-party tap cask shipping a DMG. Same candidate as
-# tap_cask_dmg_gh136.sh — keeping the surface stable across regressions
-# minimises external flakiness.
-SLUG="yuzeguitarist/deck/deckclip"
+SLUG="$FIXTURE_SLUG"
 TOKEN="${SLUG##*/}"
-BUNDLE="Deck.app"
+BUNDLE="$FIXTURE_BUNDLE"
 APP_PATH="$PREFIX/Applications/$BUNDLE"
 
 INSTALL_LOG="$PREFIX/install_${TOKEN}.log"
 printf '\xe2\x96\xb8 mt install %s (logs \xe2\x86\x92 %s)\n' "$SLUG" "$INSTALL_LOG"
 if ! "$BIN" install "$SLUG" >"$INSTALL_LOG" 2>&1; then
-  if grep -qE "rate limit|Network failure|Tap formula/cask not found|Failed to (install|download)|Sha256Mismatch|DownloadFailed" "$INSTALL_LOG"; then
+  if grep -qE "rate limit|Network failure|Cannot fetch tap" "$INSTALL_LOG"; then
     skip "${SLUG}: install hit a classified upstream condition; cannot assert idempotence"
     exit 0
   fi
@@ -92,7 +91,7 @@ UP1_LOG="$PREFIX/upgrade1_${TOKEN}.log"
 printf '\xe2\x96\xb8 mt upgrade %s (1st pass, logs \xe2\x86\x92 %s)\n' "$TOKEN" "$UP1_LOG"
 "$BIN" upgrade "$TOKEN" >"$UP1_LOG" 2>&1 || true
 
-if grep -qE "rate limit|Network failure|Could not resolve" "$UP1_LOG"; then
+if grep -qE "rate limit|Network failure|Cannot fetch tap|Could not resolve" "$UP1_LOG"; then
   skip "first upgrade hit a classified network condition; cannot assert idempotence"
   exit 0
 fi
@@ -102,7 +101,7 @@ UP2_LOG="$PREFIX/upgrade2_${TOKEN}.log"
 printf '\xe2\x96\xb8 mt upgrade %s (2nd pass, logs \xe2\x86\x92 %s)\n' "$TOKEN" "$UP2_LOG"
 "$BIN" upgrade "$TOKEN" >"$UP2_LOG" 2>&1 || true
 
-if grep -qE "rate limit|Network failure|Could not resolve" "$UP2_LOG"; then
+if grep -qE "rate limit|Network failure|Cannot fetch tap|Could not resolve" "$UP2_LOG"; then
   skip "second upgrade hit a classified network condition; cannot assert idempotence"
   exit 0
 fi

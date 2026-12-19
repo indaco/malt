@@ -11,7 +11,7 @@
 # field.
 #
 # This script:
-#   1. Installs a real third-party tap cask.
+#   1. Installs the local fixture tap cask.
 #   2. Tampers the local DB to mark it as installed at `0.0.0`,
 #      well below any version the tap will ever ship.
 #   3. Runs `mt outdated` and asserts the cask appears as outdated
@@ -23,7 +23,7 @@
 #
 # Usage: scripts/regressions/outdated_tap_cask.sh
 # Requirements: built `malt` at $MALT_BIN or zig-out/bin/malt, sqlite3
-# on PATH, network access. macOS only.
+# and python3 on PATH. macOS only.
 
 set -euo pipefail
 
@@ -44,22 +44,24 @@ export MALT_PREFIX="$PREFIX"
 export NO_COLOR=1
 export MALT_NO_EMOJI=1
 mkdir -p "$PREFIX"
-trap 'rm -rf "$PREFIX"' EXIT
+# shellcheck source=/dev/null
+. "$ROOT/scripts/lib/tap_cask_fixture.sh"
+fixture_up
 
 pass() { printf '  \xe2\x9c\x93 %s\n' "$*"; }
-skip() { printf '  - %s\n' "$*"; }
+skip() { printf 'SKIP: %s\n' "$*"; }
 fail() {
   printf '  \xe2\x9c\x97 %s\n' "$*" >&2
   exit 1
 }
 
-SLUG="yuzeguitarist/deck/deckclip"
+SLUG="$FIXTURE_SLUG"
 TOKEN="${SLUG##*/}"
 
 INSTALL_LOG="$PREFIX/install_${TOKEN}.log"
 printf '\xe2\x96\xb8 mt install %s (logs \xe2\x86\x92 %s)\n' "$SLUG" "$INSTALL_LOG"
 if ! "$BIN" install "$SLUG" >"$INSTALL_LOG" 2>&1; then
-  if grep -qE "rate limit|Network failure|Tap formula/cask not found|Failed to (install|download)|Sha256Mismatch|DownloadFailed|failed to record installed cask" "$INSTALL_LOG"; then
+  if grep -qE "rate limit|Network failure|Cannot fetch tap" "$INSTALL_LOG"; then
     skip "${SLUG}: install hit a classified upstream condition; cannot exercise outdated"
     exit 0
   fi
@@ -87,7 +89,7 @@ OUT_LOG="$PREFIX/outdated_${TOKEN}.log"
 printf '\xe2\x96\xb8 mt outdated (expect tap-routed audit, logs \xe2\x86\x92 %s)\n' "$OUT_LOG"
 "$BIN" outdated >"$OUT_LOG" 2>&1 || true
 
-if grep -qE "rate limit|Network failure|Could not resolve" "$OUT_LOG"; then
+if grep -qE "rate limit|Network failure|Cannot fetch tap|Could not resolve" "$OUT_LOG"; then
   skip "outdated hit a classified network condition; cannot assert tap routing"
   exit 0
 fi

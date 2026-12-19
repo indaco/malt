@@ -17,7 +17,7 @@
 #
 # Usage: scripts/regressions/upgrade_tap_cask_legacy_backfill.sh
 # Requirements: built `malt` at $MALT_BIN or zig-out/bin/malt, sqlite3
-# on PATH, network access for the seeding install + upgrade fetch.
+# and python3 on PATH; network for the core API miss on the untapped row.
 # macOS only (the cask installer relies on hdiutil / ditto).
 
 set -euo pipefail
@@ -39,23 +39,25 @@ export MALT_PREFIX="$PREFIX"
 export NO_COLOR=1
 export MALT_NO_EMOJI=1
 mkdir -p "$PREFIX"
-trap 'rm -rf "$PREFIX"' EXIT
+# shellcheck source=/dev/null
+. "$ROOT/scripts/lib/tap_cask_fixture.sh"
+fixture_up
 
 pass() { printf '  \xe2\x9c\x93 %s\n' "$*"; }
-skip() { printf '  - %s\n' "$*"; }
+skip() { printf 'SKIP: %s\n' "$*"; }
 fail() {
   printf '  \xe2\x9c\x97 %s\n' "$*" >&2
   exit 1
 }
 
-SLUG="yuzeguitarist/deck/deckclip"
+SLUG="$FIXTURE_SLUG"
 TOKEN="${SLUG##*/}"
-EXPECTED_TAP="yuzeguitarist/deck"
+EXPECTED_TAP="$FIXTURE_TAP"
 
 INSTALL_LOG="$PREFIX/install_${TOKEN}.log"
 printf '\xe2\x96\xb8 mt install %s (logs \xe2\x86\x92 %s)\n' "$SLUG" "$INSTALL_LOG"
 if ! "$BIN" install "$SLUG" >"$INSTALL_LOG" 2>&1; then
-  if grep -qE "rate limit|Network failure|Tap formula/cask not found|Failed to (install|download)|Sha256Mismatch|DownloadFailed|failed to record installed cask" "$INSTALL_LOG"; then
+  if grep -qE "rate limit|Network failure|Cannot fetch tap" "$INSTALL_LOG"; then
     skip "${SLUG}: install hit a classified upstream condition; cannot exercise backfill"
     exit 0
   fi
@@ -91,7 +93,7 @@ UP1_LOG="$PREFIX/upgrade1_${TOKEN}.log"
 printf '\xe2\x96\xb8 mt upgrade %s (1st pass — triggers backfill, logs \xe2\x86\x92 %s)\n' "$TOKEN" "$UP1_LOG"
 "$BIN" upgrade "$TOKEN" >"$UP1_LOG" 2>&1 || true
 
-if grep -qE "rate limit|Network failure|Could not resolve" "$UP1_LOG"; then
+if grep -qE "rate limit|Network failure|Cannot fetch tap|Could not resolve" "$UP1_LOG"; then
   skip "first upgrade hit a classified network condition; cannot assert backfill"
   exit 0
 fi
@@ -112,7 +114,7 @@ UP2_LOG="$PREFIX/upgrade2_${TOKEN}.log"
 printf '\xe2\x96\xb8 mt upgrade %s (2nd pass — pre-routes via backfilled tap, logs \xe2\x86\x92 %s)\n' "$TOKEN" "$UP2_LOG"
 "$BIN" upgrade "$TOKEN" >"$UP2_LOG" 2>&1 || true
 
-if grep -qE "rate limit|Network failure|Could not resolve" "$UP2_LOG"; then
+if grep -qE "rate limit|Network failure|Cannot fetch tap|Could not resolve" "$UP2_LOG"; then
   skip "second upgrade hit a classified network condition; cannot assert idempotence"
   exit 0
 fi
