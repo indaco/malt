@@ -109,6 +109,18 @@ pub fn atomicRename(io: std.Io, allocator: std.mem.Allocator, src_path: []const 
     };
 }
 
+/// `atomicRename` between open directories: both names are looked up in the
+/// handles, so a link planted over a path meanwhile is not followed.
+pub fn atomicRenameAt(io: std.Io, allocator: std.mem.Allocator, src_dir: std.Io.Dir, src_leaf: []const u8, dst_dir: std.Io.Dir, dst_leaf: []const u8) !void {
+    src_dir.rename(src_leaf, dst_dir, dst_leaf, io) catch |e| switch (e) {
+        error.CrossDevice => {
+            try clonefile.cloneTreeAt(io, allocator, src_dir, src_leaf, dst_dir, dst_leaf);
+            src_dir.deleteTree(io, src_leaf) catch {};
+        },
+        else => return e,
+    };
+}
+
 /// Real fsync ops; inline tests pass a mock with the same shape so they can
 /// observe fsync was issued without a syscall tracer.
 const DefaultSyncOps = struct {
@@ -168,6 +180,17 @@ pub fn atomicReplaceFile(io: std.Io, dst_path: []const u8, data: []const u8) !vo
     return atomicWriteFileImpl(io, dst_path, data, default_sync_ops, perms, .umask);
 }
 
+/// `atomicReplaceFile` through an open directory: `leaf` is read and replaced
+/// in `dir` itself, so no path is resolved a second time. A link at `leaf` is
+/// replaced, not followed.
+pub fn atomicReplaceFileAt(io: std.Io, dir: std.Io.Dir, leaf: []const u8, data: []const u8) !void {
+    // A stat, not an open: a FIFO left at `leaf` would block an open for read.
+    const perms: std.Io.File.Permissions = if (dir.statFile(io, leaf, .{ .follow_symlinks = false })) |st| (if (st.kind == .file) st.permissions else .default_file) else |_| .default_file;
+    return atomicWriteAt(io, dir, leaf, data, default_sync_ops, perms, .umask);
+}
+
+const ModePolicy = enum { umask, exact };
+
 fn atomicWriteFileImpl(
     io: std.Io,
     dst_path: []const u8,
@@ -178,24 +201,39 @@ fn atomicWriteFileImpl(
     /// chmods it back before the rename publishes the file, for content whose
     /// permissions are a contract; `.umask` keeps the platform behaviour every
     /// other caller expects.
-    mode_policy: enum { umask, exact },
+    mode_policy: ModePolicy,
+) !void {
+    const parent = std.Io.Dir.path.dirname(dst_path) orelse "/";
+    var parent_dir = try std.Io.Dir.openDirAbsolute(io, parent, .{});
+    defer parent_dir.close(io);
+    return atomicWriteAt(io, parent_dir, std.Io.Dir.path.basename(dst_path), data, sync_ops, permissions, mode_policy);
+}
+
+fn atomicWriteAt(
+    io: std.Io,
+    dir: std.Io.Dir,
+    name: []const u8,
+    data: []const u8,
+    sync_ops: anytype,
+    permissions: std.Io.File.Permissions,
+    mode_policy: ModePolicy,
 ) !void {
     var rand_bytes: [4]u8 = undefined;
     std.c.arc4random_buf(&rand_bytes, rand_bytes.len);
     const hex = std.fmt.bytesToHex(rand_bytes, .lower);
 
     var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_path = std.mem.print(&tmp_buf, "{s}.{s}.tmp", .{ dst_path, &hex }) catch
+    const tmp_name = std.mem.print(&tmp_buf, "{s}.{s}.tmp", .{ name, &hex }) catch
         return error.NameTooLong;
 
     {
-        const f = try std.Io.Dir.createFileAbsolute(io, tmp_path, .{
+        const f = try dir.createFile(io, tmp_name, .{
             .truncate = true,
             .permissions = permissions,
         });
         defer f.close(io);
         // Drop the tempfile on any failure before rename publishes it.
-        errdefer std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
+        errdefer dir.deleteFile(io, tmp_name) catch {};
         if (mode_policy == .exact) try f.setPermissions(io, permissions);
         try f.writeStreamingAll(io, data);
         // fsync before close so the bytes are durable BEFORE rename publishes them.
@@ -204,15 +242,12 @@ fn atomicWriteFileImpl(
 
     {
         // rename failure leaves the tempfile at the original name; clean it up.
-        errdefer std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
-        try std.Io.Dir.renameAbsolute(tmp_path, dst_path, io);
+        errdefer dir.deleteFile(io, tmp_name) catch {};
+        try dir.rename(tmp_name, dir, name, io);
     }
 
     // fsync the parent dir so the renamed dirent itself survives a kernel crash.
-    const parent = std.Io.Dir.path.dirname(dst_path) orelse "/";
-    var parent_dir = try std.Io.Dir.openDirAbsolute(io, parent, .{});
-    defer parent_dir.close(io);
-    try sync_ops.syncDir(io, parent_dir);
+    try sync_ops.syncDir(io, dir);
 }
 
 /// Create a temporary directory under {prefix}/tmp/ with the given label and
@@ -449,4 +484,67 @@ test "atomicWriteFileImpl propagates syncDir errors but leaves the renamed file 
     var buf: [8]u8 = undefined;
     const n = try f.readPositionalAll(io, &buf, 0);
     try std.testing.expectEqualStrings("abc", buf[0..n]);
+}
+
+test "atomicReplaceFileAt replaces through the open directory and keeps the mode" {
+    const io = std.Options.debug_io;
+    const root = "/tmp/malt_atomic_at";
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, root ++ "/in/dir");
+    try std.Io.Dir.cwd().createDirPath(io, root ++ "/out");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = root ++ "/in/dir/f", .data = "old", .flags = .{ .permissions = .fromMode(0o755) } });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = root ++ "/out/f", .data = "outside" });
+
+    var dir = try std.Io.Dir.cwd().openDir(io, root ++ "/in/dir", .{});
+    defer dir.close(io);
+    // The directory is swapped for a link to an outside place after the open.
+    try std.Io.Dir.cwd().rename(root ++ "/in/dir", std.Io.Dir.cwd(), root ++ "/in/moved", io);
+    try std.Io.Dir.cwd().symLink(io, root ++ "/out", root ++ "/in/dir", .{});
+
+    try atomicReplaceFileAt(io, dir, "f", "new");
+
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("outside", try std.Io.Dir.cwd().readFile(io, root ++ "/out/f", &buf));
+    try std.testing.expectEqualStrings("new", try std.Io.Dir.cwd().readFile(io, root ++ "/in/moved/f", &buf));
+    const st = try std.Io.Dir.cwd().statFile(io, root ++ "/in/moved/f", .{});
+    try std.testing.expectEqual(@as(u32, 0o755), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "atomicReplaceFileAt does not block on a FIFO at the leaf" {
+    const io = std.Options.debug_io;
+    const root = "/tmp/malt_atomic_at_fifo";
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, root);
+    try std.testing.expectEqual(@as(c_int, 0), mkfifo(root ++ "/f", 0o644));
+
+    var dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer dir.close(io);
+    try atomicReplaceFileAt(io, dir, "f", "new");
+
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("new", try std.Io.Dir.cwd().readFile(io, root ++ "/f", &buf));
+}
+
+test "atomicRenameAt moves into the opened directory, not through a link planted after the open" {
+    const io = std.Options.debug_io;
+    const root = "/tmp/malt_rename_at";
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, root ++ "/in/dir");
+    try std.Io.Dir.cwd().createDirPath(io, root ++ "/out");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = root ++ "/in/dir/a", .data = "x" });
+
+    var dir = try std.Io.Dir.cwd().openDir(io, root ++ "/in/dir", .{});
+    defer dir.close(io);
+    try std.Io.Dir.cwd().rename(root ++ "/in/dir", std.Io.Dir.cwd(), root ++ "/in/moved", io);
+    try std.Io.Dir.cwd().symLink(io, root ++ "/out", root ++ "/in/dir", .{});
+
+    try atomicRenameAt(io, std.testing.allocator, dir, "a", dir, "b");
+
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, root ++ "/out/b", .{}));
+    try std.Io.Dir.cwd().access(io, root ++ "/in/moved/b", .{});
 }

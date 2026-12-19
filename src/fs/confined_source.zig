@@ -91,7 +91,7 @@ pub fn openFile(
 /// Open every component of an already-canonical absolute directory path with
 /// symlink following disabled. Opening only the final component would leave an
 /// intermediate-directory swap between `realPath` and `open` exploitable.
-fn openCanonicalDirNoFollow(io: std.Io, path: []const u8) !std.Io.Dir {
+pub fn openCanonicalDirNoFollow(io: std.Io, path: []const u8) !std.Io.Dir {
     if (!std.Io.Dir.path.isAbsolute(path)) return error.BadPathName;
 
     var dir = try std.Io.Dir.openDirAbsolute(io, "/", .{ .follow_symlinks = false });
