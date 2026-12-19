@@ -95,7 +95,8 @@ out=$("$bin" install --cask fresh </dev/null 2>&1) || fail "install: $out"
 seed_json up 1.0 plain-1.dmg
 "$bin" install --cask up </dev/null >/dev/null 2>&1 || fail "install of the unlicensed version failed"
 seed_json up 2.0 licensed-2.dmg
-out=$("$bin" upgrade --cask up </dev/null 2>&1) || fail "upgrade: $out"
+out=$(MALT_PROGRESS=plain "$bin" upgrade --cask up </dev/null 2>&1) || fail "upgrade: $out"
+[[ $out == *"up: starting"*"up: done"* ]] || fail "missing cask download progress: $out"
 [[ $(cat "$MALT_APPDIR/Test.app/Contents/MacOS/test") == 2.0 ]] || fail "the old version is still in place: $out"
 [[ -z $(find "$prefix/tmp" -name 'cask_*' -print 2>/dev/null) ]] || fail "scratch files stayed in the prefix"
 hdiutil info -plist >"$prefix/info.plist"
