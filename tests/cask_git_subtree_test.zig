@@ -16,6 +16,8 @@ const sqlite = malt.sqlite;
 const schema = malt.schema;
 
 const developer_dir = "/Library/Developer/CommandLineTools";
+const commit_a = "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d";
+const commit_b = "553c2077f0edc3d5dc5d17262f6aa498e69d6f8e";
 const proxy = "http://127.0.0.1:9";
 
 const Fixture = struct {
@@ -80,8 +82,23 @@ const FakeGit = struct {
     var passed_through = false;
     var stall_limits = false;
     var out_beside_cache = false;
+    /// Where the remote branch points; a clone records it as git does.
+    var tip: []const u8 = commit_a;
+    var calls: usize = 0;
+    var fetches: usize = 0;
+    var fail_fetch = false;
+    var fetched_buf: [128]u8 = undefined;
+    var fetched: []const u8 = "";
+    var tree_buf: [128]u8 = undefined;
+    var tree: []const u8 = "";
 
     fn reset() void {
+        tip = commit_a;
+        calls = 0;
+        fetches = 0;
+        fail_fetch = false;
+        fetched = "";
+        tree = "";
         clones = 0;
         interrupt_on_clone = false;
         fail_archive = false;
@@ -93,7 +110,17 @@ const FakeGit = struct {
     }
 
     fn run(io: std.Io, a: std.mem.Allocator, argv: []const []const u8, env: *const std.process.Environ.Map) child.ChildError!void {
+        calls += 1;
         stall_limits = hasArg(argv, "http.lowSpeedLimit=1024") and hasArg(argv, "http.lowSpeedTime=30");
+        if (hasArg(argv, "fetch")) {
+            fetches += 1;
+            const want = argv[argv.len - 1];
+            @memcpy(fetched_buf[0..want.len], want);
+            fetched = fetched_buf[0..want.len];
+            if (fail_fetch) return error.NonZeroExit;
+            return;
+        }
+        if (hasArg(argv, "init") or hasArg(argv, "remote")) return;
         if (hasArg(argv, "clone")) {
             clones += 1;
             own_env = envIs(env, "GIT_CONFIG_NOSYSTEM", "1") and envIs(env, "GIT_CONFIG_GLOBAL", "/dev/null") and
@@ -106,8 +133,19 @@ const FakeGit = struct {
                 signals.setInterruptedForTest(true);
                 return error.NonZeroExit;
             }
+            // A depth-1 bare clone keeps its one branch in packed-refs.
+            const refs = std.Io.Dir.path.join(a, &.{ argv[2], "packed-refs" }) catch return error.OutOfMemory;
+            defer a.free(refs);
+            const body = a.print("# pack-refs with: peeled fully-peeled sorted \n{s} refs/heads/main\n", .{tip}) catch return error.OutOfMemory;
+            defer a.free(body);
+            const f = test_io.createFileAbsolute(io, refs, .{ .truncate = true }) catch return error.IoError;
+            defer f.close(io);
+            f.writeStreamingAll(io, body) catch return error.IoError;
             return;
         }
+        const want = argv[argv.len - 1];
+        @memcpy(tree_buf[0..want.len], want);
+        tree = tree_buf[0..want.len];
         if (fail_archive) return error.NonZeroExit;
         const out_arg = for (argv) |arg| {
             if (std.mem.startsWith(u8, arg, "--output=")) break arg["--output=".len..];
@@ -253,23 +291,93 @@ fn recordGtool(r: *Run, app_path: []const u8) !void {
     try cask.recordInstall(&r.db, &row, app_path, null);
 }
 
-test "a git subtree cask put back from history fetches its subtree with git again, not over HTTP" {
-    var r: Run = undefined;
-    try r.init("reinstall");
-    defer r.deinit();
+/// Installs, records, then takes version 1 away as the failed upgrade had.
+fn installThenLose(r: *Run) !void {
     const app_path = try r.install();
     defer testing.allocator.free(app_path);
-    try recordGtool(&r, app_path);
-    try testing.expectEqual(@as(usize, 1), FakeGit.clones);
-    // The upgrade that failed had already replaced version 1.
+    try recordGtool(r, app_path);
     const io = r.threaded.io();
     try test_io.deleteTreeAbsolute(io, r.fx.p("Caskroom/gtool"));
     try test_io.deleteFileAbsolute(io, r.fx.p("bin/tool"));
+}
 
-    // The URL answers nothing over HTTP, so only a second clone can succeed.
+test "a git subtree install archives the commit its branch pointed at, not the branch name" {
+    var r: Run = undefined;
+    try r.init("install_commit");
+    defer r.deinit();
+    const app_path = try r.install();
+    defer testing.allocator.free(app_path);
+    // The branch can move between the clone and the archive.
+    try testing.expectEqualStrings(commit_a ++ ":pkg/tool", FakeGit.tree);
+}
+
+test "a git subtree rollback fetches the commit it installed, not where the branch is now" {
+    var r: Run = undefined;
+    try r.init("reinstall");
+    defer r.deinit();
+    try installThenLose(&r);
+    try testing.expectEqual(@as(usize, 1), FakeGit.clones);
+    FakeGit.tip = commit_b;
+
+    // The URL answers nothing over HTTP, so only git can put it back.
     try r.installer.reinstallFromHistory("gtool", "1");
-    try testing.expectEqual(@as(usize, 2), FakeGit.clones);
-    try testing.expect(exists(io, r.fx.p("bin/tool")));
+    try testing.expectEqual(@as(usize, 1), FakeGit.clones);
+    try testing.expectEqual(@as(usize, 1), FakeGit.fetches);
+    try testing.expectEqualStrings(commit_a, FakeGit.fetched);
+    try testing.expectEqualStrings(commit_a ++ ":pkg/tool", FakeGit.tree);
+    try testing.expect(exists(r.threaded.io(), r.fx.p("bin/tool")));
+}
+
+test "a git subtree rollback whose commit is gone from the server fails, never taking the branch tip" {
+    var r: Run = undefined;
+    try r.init("commit_gone");
+    defer r.deinit();
+    try installThenLose(&r);
+    FakeGit.fail_fetch = true;
+    try testing.expectError(cask.CaskError.DownloadFailed, r.installer.reinstallFromHistory("gtool", "1"));
+    try testing.expectEqual(@as(usize, 1), FakeGit.fetches);
+    try testing.expectEqual(@as(usize, 1), FakeGit.clones);
+    try testing.expect(!exists(r.threaded.io(), r.fx.p("bin/tool")));
+}
+
+test "a git subtree history spec without a usable commit is refused before git runs" {
+    const specs = [_][]const u8{
+        \\{"url_specs":{"branch":"main","only_path":"pkg/tool"}}
+        ,
+        \\{"url_specs":{"branch":"main","only_path":"pkg/tool"},"commit":1}
+        ,
+        \\{"url_specs":{"branch":"main","only_path":"pkg/tool"},"commit":"main"}
+        ,
+        \\{"url_specs":{"branch":"main","only_path":"pkg/tool"},"commit":"7fd1a60b01f91b314f59955a4e4d4e80d8edf11"}
+        ,
+        \\{"url_specs":{"branch":"main","only_path":"pkg/tool"},"commit":"7fd1a60b01f91b314f59955a4e4d4e80d8edf11dd"}
+        ,
+        \\{"url_specs":{"branch":"main","only_path":"pkg/tool"},"commit":"7FD1A60B01F91B314F59955A4E4D4E80D8EDF11D"}
+        ,
+        \\{"url_specs":{"branch":"main","only_path":"pkg/tool"},"commit":"--upload-pack=/x/y/z/w/v/u/t/s/r/q/p/o/n/m"}
+        ,
+    };
+    for (specs) |spec| {
+        var r: Run = undefined;
+        try r.init("bad_commit");
+        defer r.deinit();
+        try installThenLose(&r);
+        const io = r.threaded.io();
+        const f = try test_io.createFileAbsolute(io, r.fx.p("cache/Cask/gtool-1.git-spec"), .{ .truncate = true });
+        try f.writeStreamingAll(io, spec);
+        f.close(io);
+        FakeGit.calls = 0;
+        r.installer.reinstallFromHistory("gtool", "1") catch |e| {
+            testing.expectEqual(cask.CaskError.ParseFailed, e) catch |e2| {
+                std.debug.print("spec: {s}\n", .{spec});
+                return e2;
+            };
+            try testing.expectEqual(@as(usize, 0), FakeGit.calls);
+            continue;
+        };
+        std.debug.print("spec: {s}\n", .{spec});
+        return error.TestExpectedError;
+    }
 }
 
 test "a git subtree history row whose recorded spec was pruned is refused before any fetch" {
@@ -288,4 +396,32 @@ test "a git subtree history row whose recorded spec was pruned is refused before
     }
     try testing.expectError(cask.CaskError.InstallFailed, r.installer.reinstallFromHistory("gtool", "1"));
     try testing.expectEqual(@as(usize, 1), FakeGit.clones);
+}
+
+test "a git subtree install served from the cache records no commit it did not fetch" {
+    var r: Run = undefined;
+    try r.init("cache_served");
+    defer r.deinit();
+    const app_path = try r.install();
+    defer testing.allocator.free(app_path);
+    const io = r.threaded.io();
+    const a = r.fx.arena.allocator();
+    // A second cask whose pinned archive is already cached: nothing is cloned.
+    const bytes = try test_io.readFileAbsoluteAlloc(io, a, r.fx.p("archive.tar.gz"), 1 << 20);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    const seeded = try test_io.createFileAbsolute(io, r.fx.p("cache/Cask/gtool2-1.tar.gz"), .{ .truncate = true });
+    try seeded.writeStreamingAll(io, bytes);
+    seeded.close(io);
+    const other = try a.print(
+        \\{{"token":"gtool2","name":["G"],"version":"1","url":"https://127.0.0.1:1/repo.git",
+        \\ "url_specs":{{"branch":"main","only_path":"pkg/tool"}},"sha256":"{s}","artifacts":[{{"binary":["tool",{{"target":"tool2"}}]}}]}}
+    , .{&std.fmt.bytesToHex(digest, .lower)});
+    var c = try cask.parseCaskWithMajor(testing.allocator, other, null);
+    defer c.deinit();
+    const other_path = try r.installer.install(&c);
+    defer testing.allocator.free(other_path);
+    try testing.expectEqual(@as(usize, 1), FakeGit.clones);
+    // gtool's commit is not gtool2's version.
+    try testing.expect(!exists(io, r.fx.p("cache/Cask/gtool2-1.git-spec")));
 }

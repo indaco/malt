@@ -160,6 +160,8 @@ fn parseFlightSteps(obj: std.json.ObjectMap) FlightSteps {
 const GitSubtree = struct {
     branch: []const u8,
     path: []const u8,
+    /// Set only from history: a rollback takes the commit it installed.
+    commit: ?[]const u8 = null,
 
     fn parse(obj: std.json.ObjectMap, url: []const u8) !?GitSubtree {
         if (!std.mem.endsWith(u8, url, ".git")) return null;
@@ -178,6 +180,42 @@ const GitSubtree = struct {
         return .{ .branch = branch, .path = path };
     }
 };
+
+/// A full object name as git writes it (SHA-1 or SHA-256). Anything else
+/// would reach git's argv as a revision expression or an option.
+fn isCommitId(s: []const u8) bool {
+    if (s.len != 40 and s.len != 64) return false;
+    for (s) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return false;
+    return true;
+}
+
+/// The commit `refs/heads/<branch>` names in the bare repo at `dir`. A loose
+/// ref wins over packed-refs, as in git; a depth-1 clone writes only the latter.
+fn readBranchCommit(io: std.Io, allocator: std.mem.Allocator, dir: []const u8, branch: []const u8, out: *[64]u8) ![]const u8 {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const loose = try std.mem.print(&buf, "{s}/refs/heads/{s}", .{ dir, branch });
+    if (std.Io.Dir.cwd().readFileAlloc(io, loose, allocator, .limited(256))) |bytes| {
+        defer allocator.free(bytes);
+        return copyCommit(std.mem.trimEnd(u8, bytes, "\n"), out);
+    } else |err| if (err != error.FileNotFound) return err;
+    const packed_path = try std.mem.print(&buf, "{s}/packed-refs", .{dir});
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, packed_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(bytes);
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        const sp = std.mem.findScalar(u8, line, ' ') orelse continue;
+        const name = line[sp + 1 ..];
+        if (std.mem.startsWith(u8, name, "refs/heads/") and std.mem.eql(u8, name["refs/heads/".len..], branch))
+            return copyCommit(line[0..sp], out);
+    }
+    return error.GitRefMissing;
+}
+
+fn copyCommit(id: []const u8, out: *[64]u8) ![]const u8 {
+    if (!isCommitId(id)) return error.GitRefMalformed;
+    @memcpy(out[0..id.len], id);
+    return out[0..id.len];
+}
 
 /// Parse cask JSON from Homebrew API, resolved for the running macOS.
 pub fn parseCask(allocator: std.mem.Allocator, json_bytes: []const u8) !Cask {
@@ -1528,6 +1566,9 @@ pub const CaskInstaller = struct {
     /// user already had, so a link that cannot be created is reported
     /// rather than paid for with the bundle.
     restoring: bool = false,
+    /// The commit the last git subtree fetch archived; `.git-spec` records it.
+    git_commit_buf: [64]u8 = undefined,
+    git_commit_len: usize = 0,
     /// Set by an upgrade before it puts the old version back. The old
     /// version is already gone, so a Ctrl-C does not stop the attach. A
     /// rollback keeps its current version, so it stops at a Ctrl-C.
@@ -2253,6 +2294,10 @@ pub const CaskInstaller = struct {
             if (g.value != .object) return CaskError.ParseFailed;
             synthetic.git_subtree = (GitSubtree.parse(g.value.object, row.url) catch return CaskError.ParseFailed) orelse
                 return CaskError.InstallFailed;
+            // The branch has moved on since; only the commit is this version.
+            const commit = getStr(g.value.object, "commit") orelse return CaskError.ParseFailed;
+            if (!isCommitId(commit)) return CaskError.ParseFailed;
+            synthetic.git_subtree.?.commit = commit;
         }
         // The target version's own steps are not on record; the ones the
         // current install stored are the best guide for its later uninstall.
@@ -2394,10 +2439,22 @@ pub const CaskInstaller = struct {
             "-c", "http.lowSpeedLimit=1024",
             "-c", "http.lowSpeedTime=30",
         };
-        try self.runGit(&(git ++ [_][]const u8{
-            "clone", "--quiet", "--bare", "--depth=1", "--filter=blob:none", "--single-branch", "--branch", spec.branch, "--", url, ".",
-        }), &env);
-        const tree = try self.allocator.print("refs/heads/{s}:{s}", .{ spec.branch, spec.path });
+        const commit = if (spec.commit) |pinned| commit: {
+            try self.runGit(&(git ++ [_][]const u8{ "init", "--quiet", "--bare" }), &env);
+            try self.runGit(&(git ++ [_][]const u8{ "remote", "add", "origin", url }), &env);
+            // No fallback to the branch: its tip is another version.
+            try self.runGit(&(git ++ [_][]const u8{ "fetch", "--quiet", "--depth=1", "--filter=blob:none", "origin", pinned }), &env);
+            break :commit pinned;
+        } else commit: {
+            try self.runGit(&(git ++ [_][]const u8{
+                "clone", "--quiet", "--bare", "--depth=1", "--filter=blob:none", "--single-branch", "--branch", spec.branch, "--", url, ".",
+            }), &env);
+            const tip = try readBranchCommit(self.io, self.allocator, dir, spec.branch, &self.git_commit_buf);
+            self.git_commit_len = tip.len;
+            break :commit tip;
+        };
+        // The commit, not the branch name, so the archive is what is recorded.
+        const tree = try self.allocator.print("{s}:{s}", .{ commit, spec.path });
         defer self.allocator.free(tree);
         // Beside the cache entry, so the final rename never crosses a volume.
         const part = try self.allocator.print("{s}.part", .{dest});
@@ -2421,6 +2478,8 @@ pub const CaskInstaller = struct {
     }
 
     fn downloadToCache(self: *CaskInstaller, cask: *const Cask, cache_dir: []const u8, progress: ?client_mod.ProgressCallback) !CachedArtifact {
+        // One installer runs a whole batch: never record another cask's commit.
+        self.git_commit_len = 0;
         const resolved = self.artifact_type_override orelse cask.artifactType();
         const ext_str = artifactExtension(resolved);
         // Per-version filename so older versions' artefacts survive a
@@ -2911,7 +2970,10 @@ pub const CaskInstaller = struct {
 
     fn writeGitSpec(self: *CaskInstaller, cask: *const Cask) !void {
         const url_specs = cask.parsed.value.object.get("url_specs") orelse return;
-        const bytes = try std.json.Stringify.valueAlloc(self.allocator, .{ .url_specs = url_specs }, .{});
+        // Served from the cache: no commit is known, so no rollback is offered.
+        if (self.git_commit_len == 0) return;
+        const commit = self.git_commit_buf[0..self.git_commit_len];
+        const bytes = try std.json.Stringify.valueAlloc(self.allocator, .{ .url_specs = url_specs, .commit = commit }, .{});
         defer self.allocator.free(bytes);
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         try atomic.atomicWriteFile(self.io, try self.specPath(cask.token, cask.version, ".git-spec", &buf), bytes);
@@ -4370,6 +4432,92 @@ test "parseCask accepts the artifact shapes real casks use" {
     for (ok) |json| {
         var cask = try parseCask(a, json);
         cask.deinit();
+    }
+}
+
+var git_ref_seq: std.atomic.Value(u32) = .init(0);
+
+/// A bare repo holding `loose` as refs/heads/main (when set) and `packed_refs`.
+fn gitRefRepo(a: std.mem.Allocator, loose: ?[]const u8, packed_refs: ?[]const u8) ![]const u8 {
+    const io = std.Options.debug_io;
+    const dir = try a.print("/tmp/malt_git_ref_{d}_{d}", .{ std.c.getpid(), git_ref_seq.fetchAdd(1, .monotonic) });
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, try a.print("{s}/refs/heads", .{dir}));
+    if (loose) |l| try atomic.atomicWriteFile(io, try a.print("{s}/refs/heads/main", .{dir}), l);
+    if (packed_refs) |pr| try atomic.atomicWriteFile(io, try a.print("{s}/packed-refs", .{dir}), pr);
+    return dir;
+}
+
+test "readBranchCommit takes the branch line from packed-refs, past comments, peeled tags and look-alike names" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try gitRefRepo(a, null,
+        \\# pack-refs with: peeled fully-peeled sorted
+        \\1111111111111111111111111111111111111111 refs/heads/main-old
+        \\2222222222222222222222222222222222222222 refs/tags/main
+        \\^3333333333333333333333333333333333333333
+        \\4444444444444444444444444444444444444444 refs/remotes/origin/main
+        \\7fd1a60b01f91b314f59955a4e4d4e80d8edf11d refs/heads/main
+        \\
+    );
+    defer std.Io.Dir.cwd().deleteTree(std.Options.debug_io, dir) catch {};
+    var out: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("7fd1a60b01f91b314f59955a4e4d4e80d8edf11d", try readBranchCommit(std.Options.debug_io, a, dir, "main", &out));
+}
+
+test "readBranchCommit prefers a loose ref over packed-refs, as git does" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try gitRefRepo(a, "553c2077f0edc3d5dc5d17262f6aa498e69d6f8e\n", "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d refs/heads/main\n");
+    defer std.Io.Dir.cwd().deleteTree(std.Options.debug_io, dir) catch {};
+    var out: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("553c2077f0edc3d5dc5d17262f6aa498e69d6f8e", try readBranchCommit(std.Options.debug_io, a, dir, "main", &out));
+}
+
+test "readBranchCommit accepts a SHA-256 object name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const dir = try gitRefRepo(a, null, id ++ " refs/heads/main\n");
+    defer std.Io.Dir.cwd().deleteTree(std.Options.debug_io, dir) catch {};
+    var out: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(id, try readBranchCommit(std.Options.debug_io, a, dir, "main", &out));
+}
+
+test "readBranchCommit refuses a missing branch and an id that is not a full object name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Options.debug_io;
+    var out: [64]u8 = undefined;
+    const none = try gitRefRepo(a, null, "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d refs/heads/other\n");
+    defer std.Io.Dir.cwd().deleteTree(io, none) catch {};
+    try std.testing.expectError(error.GitRefMissing, readBranchCommit(io, a, none, "main", &out));
+    const no_file = try gitRefRepo(a, null, null);
+    defer std.Io.Dir.cwd().deleteTree(io, no_file) catch {};
+    try std.testing.expectError(error.FileNotFound, readBranchCommit(io, a, no_file, "main", &out));
+    const bad = [_][]const u8{
+        "7fd1a60b01f91b314f59955a4e4d4e80d8edf11", // 39
+        "7fd1a60b01f91b314f59955a4e4d4e80d8edf11dd", // 41
+        "7FD1A60B01F91B314F59955A4E4D4E80D8EDF11D", // git writes lower case
+        "7fd1a60b01f91b314f59955a4e4d4e80d8edf11g",
+        "ref: refs/heads/other",
+    };
+    for (bad) |id| {
+        const loose = try gitRefRepo(a, try a.print("{s}\n", .{id}), null);
+        defer std.Io.Dir.cwd().deleteTree(io, loose) catch {};
+        _ = readBranchCommit(io, a, loose, "main", &out) catch |e| {
+            std.testing.expectEqual(error.GitRefMalformed, e) catch |e2| {
+                std.debug.print("id: {s}\n", .{id});
+                return e2;
+            };
+            continue;
+        };
+        std.debug.print("id: {s}\n", .{id});
+        return error.TestExpectedError;
     }
 }
 
