@@ -600,7 +600,7 @@ pub const ArtifactType = enum { dmg, zip, pkg, tar_gz, tar_xz, unknown };
 pub const cache_extensions = [_][]const u8{ ".dmg", ".zip", ".pkg", ".tar.gz", ".tar.xz" };
 
 /// Per-version stanza sidecars that travel with the artefact and go with it.
-pub const sidecar_extensions = [_][]const u8{ ".fonts", ".binaries", ".pkg-spec" };
+pub const sidecar_extensions = [_][]const u8{ ".fonts", ".binaries", ".pkg-spec", ".git-spec" };
 
 /// Canonical suffix a downloaded artefact is staged under. Aliases collapse
 /// here (`.tgz` stages as `.tar.gz`) so the sweep only has to know one name
@@ -1851,6 +1851,8 @@ pub const CaskInstaller = struct {
             // must use this version's component selection.
             if (!self.restoring) self.writePkgSpec(cask) catch {};
         } else if (!self.links_incomplete) self.writeLinkedBinarySpec(cask) catch {};
+        // A rollback rebuilds the cask from history, which has no url_specs.
+        if (cask.git_subtree != null and !self.restoring) self.writeGitSpec(cask) catch {};
 
         // History row for `mt rollback <cask> --list / --to`. Best-effort:
         // a failed history insert must not undo a successful install.
@@ -2220,6 +2222,14 @@ pub const CaskInstaller = struct {
             return CaskError.ParseFailed;
         defer parsed.deinit();
         if (parsed.value != .object) return CaskError.ParseFailed;
+        // Without its recorded branch and path, a subtree cask would be
+        // fetched as a plain GET of the repository URL.
+        var git_spec: ?std.json.Parsed(std.json.Value) = null;
+        defer if (git_spec) |*g| g.deinit();
+        if (std.mem.endsWith(u8, row.url, ".git")) {
+            git_spec = (self.readGitSpec(token, row.version) catch return CaskError.InstallFailed) orelse
+                return CaskError.InstallFailed;
+        }
         if (spec != null) {
             try validateArtifactPaths(parsed.value.object);
             _ = pkgChoices(parsed.value.object, null) catch return CaskError.ParseFailed;
@@ -2239,6 +2249,11 @@ pub const CaskInstaller = struct {
             .auto_updates = meta.auto_updates,
             .parsed = parsed,
         };
+        if (git_spec) |g| {
+            if (g.value != .object) return CaskError.ParseFailed;
+            synthetic.git_subtree = (GitSubtree.parse(g.value.object, row.url) catch return CaskError.ParseFailed) orelse
+                return CaskError.InstallFailed;
+        }
         // The target version's own steps are not on record; the ones the
         // current install stored are the best guide for its later uninstall.
         // Read now, attached only after the install below: they are recorded,
@@ -2892,6 +2907,25 @@ pub const CaskInstaller = struct {
             error.FileNotFound => null, // History recorded before PKG sidecars.
             else => return err,
         };
+    }
+
+    fn writeGitSpec(self: *CaskInstaller, cask: *const Cask) !void {
+        const url_specs = cask.parsed.value.object.get("url_specs") orelse return;
+        const bytes = try std.json.Stringify.valueAlloc(self.allocator, .{ .url_specs = url_specs }, .{});
+        defer self.allocator.free(bytes);
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        try atomic.atomicWriteFile(self.io, try self.specPath(cask.token, cask.version, ".git-spec", &buf), bytes);
+    }
+
+    fn readGitSpec(self: *CaskInstaller, token: []const u8, version: []const u8) !?std.json.Parsed(std.json.Value) {
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try self.specPath(token, version, ".git-spec", &buf);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(64 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer self.allocator.free(bytes);
+        return try std.json.parseFromSlice(std.json.Value, self.allocator, bytes, .{ .allocate = .alloc_always });
     }
 
     /// Record the stanzas this install linked, so a rollback re-links them

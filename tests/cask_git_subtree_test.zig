@@ -1,6 +1,7 @@
 //! malt — Git subtree cask fetch integration
 //! A tap chooses the repository URL, so the `git` malt runs for it must not
-//! read the user's config, prompt, stall forever or fill the disk. `git_run`
+//! read the user's config, prompt, stall forever or fill the disk, and a
+//! rollback must fetch it the same way. `git_run`
 //! stands in for git: it checks what it was handed and writes a prebuilt
 //! archive where `git archive` would.
 
@@ -243,4 +244,48 @@ test "a git subtree archive exactly at the budget installs" {
     const app_path = try r.install();
     defer testing.allocator.free(app_path);
     try testing.expect(exists(r.threaded.io(), r.fx.p("bin/tool")));
+}
+/// Puts the history row and the `casks` row in place, as the CLI does after
+/// an install.
+fn recordGtool(r: *Run, app_path: []const u8) !void {
+    var row = try cask.parseCaskWithMajor(testing.allocator, json, null);
+    defer row.deinit();
+    try cask.recordInstall(&r.db, &row, app_path, null);
+}
+
+test "a git subtree cask put back from history fetches its subtree with git again, not over HTTP" {
+    var r: Run = undefined;
+    try r.init("reinstall");
+    defer r.deinit();
+    const app_path = try r.install();
+    defer testing.allocator.free(app_path);
+    try recordGtool(&r, app_path);
+    try testing.expectEqual(@as(usize, 1), FakeGit.clones);
+    // The upgrade that failed had already replaced version 1.
+    const io = r.threaded.io();
+    try test_io.deleteTreeAbsolute(io, r.fx.p("Caskroom/gtool"));
+    try test_io.deleteFileAbsolute(io, r.fx.p("bin/tool"));
+
+    // The URL answers nothing over HTTP, so only a second clone can succeed.
+    try r.installer.reinstallFromHistory("gtool", "1");
+    try testing.expectEqual(@as(usize, 2), FakeGit.clones);
+    try testing.expect(exists(io, r.fx.p("bin/tool")));
+}
+
+test "a git subtree history row whose recorded spec was pruned is refused before any fetch" {
+    var r: Run = undefined;
+    try r.init("no_spec");
+    defer r.deinit();
+    const app_path = try r.install();
+    defer testing.allocator.free(app_path);
+    try recordGtool(&r, app_path);
+    const io = r.threaded.io();
+    try testing.expect(exists(io, r.fx.p("cache/Cask/gtool-1.git-spec")));
+    // `mt cleanup` prunes every sidecar it knows; a spec it misses would
+    // outlive its archive.
+    for (cask.sidecar_extensions) |ext| {
+        test_io.cwd().deleteFile(io, try r.fx.arena.allocator().print("{s}{s}", .{ r.fx.p("cache/Cask/gtool-1"), ext })) catch {};
+    }
+    try testing.expectError(cask.CaskError.InstallFailed, r.installer.reinstallFromHistory("gtool", "1"));
+    try testing.expectEqual(@as(usize, 1), FakeGit.clones);
 }
