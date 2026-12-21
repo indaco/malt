@@ -1617,7 +1617,10 @@ pub const HttpClient = struct {
                 @max(blob_timeout_ns, scaledTimeoutNs(response.head.content_length))
             else
                 self.timeout_ns;
-            const body = try self.readResponseBody(&req, &response, max_bytes, progress, total_timeout);
+            // An error page is not the payload; reporting it fixes a wrong
+            // total on the caller's bar before the retry fetches the payload.
+            const body_progress = if (status == 200) progress else null;
+            const body = try self.readResponseBody(&req, &response, max_bytes, body_progress, total_timeout);
             finishTerminal(&req, status);
             return .{ .status = status, .body = body, .etag = etag_owned, .not_modified = false };
         }
@@ -3832,6 +3835,17 @@ test "plain http late body on a non-200 status is drained and the status returne
     const got = try lateGet(.{ .io = undefined, .listener = undefined, .status_line = "404 Not Found", .body = body }, 1 << 20);
     defer std.testing.allocator.free(got.body);
     try std.testing.expectEqual(@as(u16, 404), got.status);
+}
+
+// An error page is not the artifact: its length must not become the bar's
+// total, or the real download that follows a retry shows 100% throughout.
+test "plain http late body on a non-200 status reports no progress" {
+    const body = try patternBody(std.testing.allocator, 100);
+    defer std.testing.allocator.free(body);
+    const got = try lateGet(.{ .io = undefined, .listener = undefined, .status_line = "503 Service Unavailable", .body = body }, 1 << 20);
+    defer std.testing.allocator.free(got.body);
+    try std.testing.expectEqual(@as(u16, 503), got.status);
+    try std.testing.expectEqual(@as(u64, 0), got.last_progress);
 }
 
 test "plain http empty body after the head ends cleanly with no bytes" {
