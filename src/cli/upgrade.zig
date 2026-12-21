@@ -181,21 +181,36 @@ fn printSummary(tally: Tally, dry_run: bool) void {
 /// Advisory, not a consent gate: it takes no `force`, so a reader cannot
 /// turn it into a refusal. `incomparable` stays silent — a guessed
 /// direction would cry wolf on every unusual version string.
-fn downgradeWarning(buf: []u8, name: []const u8, installed: []const u8, upstream: []const u8) ?[]const u8 {
+fn downgradeWarning(buf: []u8, name: []const u8, installed: []const u8, upstream: []const u8, undo: []const u8) ?[]const u8 {
     if (formula_mod.relate(installed, upstream) != .older) return null;
     // Bounded inputs (a keg name and two version labels); on the impossible
     // overflow, drop the advisory rather than fail an upgrade over a heads-up.
-    return std.mem.print(buf, "{s} is moving backward: {s} -> {s} (undo with `mt rollback {s}`)", .{ name, installed, upstream, name }) catch null;
+    // No undo to offer: say only that the move is backward.
+    if (undo.len == 0) return std.mem.print(buf, "{s} is moving backward: {s} -> {s}", .{ name, installed, upstream }) catch null;
+    return std.mem.print(buf, "{s} is moving backward: {s} -> {s} (undo with `mt rollback {s}`)", .{ name, installed, upstream, undo }) catch null;
 }
 
 /// Print the backward-move heads-up at a compare site when the move is
 /// backward. Not gated on `bulk`: the rare backward move is the exception
 /// bulk quieting should not swallow. Advisory — the caller upgrades anyway.
 fn warnIfBackward(name: []const u8, installed: []const u8, upstream: []const u8) void {
+    warnBackward(name, installed, upstream, name);
+}
+
+/// The cask undo names `--cask`, or a same-named formula would be rolled
+/// back, and the flag rollback asks for when the version to return to has no digest.
+fn warnIfBackwardCask(db: *sqlite.Database, allocator: std.mem.Allocator, token: []const u8, installed: []const u8, upstream: []const u8, incoming_tap: ?[]const u8) void {
+    var undo_buf: [160]u8 = undefined;
+    // Rollback runs after the move, when the row names the incoming tap, not today's.
+    const undo = if (rollbackRefused(db, allocator, token, installed, incoming_tap)) "" else std.mem.print(&undo_buf, "--cask {s}{s}", .{ token, rollbackFlagsFor(db, allocator, token, installed, incoming_tap) }) catch token;
+    warnBackward(token, installed, upstream, undo);
+}
+
+fn warnBackward(name: []const u8, installed: []const u8, upstream: []const u8, undo: []const u8) void {
     // ponytail: may fire on a date-scheme forward move (both sides open with
     // digits); accepted, not fixed here — see relate's pinned limitation.
     var buf: [256]u8 = undefined;
-    if (downgradeWarning(&buf, name, installed, upstream)) |w| output.warn("{s}", .{w});
+    if (downgradeWarning(&buf, name, installed, upstream, undo)) |w| output.warn("{s}", .{w});
 }
 
 /// Side-channel collector for a full `mt upgrade --dry-run`. `Tally` is
@@ -1433,7 +1448,7 @@ fn upgradeRoutedTapCask(
 
     if (rb_info.checksum_opted_out and !ctx.allow_unpinned) return skipUnpinned(token, bulk);
 
-    warnIfBackward(token, installed_version, rb_info.version);
+    warnIfBackwardCask(db, allocator, token, installed_version, rb_info.version, tap_label);
 
     if (dry_run) {
         // Bare, like the skip decision above: this warms the snapshot that
@@ -1504,7 +1519,7 @@ fn upgradeRoutedTapCask(
     installer.offline = ctx.offline;
     // Spares the prefetched artefact from the uninstall's cache sweep.
     installer.prefetched_artifact = prefetched;
-    if (prefetched) |p| try requireCopySpace(&installer, ctx.io, token, installed_version, p, if (rb_info.checksum_opted_out) null else rb_info.sha256);
+    if (prefetched) |p| try requireCopySpace(&installer, ctx.io, token, installed_version, p, pinnedDigest(rb_info.checksum_opted_out, rb_info.sha256));
     // Keep the old version reachable: a failed install below puts it back.
     installer.retain_history = true;
     installer.allow_running_app = true;
@@ -1550,7 +1565,7 @@ fn upgradeRoutedTapCask(
         } else |re_err| switch (re_err) {
             error.LinksIncomplete => output.warn("{s} {s} is back in place, but its command-line links could not be created", .{ token, installed_version }),
             else => {
-                output.err("{s} {s} could not be reinstalled ({s}); run `mt rollback {s} --to {s}`", .{ token, installed_version, install_mod.installErrorText(re_err), token, installed_version });
+                reportPutBackFailed(installer.db, allocator, token, installed_version, install_mod.installErrorText(re_err));
                 return error.Aborted;
             },
         }
@@ -1595,6 +1610,51 @@ fn requireCopySpace(
         );
     }
     return error.Aborted;
+}
+
+/// Rollback refuses a tap cask with no digest unless told, so the command a
+/// failed upgrade prints must carry the flag to work as printed.
+fn rollbackFlags(db: *sqlite.Database, allocator: std.mem.Allocator, token: []const u8, version: []const u8) []const u8 {
+    const row = (cask_mod.lookupInstalledChecked(db, token) catch return "") orelse return "";
+    return rollbackFlagsFor(db, allocator, token, version, row.tap());
+}
+
+/// `tap` is the one the row will name when rollback runs.
+fn rollbackFlagsFor(db: *sqlite.Database, allocator: std.mem.Allocator, token: []const u8, version: []const u8, tap: ?[]const u8) []const u8 {
+    if (tap == null) return "";
+    var hist = (cask_mod.lookupCaskVersion(allocator, db, token, version) catch return "") orelse return "";
+    defer hist.deinit(allocator);
+    return if (cask_mod.artifactIntegrity(hist.sha256) == .transport_only) " --allow-unpinned" else "";
+}
+
+/// Rollback refuses an unpinned pkg from a tap even with the flag, so no
+/// command it could print would work.
+fn rollbackRefused(db: *sqlite.Database, allocator: std.mem.Allocator, token: []const u8, version: []const u8, tap: ?[]const u8) bool {
+    if (tap == null) return false;
+    var hist = (cask_mod.lookupCaskVersion(allocator, db, token, version) catch return false) orelse return false;
+    defer hist.deinit(allocator);
+    return cask_mod.artifactIntegrity(hist.sha256) == .transport_only and cask_mod.artifactTypeFromTag(hist.artifact_type) == .pkg;
+}
+
+/// Say the put-back failed. The command to run is left out when rollback
+/// would refuse it, so no printed command fails the same way.
+fn reportPutBackFailed(db: *sqlite.Database, allocator: std.mem.Allocator, token: []const u8, version: []const u8, reason: []const u8) void {
+    const row_tap = if (cask_mod.lookupInstalledChecked(db, token) catch null) |row| row.tap() else null;
+    if (rollbackRefused(db, allocator, token, version, row_tap)) {
+        output.err("{s} {s} could not be reinstalled ({s})", .{ token, version, reason });
+        return;
+    }
+    output.err("{s} {s} could not be reinstalled ({s}); run `mt rollback --cask {s} --to {f}{s}`", .{ token, version, reason, token, output.shellQuoted(version), rollbackFlags(db, allocator, token, version) });
+}
+
+/// An opted-out recipe pins nothing, whatever digest it still lists.
+fn pinnedDigest(opted_out: bool, sha256: ?[]const u8) ?[]const u8 {
+    return if (opted_out) null else sha256;
+}
+
+test "pinnedDigest drops the digest of an opted-out recipe" {
+    try std.testing.expect(pinnedDigest(true, "aa") == null);
+    try std.testing.expectEqualStrings("aa", pinnedDigest(false, "aa").?);
 }
 
 /// A digest-pinned image is reused by the next try. One without a digest is
@@ -1937,7 +1997,7 @@ fn upgradeCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []const 
         return .unsupported;
     }
 
-    warnIfBackward(token, installed_version, parsed_cask.version);
+    warnIfBackwardCask(db, allocator, token, installed_version, parsed_cask.version, null);
 
     const artifact_type = try caskArtifactType(ctx, allocator, &parsed_cask);
 
@@ -2082,7 +2142,7 @@ fn upgradeCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []const 
         } else |re_err| switch (re_err) {
             error.LinksIncomplete => output.warn("{s} {s} is back in place, but its command-line links could not be created", .{ token, old_version }),
             else => {
-                output.err("{s} {s} could not be reinstalled ({s}); run `mt rollback {s} --to {s}`", .{ token, old_version, install_mod.installErrorText(re_err), token, old_version });
+                reportPutBackFailed(installer.db, allocator, token, old_version, install_mod.installErrorText(re_err));
                 return error.Aborted;
             },
         }
@@ -2372,7 +2432,7 @@ test "downgradeWarning speaks up on a backward move and stays silent otherwise" 
 
     // A backward move: the whole point of the warning. Must name both
     // versions and point at the undo so the line stands on its own.
-    const w = downgradeWarning(&buf, "tree", "2.2.1", "2.2.0") orelse
+    const w = downgradeWarning(&buf, "tree", "2.2.1", "2.2.0", "tree") orelse
         return error.ExpectedWarning;
     try std.testing.expect(std.mem.find(u8, w, "2.2.1") != null);
     try std.testing.expect(std.mem.find(u8, w, "2.2.0") != null);
@@ -2380,14 +2440,14 @@ test "downgradeWarning speaks up on a backward move and stays silent otherwise" 
 
     // The ordinary forward path runs on every upgrade of every package;
     // one stray line here is a daily regression for everyone.
-    try std.testing.expect(downgradeWarning(&buf, "tree", "2.2.0", "2.2.1") == null);
+    try std.testing.expect(downgradeWarning(&buf, "tree", "2.2.0", "2.2.1", "tree") == null);
     // Equal versions never reach here in practice, but must not warn.
-    try std.testing.expect(downgradeWarning(&buf, "tree", "2.2.1", "2.2.1") == null);
+    try std.testing.expect(downgradeWarning(&buf, "tree", "2.2.1", "2.2.1", "tree") == null);
     // The give-up arm is what makes this safe for casks and odd taps.
-    try std.testing.expect(downgradeWarning(&buf, "tree", "1.0rc2", "1.0") == null);
+    try std.testing.expect(downgradeWarning(&buf, "tree", "1.0rc2", "1.0", "tree") == null);
     // A revision-only rewind is still a backward move: the qualified label
     // matches what upgrade compares, so it must warn and name that label.
-    const rev = downgradeWarning(&buf, "tree", "1.2.3_2", "1.2.3_1") orelse
+    const rev = downgradeWarning(&buf, "tree", "1.2.3_2", "1.2.3_1", "tree") orelse
         return error.ExpectedWarning;
     try std.testing.expect(std.mem.find(u8, rev, "1.2.3_2") != null);
     try std.testing.expect(std.mem.find(u8, rev, "1.2.3_1") != null);
@@ -3826,6 +3886,135 @@ test "a cask upgrade never takes a same-named formula's pin as its own" {
     const after = try replayCaskUpgradePin(true, false);
     try std.testing.expect(!after.cask);
     try std.testing.expect(after.keg);
+}
+
+test "rollbackFlags names --allow-unpinned only for a tap cask with no digest" {
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    try db.exec(
+        \\INSERT INTO casks(token,name,version,url,sha256,tap) VALUES
+        \\  ('unp','unp','1.0','https://e.invalid/a.dmg','no_check','u/r'),
+        \\  ('pin','pin','1.0','https://e.invalid/b.dmg','aa','u/r'),
+        \\  ('api','api','1.0','https://e.invalid/c.dmg','no_check',NULL);
+        \\INSERT INTO cask_versions(token,version,url,sha256,artifact_type) VALUES
+        \\  ('unp','1.0','https://e.invalid/a.dmg','no_check','dmg'),
+        \\  ('pin','1.0','https://e.invalid/b.dmg','aa','dmg'),
+        \\  ('api','1.0','https://e.invalid/c.dmg','no_check','dmg');
+    );
+    const a = std.testing.allocator;
+    try std.testing.expectEqualStrings(" --allow-unpinned", rollbackFlags(&db, a, "unp", "1.0"));
+    try std.testing.expectEqualStrings("", rollbackFlags(&db, a, "pin", "1.0"));
+    // An API cask installs unpinned without the flag, so rollback asks for none.
+    try std.testing.expectEqualStrings("", rollbackFlags(&db, a, "api", "1.0"));
+    try std.testing.expectEqualStrings("", rollbackFlags(&db, a, "unp", "9.9"));
+
+    // The backward-move undo for a cask must be a command rollback accepts.
+    var buf: [256]u8 = undefined;
+    var undo_buf: [160]u8 = undefined;
+    const undo = try std.mem.print(&undo_buf, "--cask unp{s}", .{rollbackFlags(&db, a, "unp", "1.0")});
+    // An API cask that moves to a tap: rollback will see the tap, so the hint needs the flag.
+    try std.testing.expectEqualStrings(" --allow-unpinned", rollbackFlagsFor(&db, a, "api", "1.0", "u/r"));
+    try std.testing.expectEqualStrings("", rollbackFlagsFor(&db, a, "unp", "1.0", null));
+    const w = downgradeWarning(&buf, "unp", "1.0", "0.9", undo) orelse return error.ExpectedWarning;
+    try std.testing.expect(std.mem.find(u8, w, "`mt rollback --cask unp --allow-unpinned`") != null);
+}
+
+test "a failed put-back of an unpinned tap pkg prints no command that rollback would refuse" {
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    try db.exec(
+        \\INSERT INTO casks(token,name,version,url,sha256,tap) VALUES ('pk','pk','1.0','https://e.invalid/a.pkg','no_check','u/r'),('dm','dm','1.0','https://e.invalid/a.dmg','no_check','u/r');
+        \\INSERT INTO cask_versions(token,version,url,sha256,artifact_type) VALUES ('pk','1.0','https://e.invalid/a.pkg','no_check','pkg'),('dm','1.0','https://e.invalid/a.dmg','no_check','dmg');
+    );
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    output.beginStderrCapture(std.testing.allocator, &buf);
+    defer output.endStderrCapture();
+    reportPutBackFailed(&db, std.testing.allocator, "pk", "1.0", "boom");
+    try std.testing.expect(std.mem.find(u8, buf.items, "could not be reinstalled (boom)") != null);
+    try std.testing.expect(std.mem.find(u8, buf.items, "mt rollback") == null);
+    // A dmg from the same tap is still rolled back with the flag.
+    reportPutBackFailed(&db, std.testing.allocator, "dm", "1.0", "boom");
+    try std.testing.expect(std.mem.find(u8, buf.items, "mt rollback --cask dm --to '1.0' --allow-unpinned") != null);
+}
+
+test "a backward move of an unpinned pkg that lands in a tap offers no undo command" {
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    try db.exec(
+        \\INSERT INTO casks(token,name,version,url,sha256,tap) VALUES ('pk','pk','1.0','https://e.invalid/a.pkg','no_check',NULL);
+        \\INSERT INTO cask_versions(token,version,url,sha256,artifact_type) VALUES ('pk','1.0','https://e.invalid/a.pkg','no_check','pkg');
+    );
+    const a = std.testing.allocator;
+    // Rollback refuses this even with the flag, so a printed command would fail.
+    try std.testing.expect(rollbackRefused(&db, a, "pk", "1.0", "u/r"));
+    try std.testing.expect(!rollbackRefused(&db, a, "pk", "1.0", null));
+    var buf: [256]u8 = undefined;
+    const w = downgradeWarning(&buf, "pk", "1.0", "0.9", "") orelse return error.ExpectedWarning;
+    try std.testing.expect(std.mem.find(u8, w, "undo") == null);
+    try std.testing.expect(std.mem.find(u8, w, "1.0 -> 0.9") != null);
+}
+
+test "requireCopySpace drops a refused image with no digest and keeps a pinned one" {
+    if (@import("builtin").target.os.tag != .macos) return error.SkipZigTest;
+    const child_mod = @import("../core/child.zig");
+    var scratch = try Scratch.init("copy_space");
+    defer scratch.deinit();
+    var threaded: std.Io.Threaded = .init(std.heap.c_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tmp = scratch.p("/tmp");
+    const vol = scratch.p("/small.dmg");
+    try std.Io.Dir.cwd().createDirPath(io, tmp);
+    try child_mod.runOrFail(io, a, &.{ "/usr/bin/hdiutil", "create", "-quiet", "-size", "4m", "-fs", "HFS+", "-volname", "smalltmp", vol });
+    // The disk image service can be busy under a parallel run: retry the attach.
+    var attached = false;
+    for (0..5) |attempt| {
+        const r = try child_mod.run(io, a, &.{ "/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", tmp, vol });
+        if (r.code == 0) {
+            attached = true;
+            break;
+        }
+        _ = child_mod.run(io, a, &.{ "/usr/bin/hdiutil", "detach", tmp, "-quiet", "-force" }) catch {};
+        try io.sleep(.fromMilliseconds(@as(i64, 250) << @intCast(attempt)), .awake);
+    }
+    try std.testing.expect(attached);
+    defer _ = child_mod.run(io, a, &.{ "/usr/bin/hdiutil", "detach", tmp, "-quiet", "-force" }) catch {};
+
+    // 8 MB cannot be copied onto a 4 MB volume. Only its license key and trailer are real.
+    const size = 8 << 20;
+    const bytes = try a.alloc(u8, size);
+    @memset(bytes, 0);
+    const key = "<key>LPic</key>";
+    @memcpy(bytes[0..key.len], key);
+    @memcpy(bytes[size - 512 ..][0..4], "koly");
+    std.mem.writeInt(u64, bytes[size - 512 ..][224..232], key.len, .big);
+
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    const prefix = try a.dupeSentinel(u8, scratch.p(""), 0);
+    var installer = cask_mod.CaskInstaller.init(io, .empty, a, &db, prefix, scratch.p("/cache"));
+
+    const pinned_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const cases = [_]struct { sha: ?[]const u8, kept: bool }{
+        .{ .sha = "no_check", .kept = false },
+        .{ .sha = pinned_digest, .kept = true },
+    };
+    for (cases) |c| {
+        const image = scratch.p("/box-2.0.dmg");
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = image, .data = bytes });
+        try std.testing.expectError(error.Aborted, requireCopySpace(&installer, io, "box", "1.0", image, c.sha));
+        const present = if (std.Io.Dir.accessAbsolute(io, image, .{})) true else |_| false;
+        try std.testing.expectEqual(c.kept, present);
+        std.Io.Dir.deleteFileAbsolute(io, image) catch {};
+    }
 }
 
 test "dropUnreusableImage removes an image with no digest and keeps a pinned one" {

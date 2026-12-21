@@ -93,7 +93,7 @@ grep -qi "moving backward" "$UP_LOG" ||
   fail "${TOKEN}: no backward-move warning printed"
 grep -q "$FAKE" "$UP_LOG" || fail "${TOKEN}: warning did not name installed '${FAKE}'"
 grep -q "$UPSTREAM" "$UP_LOG" || fail "${TOKEN}: warning did not name upstream '${UPSTREAM}'"
-grep -qi "rollback" "$UP_LOG" || fail "${TOKEN}: warning did not point at 'mt rollback'"
+grep -q 'mt rollback --cask' "$UP_LOG" || fail "${TOKEN}: warning did not point at 'mt rollback --cask'"
 pass "${TOKEN}: backward move announced, naming both versions and the undo"
 
 # The move actually happened: the cask is back at upstream, not stuck at FAKE.

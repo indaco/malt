@@ -25,6 +25,7 @@ const snap_mod = @import("outdated/snapshot.zig");
 const outdated_mod = @import("outdated.zig");
 const api_mod = @import("../net/api.zig");
 const install_args_mod = @import("install/args.zig");
+const install_local = @import("install/local.zig");
 const post_install_mod = @import("install/post_install.zig");
 const install_sink_mod = @import("install/sink.zig");
 
@@ -39,6 +40,7 @@ const ParsedArgs = struct {
     to_version: ?[]const u8 = null,
     force_cask: bool = false,
     force_formula: bool = false,
+    allow_unpinned: bool = false,
 };
 
 /// Parse rollback argv. The first non-flag positional is the package name;
@@ -69,6 +71,8 @@ fn parseArgs(args: []const []const u8) error{Aborted}!ParsedArgs {
             p.force_cask = true;
         } else if (std.mem.eql(u8, a, "--formula") or std.mem.eql(u8, a, "--formulae")) {
             p.force_formula = true;
+        } else if (std.mem.eql(u8, a, "--allow-unpinned")) {
+            p.allow_unpinned = true;
         } else if (a.len > 0 and a[0] == '-') {
             output.err("Unknown flag: {s}", .{a});
             return error.Aborted;
@@ -397,12 +401,17 @@ fn dispatchCask(
     const cur_ver_opt = currentCaskVersion(allocator, db, token);
     defer if (cur_ver_opt) |v| allocator.free(v);
 
-    // `--to <current>`: idempotent no-op, same UX as the keg path.
+    // `--to <current>` is a no-op only while its files exist: a failed
+    // upgrade can leave the row current and the app gone.
+    var restore_current = false;
     if (parsed.to_version) |req| {
         if (cur_ver_opt) |cv| {
             if (std.mem.eql(u8, req, cv)) {
-                output.info("{s} is already at {s}", .{ token, cv });
-                return;
+                if (parsed.list_mode or !try currentFilesGone(ctx.io, allocator, db, token)) {
+                    output.info("{s} is already at {s}", .{ token, cv });
+                    return;
+                }
+                restore_current = true;
             }
         }
     }
@@ -414,7 +423,12 @@ fn dispatchCask(
         return printListing(allocator, token, entries.items);
     }
 
-    if (entries.items.len == 0) {
+    // No older version and the files are gone: restore the current one.
+    if (parsed.to_version == null and entries.items.len == 0 and cur_ver_opt != null) {
+        restore_current = try currentFilesGone(ctx.io, allocator, db, token);
+    }
+
+    if (entries.items.len == 0 and !restore_current) {
         output.err("No previous version found for {s}", .{token});
         if (cur_ver_opt) |cv| {
             output.info("the cask history only contains the current version ({s})", .{cv});
@@ -425,9 +439,10 @@ fn dispatchCask(
 
     // Resolve the target version: `--to <ver>` or default (newest).
     const target_pkg_version = blk: {
+        if (restore_current) break :blk cur_ver_opt.?;
         if (parsed.to_version) |req| {
             const idx = selectTargetIndex(entries.items, req) catch {
-                output.err("{s} {s} is not in the cask history", .{ token, req });
+                notInCaskHistory(token, req);
                 try printListing(allocator, token, entries.items);
                 return error.Aborted;
             };
@@ -436,8 +451,14 @@ fn dispatchCask(
         break :blk entries.items[0].pkg_version;
     };
 
+    try requireUnpinnedConsent(allocator, db, token, target_pkg_version, parsed.allow_unpinned);
+
     const cur_ver_str = cur_ver_opt orelse "unknown";
-    output.info("Rolling back {s}: {s} -> {s}", .{ token, cur_ver_str, target_pkg_version });
+    if (restore_current) {
+        output.info("Restoring {s} {s}: it is recorded as installed, but its files are missing", .{ token, target_pkg_version });
+    } else {
+        output.info("Rolling back {s}: {s} -> {s}", .{ token, cur_ver_str, target_pkg_version });
+    }
 
     if (parsed.dry_run) {
         output.info("Dry run: would reinstall {s} {s} from cask history", .{ token, target_pkg_version });
@@ -475,6 +496,17 @@ fn dispatchCask(
     };
     defer lk.release(ctx.io);
 
+    // The decision was made before the wait; an upgrade that landed since
+    // would be overwritten by the old version.
+    const unchanged = if (cur_ver_opt) |cur|
+        (if (restore_current) try restoreStillNeeded(ctx.io, allocator, db, token, target_pkg_version) else caskRowAt(allocator, db, token, cur))
+    else
+        true;
+    if (!unchanged) {
+        output.err("{s} changed while waiting for the lock - re-run mt rollback", .{token});
+        return error.Aborted;
+    }
+
     const cache_dir = atomic.maltCacheDir(allocator) catch {
         output.err("Failed to resolve cache directory", .{});
         return error.Aborted;
@@ -489,7 +521,8 @@ fn dispatchCask(
     var flight = post_install_mod.Flight.init(allocator);
     defer flight.deinit();
     installer.flight = flight.sink();
-    var stored = post_install_mod.storedFlight(db, allocator, token, install_sink_mod.terminal);
+    // Nothing leaves on a restore, and a postflight step could undo it.
+    var stored = if (restore_current) null else post_install_mod.storedFlight(db, allocator, token, install_sink_mod.terminal);
     defer if (stored) |*s| s.deinit();
     if (stored) |*s| if (cur_ver_opt) |cur| {
         if (!flight.runPhase(&installer, token, cur, s.get(.uninstall_preflight), .uninstall_preflight, install_sink_mod.terminal)) return error.Aborted;
@@ -515,8 +548,90 @@ fn dispatchCask(
     };
     // See the keg path: the downgraded cask is not in the snapshot to prune.
     reconcileOutdatedSnapshot(ctx.io, allocator, db, .casks, token, target_pkg_version);
-    output.info("{s} rolled back to {s}", .{ token, target_pkg_version });
+    output.info("{s} {s} {s}", .{ token, if (restore_current) "restored to" else "rolled back to", target_pkg_version });
     install_mod.warnSkippedLicense(&installer, token, install_sink_mod.terminal);
+}
+
+/// True while the row still names `version` and its files are still gone.
+pub fn restoreStillNeeded(io: std.Io, allocator: std.mem.Allocator, db: *sqlite.Database, token: []const u8, version: []const u8) error{Aborted}!bool {
+    if (!caskRowAt(allocator, db, token, version)) return false;
+    return currentFilesGone(io, allocator, db, token);
+}
+
+/// True while the row still names `version`.
+pub fn caskRowAt(allocator: std.mem.Allocator, db: *sqlite.Database, token: []const u8, version: []const u8) bool {
+    const now = currentCaskVersion(allocator, db, token) orelse return false;
+    defer allocator.free(now);
+    return std.mem.eql(u8, now, version);
+}
+
+/// A tap cask with no digest installs whatever the server sends, so rolling
+/// back to it needs the same consent as installing it. An API cask never
+/// needed it, and the put-back of a failed upgrade does not come through here.
+fn requireUnpinnedConsent(allocator: std.mem.Allocator, db: *sqlite.Database, token: []const u8, version: []const u8, allowed: bool) error{Aborted}!void {
+    // A read error must not open the gate.
+    const row = (cask_mod.lookupInstalledChecked(db, token) catch |e| {
+        output.err("cannot read {s}: {s}", .{ token, cask_mod.lookupDetail(e, db) });
+        return error.Aborted;
+    }) orelse return;
+    if (row.tap() == null) return;
+    var hist = (cask_mod.lookupCaskVersion(allocator, db, token, version) catch {
+        output.err("cannot read the history of {s}: {s}", .{ token, db.errMsg() });
+        return error.Aborted;
+    }) orelse return;
+    defer hist.deinit(allocator);
+    if (cask_mod.artifactIntegrity(hist.sha256) != .transport_only) return;
+    // Root would run an installer that only TLS protects; install refuses it too.
+    if (cask_mod.artifactTypeFromTag(hist.artifact_type) == .pkg) {
+        output.err("{s} {s} is a pkg with no sha256; malt does not run it as root", .{ token, version });
+        return error.Aborted;
+    }
+    if (!allowed) {
+        output.err("{s} {s} declares sha256 :no_check; pass --allow-unpinned to roll it back unverified", .{ token, version });
+        return error.Aborted;
+    }
+    install_local.warnUnverified(token);
+}
+
+fn notInCaskHistory(token: []const u8, version: []const u8) void {
+    output.err("{s} {s} is not in the cask history", .{ token, version });
+}
+
+test "requireUnpinnedConsent refuses when the cask row cannot be read" {
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    // No schema: the read fails, and a read error must not open the gate.
+    try testing.expectError(error.Aborted, requireUnpinnedConsent(testing.allocator, &db, "box", "1.0", true));
+    try db.exec("CREATE TABLE casks (token TEXT, version TEXT, app_path TEXT, tap TEXT);");
+    try db.exec("INSERT INTO casks(token,version,tap) VALUES('box','2.0','u/r');");
+    // The history table is missing: the second read fails the same way.
+    try testing.expectError(error.Aborted, requireUnpinnedConsent(testing.allocator, &db, "box", "1.0", true));
+}
+
+/// True when the installed version's files are gone. An unreadable path is
+/// an error, not "present": that would be the same false success.
+fn currentFilesGone(io: std.Io, allocator: std.mem.Allocator, db: *sqlite.Database, token: []const u8) error{Aborted}!bool {
+    // Other commands report an unreadable row.
+    const row = (cask_mod.lookupInstalledChecked(db, token) catch return false) orelse return false;
+    var hist = cask_mod.lookupCaskVersion(allocator, db, token, row.version()) catch null;
+    defer if (hist) |*h| h.deinit(allocator);
+    // A row with no usable history (an old backfill) still records a pkg's cached installer.
+    const is_pkg = if (hist) |h| cask_mod.artifactTypeFromTag(h.artifact_type) == .pkg else if (row.appPath()) |p| std.mem.endsWith(u8, p, ".pkg") else false;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const prefix = atomic.maltPrefixOrAbort();
+    const probe = cask_mod.placedProbePath(&row, prefix, token, is_pkg, &buf) orelse return false;
+    var gone = cask_mod.pathGone(io, probe) catch |e| {
+        output.err("cannot check {s}: {s}", .{ probe, @errorName(e) });
+        return error.Aborted;
+    };
+    // A failed copy or delete can leave an empty app directory. A pkg's probe
+    // dir is empty by design.
+    if (!gone and !is_pkg) gone = cask_mod.goneOrEmptyDir(io, probe);
+    if (gone and hist == null) {
+        notInCaskHistory(token, row.version());
+        return error.Aborted;
+    }
+    return gone;
 }
 
 /// Read the currently-installed cask version for `token` so the rollback

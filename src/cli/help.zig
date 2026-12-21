@@ -477,9 +477,11 @@ const rollback_help =
     \\Revert a formula or cask to a previous version. Formulas
     \\reuse the content-addressable store (no re-download). Casks
     \\reuse the per-version cache when present and re-download from
-    \\the recorded URL otherwise; SHA256 is verified either way.
+    \\the recorded URL otherwise; a pinned SHA256 is verified.
     \\
-    \\Without --to, lands on the most recent previous entry.
+    \\Without --to, lands on the most recent previous entry. If the
+    \\cask has no other version and its files are gone, it restores
+    \\the current version.
     \\A name installed as both a formula and a cask is rolled back as the
     \\formula, with a warning, as in brew; pass --cask for the cask.
     \\
@@ -492,7 +494,11 @@ const rollback_help =
     \\  --to <version>     Roll back to the exact version if present;
     \\                     otherwise refuse and print --list. A --to
     \\                     of the currently-installed version is a
-    \\                     clean no-op (exit 0)
+    \\                     clean no-op (exit 0) while its files are
+    \\                     present; if they are gone, it restores them
+    \\  --allow-unpinned   Roll back a tap or local .rb cask that declares
+    \\                     `sha256 :no_check`; without it, rollback refuses.
+    \\                     An unpinned .pkg is still refused
     \\  --json             Emit --list output as JSON (scriptable)
     \\  --dry-run          Show what would happen
     \\
