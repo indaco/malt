@@ -3637,12 +3637,25 @@ const LatePeer = struct {
     stall: bool = false,
     /// Serves two connections: a body cut short, then the whole body.
     short_then_whole: bool = false,
+    /// Serves two connections: a short 503 page, then the whole body.
+    error_then_whole: bool = false,
 
     fn pause(self: *LatePeer, ms: u64) void {
         std.Io.sleep(self.io, std.Io.Duration.fromNanoseconds(@intCast(ms * std.time.ns_per_ms)), .awake) catch {};
     }
 
     fn serve(self: *LatePeer) void {
+        if (self.error_then_whole) {
+            const status_line = self.status_line;
+            const body = self.body;
+            self.status_line = "503 Service Unavailable";
+            self.body = "service unavailable\n";
+            const asked = self.serveOne(0, false);
+            self.status_line = status_line;
+            self.body = body;
+            if (asked) _ = self.serveOne(0, false);
+            return;
+        }
         if (!self.short_then_whole) {
             _ = self.serveOne(self.declared_extra, self.truncate);
             return;
@@ -3711,14 +3724,17 @@ const LateResult = struct {
     status: u16,
     body: []u8,
     last_progress: u64,
+    first_total: ?u64,
 };
 
 const ProgressSpy = struct {
     last: u64 = 0,
+    first_total: ?u64 = null,
 
-    fn report(ctx: *anyopaque, so_far: u64, _: ?u64) void {
+    fn report(ctx: *anyopaque, so_far: u64, total: ?u64) void {
         const self: *ProgressSpy = @ptrCast(@alignCast(ctx));
         self.last = so_far;
+        if (self.first_total == null) self.first_total = total;
     }
 };
 
@@ -3776,6 +3792,7 @@ fn lateGetWith(peer_cfg: LatePeer, cap: usize, opts: LateOpts) GetError!LateResu
         .status = resp.status,
         .body = try std.testing.allocator.dupe(u8, resp.body),
         .last_progress = spy.last,
+        .first_total = spy.first_total,
     };
 }
 
@@ -3846,6 +3863,18 @@ test "plain http late body on a non-200 status reports no progress" {
     defer std.testing.allocator.free(got.body);
     try std.testing.expectEqual(@as(u16, 503), got.status);
     try std.testing.expectEqual(@as(u64, 0), got.last_progress);
+}
+
+// A progress bar keeps the first total it gets. The 503 page before a retry
+// must not set it, or the payload shows 100% for its whole download.
+test "plain http retry after a 503 reports the payload's total first" {
+    const body = try patternBody(std.testing.allocator, 100_000);
+    defer std.testing.allocator.free(body);
+    const got = try lateGetWith(.{ .io = undefined, .listener = undefined, .body = body, .error_then_whole = true }, 1 << 20, .{ .retry = true });
+    defer std.testing.allocator.free(got.body);
+    try std.testing.expectEqual(@as(u16, 200), got.status);
+    try std.testing.expectEqualSlices(u8, body, got.body);
+    try std.testing.expectEqual(@as(?u64, body.len), got.first_total);
 }
 
 test "plain http empty body after the head ends cleanly with no bytes" {
