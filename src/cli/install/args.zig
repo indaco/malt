@@ -184,12 +184,14 @@ pub fn urlField(field: []const u8, version: []const u8, arch: []const u8) ?[]con
 }
 
 /// Single pass: substituted bytes are opaque. Keep the original on overflow.
+/// An unknown field stays verbatim: a binary source's `#{appdir}` is
+/// rewritten by a later pass.
 pub fn interpolateUrl(buf: []u8, url: []const u8, version: []const u8, arch_token: []const u8) []const u8 {
     var rest = url;
     var writer = std.Io.Writer.fixed(buf);
     while (std.mem.find(u8, rest, "#{")) |i| {
-        const end = (std.mem.findScalarPos(u8, rest, i, '}') orelse return url) + 1;
-        const value = urlField(rest[i..end], version, arch_token) orelse return url;
+        const end = (std.mem.findScalarPos(u8, rest, i, '}') orelse break) + 1;
+        const value = urlField(rest[i..end], version, arch_token) orelse rest[i..end];
         writer.writeAll(rest[0..i]) catch return url;
         writer.writeAll(value) catch return url;
         rest = rest[end..];

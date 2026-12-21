@@ -2251,6 +2251,23 @@ test "a tap binary source carries the same interpolations as the url" {
     try std.testing.expect(resolvedCaskBinary(&buf, "cask \"x\" do\nend", "1", "arm64") == null);
 }
 
+test "a tap binary source keeps #{appdir} for the synthetic JSON while expanding #{version}" {
+    // `#{appdir}/` is rewritten later by buildSyntheticCaskJson, so the
+    // expander must pass it through and still expand the fields it knows.
+    const rb =
+        \\cask "foo" do
+        \\  version "1.2.3"
+        \\  app "Foo.app"
+        \\  binary "#{appdir}/Foo.app/Contents/MacOS/foo-#{version}"
+        \\end
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "#{appdir}/Foo.app/Contents/MacOS/foo-1.2.3",
+        resolvedCaskBinary(&buf, rb, "1.2.3", "arm64").?,
+    );
+}
+
 test "buildSyntheticCaskJson keeps a binary-only tap cask and an unusable target as before" {
     var json_buf: std.ArrayList(u8) = .empty;
     defer json_buf.deinit(std.testing.allocator);
