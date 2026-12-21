@@ -19,6 +19,7 @@ const sandbox = @import("dsl/sandbox.zig");
 const child_mod = @import("child.zig");
 const signals = @import("signals.zig");
 const cask_font = @import("cask_font.zig");
+const plist_mod = @import("services/plist.zig");
 const caveats_mod = @import("caveats.zig");
 const cask_variation = @import("../net/cask_variation.zig");
 const steps_mod = @import("post_install_steps.zig");
@@ -1141,7 +1142,7 @@ fn pkgChoices(obj: std.json.ObjectMap, writer: ?*std.Io.Writer) !bool {
             value != .integer or (value.integer != 0 and value.integer != 1)) return error.ParseFailed;
         if (writer) |w| {
             try w.writeAll("<dict><key>choiceIdentifier</key><string>");
-            try @import("services/plist.zig").writeEscaped(w, id);
+            try plist_mod.writeEscaped(w, id);
             try w.writeAll("</string><key>choiceAttribute</key><string>selected</string>");
             try w.print("<key>attributeSetting</key><integer>{d}</integer></dict>", .{value.integer});
         }
