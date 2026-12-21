@@ -2,6 +2,9 @@ const std = @import("std");
 const c = @import("c_clonefile");
 const statfs_c = @import("c_mount");
 
+// The translated header exposes `clonefile` only.
+extern "c" fn clonefileat(src_fd: c_int, src: [*:0]const u8, dst_fd: c_int, dst: [*:0]const u8, flags: c_uint) c_int;
+
 pub const CloneError = error{
     AlreadyExists,
     NotSupported,
@@ -36,6 +39,26 @@ pub fn cloneTree(io: std.Io, allocator: std.mem.Allocator, src_path: []const u8,
         .OPNOTSUPP => {
             copyTreeFallback(io, allocator, src_path, dst_path) catch return error.IoError;
         },
+        .EXIST => return error.AlreadyExists,
+        .ACCES, .PERM => return error.PermissionDenied,
+        else => return error.IoError,
+    }
+}
+
+/// `cloneTree` into an open directory: `dst_name` is made in `dst_dir` itself,
+/// so a link planted over the directory's path after it was opened is not
+/// followed. `src_name` is read from `src_dir` (a path that is absolute
+/// ignores the handle).
+pub fn cloneTreeAt(io: std.Io, allocator: std.mem.Allocator, src_dir: std.Io.Dir, src_name: []const u8, dst_dir: std.Io.Dir, dst_name: []const u8) CloneError!void {
+    const src_z = std.posix.toPosixPath(src_name) catch return error.IoError;
+    const dst_z = std.posix.toPosixPath(dst_name) catch return error.IoError;
+
+    // CLONE_NOFOLLOW: a link swapped in at the source leaf is not followed.
+    if (clonefileat(src_dir.handle, &src_z, dst_dir.handle, &dst_z, 1) == 0) return;
+
+    const e: std.c.E = @fromBackingInt(@intCast(std.c._errno().*));
+    switch (e) {
+        .OPNOTSUPP => copyTreeFallbackAt(io, allocator, src_dir, src_name, dst_dir, dst_name) catch return error.IoError,
         .EXIST => return error.AlreadyExists,
         .ACCES, .PERM => return error.PermissionDenied,
         else => return error.IoError,
@@ -137,15 +160,21 @@ pub fn isApfs(path: []const u8) bool {
 }
 
 pub fn copyTreeFallback(io: std.Io, allocator: std.mem.Allocator, src_path: []const u8, dst_path: []const u8) !void {
-    var src_dir = std.Io.Dir.openDirAbsolute(io, src_path, .{ .iterate = true }) catch return error.FileNotFound;
+    return copyTreeFallbackAt(io, allocator, std.Io.Dir.cwd(), src_path, std.Io.Dir.cwd(), dst_path);
+}
+
+/// The copy for `cloneTreeAt` on a volume without clones: `dst_name` is made in
+/// `dst_dir` itself, and every entry below it goes through handles.
+pub fn copyTreeFallbackAt(io: std.Io, allocator: std.mem.Allocator, src_parent: std.Io.Dir, src_name: []const u8, dst_parent: std.Io.Dir, dst_name: []const u8) !void {
+    var src_dir = src_parent.openDir(io, src_name, .{ .iterate = true, .follow_symlinks = false }) catch return error.FileNotFound;
     defer src_dir.close(io);
 
-    std.Io.Dir.createDirAbsolute(io, dst_path, .default_dir) catch |err| switch (err) {
+    dst_parent.createDir(io, dst_name, .default_dir) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
 
-    var dst_dir = std.Io.Dir.openDirAbsolute(io, dst_path, .{}) catch return error.FileNotFound;
+    var dst_dir = dst_parent.openDir(io, dst_name, .{ .follow_symlinks = false }) catch return error.FileNotFound;
     defer dst_dir.close(io);
 
     var walker = src_dir.walk(allocator) catch return error.OutOfMemory;
@@ -186,4 +215,46 @@ pub fn copyTreeFallback(io: std.Io, allocator: std.mem.Allocator, src_path: []co
 
 fn captureFirst(slot: *?anyerror, err: anyerror) void {
     if (slot.* == null) slot.* = err;
+}
+
+test "cloneTreeAt writes into the opened directory, not through a link planted after the open" {
+    const io = std.Options.debug_io;
+    const root = "/tmp/malt_clone_at";
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, root ++ "/src/a");
+    try std.Io.Dir.cwd().createDirPath(io, root ++ "/in/dir");
+    try std.Io.Dir.cwd().createDirPath(io, root ++ "/out");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = root ++ "/src/a/f", .data = "x" });
+
+    var dst = try std.Io.Dir.cwd().openDir(io, root ++ "/in/dir", .{});
+    defer dst.close(io);
+    try std.Io.Dir.cwd().rename(root ++ "/in/dir", std.Io.Dir.cwd(), root ++ "/in/moved", io);
+    try std.Io.Dir.cwd().symLink(io, root ++ "/out", root ++ "/in/dir", .{});
+
+    try cloneTreeAt(io, std.testing.allocator, std.Io.Dir.cwd(), root ++ "/src", dst, "copy");
+
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, root ++ "/out/copy", .{}));
+    try std.Io.Dir.cwd().access(io, root ++ "/in/moved/copy/a/f", .{});
+}
+
+test "copyTreeFallbackAt writes into the opened directory, not through a link planted after the open" {
+    const io = std.Options.debug_io;
+    const root = "/tmp/malt_copy_at";
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, root ++ "/src/a");
+    try std.Io.Dir.cwd().createDirPath(io, root ++ "/in/dir");
+    try std.Io.Dir.cwd().createDirPath(io, root ++ "/out");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = root ++ "/src/a/f", .data = "x" });
+
+    var dst = try std.Io.Dir.cwd().openDir(io, root ++ "/in/dir", .{});
+    defer dst.close(io);
+    try std.Io.Dir.cwd().rename(root ++ "/in/dir", std.Io.Dir.cwd(), root ++ "/in/moved", io);
+    try std.Io.Dir.cwd().symLink(io, root ++ "/out", root ++ "/in/dir", .{});
+
+    try copyTreeFallbackAt(io, std.testing.allocator, std.Io.Dir.cwd(), root ++ "/src", dst, "copy");
+
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, root ++ "/out/copy", .{}));
+    try std.Io.Dir.cwd().access(io, root ++ "/in/moved/copy/a/f", .{});
 }

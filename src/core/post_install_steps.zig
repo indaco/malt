@@ -23,6 +23,7 @@ const glob_match = @import("../glob.zig");
 const patch = @import("patch.zig");
 const codesign = @import("../macho/codesign.zig");
 const system_tools = @import("../system_tools.zig");
+const confined_source = @import("../fs/confined_source.zig");
 const child_mod = @import("child.zig");
 
 pub const FallbackLog = fallback_log.FallbackLog;
@@ -916,14 +917,36 @@ fn hasPrefixFold(path: []const u8, tree: []const u8) bool {
 /// the step, it would read as its leaf "not found".
 fn mkParent(ctx: StepsCtx, step: []const u8, path: []const u8) bool {
     const parent = std.Io.Dir.path.dirname(path) orelse return true;
-    std.Io.Dir.cwd().createDirPath(ctx.io, parent) catch |e| return ioFail(ctx, step, parent, e);
-    return true;
+    return madeDir(ctx, step, parent);
 }
 
 fn stepMkdirP(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     const path = resolvePathSpec(ctx, obj, "path") orelse return false;
     if (!confined(ctx, path)) return false;
-    std.Io.Dir.cwd().createDirPath(ctx.io, path) catch |e| return ioFail(ctx, "mkdir_p", path, e);
+    return madeDir(ctx, "mkdir_p", path);
+}
+
+/// A target that could not be opened: refused names a violation, a missing
+/// parent reads as the step's own failure.
+fn refusedOrMissing(ctx: StepsCtx, step: []const u8, path: []const u8, e: error{ Missing, Refused }) bool {
+    if (e == error.Refused) {
+        logViolation(ctx, path);
+        return false;
+    }
+    return ioFail(ctx, step, path, error.FileNotFound);
+}
+
+/// Make `path` and its missing parents through open directories, so a link
+/// planted after the check is not followed.
+fn madeDir(ctx: StepsCtx, step: []const u8, path: []const u8) bool {
+    const dir = openDirMaking(ctx, path) catch |e| switch (e) {
+        error.PathSandboxViolation => {
+            logViolation(ctx, path);
+            return false;
+        },
+        else => return ioFail(ctx, step, path, e),
+    };
+    dir.close(ctx.io);
     return true;
 }
 
@@ -932,7 +955,12 @@ fn stepMkdirP(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
 fn stepMkdir(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     const path = resolvePathSpec(ctx, obj, "path") orelse return false;
     if (!confined(ctx, path)) return false;
-    std.Io.Dir.createDirAbsolute(ctx.io, path, .default_dir) catch |e| switch (e) {
+    const t = openTarget(ctx, path) catch |e| {
+        if (e == error.Refused) logViolation(ctx, path) else logCmdFail(ctx, ctx.allocator.print("mkdir {s}: FileNotFound", .{path}) catch "mkdir");
+        return false;
+    };
+    defer t.close(ctx.io);
+    t.dir.createDir(ctx.io, t.leaf, .default_dir) catch |e| switch (e) {
         error.PathAlreadyExists => {},
         else => {
             logCmdFail(ctx, ctx.allocator.print("mkdir {s}: {s}", .{ path, @errorName(e) }) catch "mkdir");
@@ -949,7 +977,9 @@ fn stepTouch(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     // Create (no truncate) through an O_NOFOLLOW handle: a symlinked leaf
     // must not reach outside the keg. Read only, so an existing file needs
     // only to be owned or writable and not locked, as upstream's utimes.
-    const file = openTargetNoFollow(ctx, path, .{ .write = false, .create = true }) catch |e| switch (e) {
+    const t = openTarget(ctx, path) catch |e| return refusedOrMissing(ctx, "touch", path, e);
+    defer t.close(ctx.io);
+    const file = openLeafNoFollow(t, .{ .write = false, .create = true }) catch |e| switch (e) {
         error.PathSandboxViolation => {
             logViolation(ctx, path);
             return false;
@@ -974,8 +1004,10 @@ fn stepWrite(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     if (!getFlag(obj, "overwrite") and fileExists(ctx.io, path)) return true;
     const content = expandTemplates(ctx, raw_content) catch return false;
     if (!mkParent(ctx, "write", path)) return false;
+    const t = openTarget(ctx, path) catch |e| return refusedOrMissing(ctx, "write", path, e);
+    defer t.close(ctx.io);
     // The rename below would replace a planted leaf symlink, not refuse it.
-    if (openTargetNoFollow(ctx, path, .{ .write = false })) |f| f.close(ctx.io) else |e| switch (e) {
+    if (openLeafNoFollow(t, .{ .write = false })) |f| f.close(ctx.io) else |e| switch (e) {
         error.PathSandboxViolation => {
             logViolation(ctx, path);
             return false;
@@ -986,7 +1018,7 @@ fn stepWrite(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     // Replaced whole or not at all, like upstream's `atomic_write`: a failed
     // write must not leave the user's file truncated. Like upstream's, it
     // needs a writable directory.
-    atomic.atomicReplaceFile(ctx.io, path, content) catch |e| return ioFail(ctx, "write", path, e);
+    atomic.atomicReplaceFileAt(ctx.io, t.dir, t.leaf, content) catch |e| return ioFail(ctx, "write", path, e);
     return true;
 }
 
@@ -1014,17 +1046,24 @@ fn stepCopy(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         if (!confined(ctx, dest)) return false;
     } else if (!mkParent(ctx, "copy", target)) return false;
 
+    // Everything below goes through the directory that holds `dest`, opened
+    // once, so a link planted over its path meanwhile is not followed.
+    const t = openTarget(ctx, dest) catch |e| return refusedOrMissing(ctx, "copy", dest, e);
+    defer t.close(ctx.io);
+    const src = openSourceChecked(ctx, source) catch |e| return refusedOrMissing(ctx, "copy", source, e);
+    defer src.close(ctx.io);
+
     // Staged beside the destination rather than into it: the replace is only
     // committed once the replacement exists.
-    const staging = ctx.allocator.print("{s}.malt-incoming", .{dest}) catch return false;
+    const staging = ctx.allocator.print("{s}.malt-incoming", .{t.leaf}) catch return false;
     // clonefile(2) refuses a destination that exists, and a crashed run can
     // have left one behind.
-    std.Io.Dir.cwd().deleteTree(ctx.io, staging) catch {};
+    t.dir.deleteTree(ctx.io, staging) catch {};
     // Scrap on every path out; the swap consumes it on success.
-    defer std.Io.Dir.cwd().deleteTree(ctx.io, staging) catch {};
+    defer t.dir.deleteTree(ctx.io, staging) catch {};
 
     // APFS clone: same bytes, no double disk cost, mtimes preserved.
-    clonefile.cloneTree(ctx.io, ctx.allocator, source, staging) catch {
+    clonefile.cloneTreeAt(ctx.io, ctx.allocator, src.dir, src.leaf, t.dir, staging) catch {
         logUnsupported(ctx, "copy (clone failed)");
         return false;
     };
@@ -1033,21 +1072,21 @@ fn stepCopy(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     // Skipping an existing destination would leave a stale payload behind.
     // Swapped aside rather than deleted so a failed rename is recoverable.
     // Only an existing destination is displaced; creating one is harmless.
-    if (pathExists(ctx.io, dest) and sharedDir(ctx, dest)) {
+    if (pathExists(ctx.io, t.path) and sharedDir(ctx, t.path)) {
         logUnsupported(ctx, "copy over a shared directory");
         return false;
     }
-    const aside = asidePath(ctx, dest) orelse return false;
-    std.Io.Dir.cwd().deleteTree(ctx.io, aside) catch {};
+    const aside = ctx.allocator.print("{s}.malt-replaced", .{t.leaf}) catch return false;
+    t.dir.deleteTree(ctx.io, aside) catch {};
     // The rename doubles as the existence probe: a stat would follow a
     // symlink at `dest`, leaving a dangling one in place to block the swap.
-    const displaced = if (std.Io.Dir.renameAbsolute(dest, aside, ctx.io)) |_| true else |_| false;
-    atomic.atomicRename(ctx.io, ctx.allocator, staging, dest) catch {
-        if (displaced) std.Io.Dir.renameAbsolute(aside, dest, ctx.io) catch {};
+    const displaced = if (t.dir.rename(t.leaf, t.dir, aside, ctx.io)) |_| true else |_| false;
+    atomic.atomicRenameAt(ctx.io, ctx.allocator, t.dir, staging, t.dir, t.leaf) catch {
+        if (displaced) t.dir.rename(aside, t.dir, t.leaf, ctx.io) catch {};
         logUnsupported(ctx, "copy (could not replace the destination)");
         return false;
     };
-    std.Io.Dir.cwd().deleteTree(ctx.io, aside) catch {};
+    t.dir.deleteTree(ctx.io, aside) catch {};
     return true;
 }
 
@@ -1111,7 +1150,12 @@ fn stepSymlink(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
 /// Already absent is what clearing wants, not a failure.
 fn clearForLink(ctx: StepsCtx, step: []const u8, path: []const u8) bool {
     if (!notProtected(ctx, path, checkedPath(ctx, path))) return false;
-    std.Io.Dir.cwd().deleteFile(ctx.io, path) catch |e| switch (e) {
+    const t = openTarget(ctx, path) catch |e| switch (e) {
+        error.Missing => return true,
+        error.Refused => return refusedOrMissing(ctx, step, path, e),
+    };
+    defer t.close(ctx.io);
+    t.dir.deleteFile(ctx.io, t.leaf) catch |e| switch (e) {
         error.FileNotFound => {},
         else => return ioFail(ctx, step, path, e),
     };
@@ -1123,17 +1167,19 @@ fn clearForLink(ctx: StepsCtx, step: []const u8, path: []const u8) bool {
 /// another version still fails, as upstream's does.
 fn placeLink(ctx: StepsCtx, step: []const u8, source: []const u8, link: []const u8) bool {
     if (!notProtected(ctx, link, checkedPath(ctx, link))) return false;
-    // Not `symLinkAbsolute`: that asserts absolute link content.
-    std.Io.Dir.cwd().symLink(ctx.io, source, link, .{}) catch |e| {
-        if (e == error.PathAlreadyExists and linksTo(ctx, link, source)) return true;
+    const t = openTarget(ctx, link) catch |e| return refusedOrMissing(ctx, step, link, e);
+    defer t.close(ctx.io);
+    // The link content may be relative, so it is written as given.
+    t.dir.symLink(ctx.io, source, t.leaf, .{}) catch |e| {
+        if (e == error.PathAlreadyExists and linksToAt(ctx, t, source)) return true;
         return ioFail(ctx, step, link, e);
     };
     return true;
 }
 
-fn linksTo(ctx: StepsCtx, link: []const u8, source: []const u8) bool {
+fn linksToAt(ctx: StepsCtx, t: Target, source: []const u8) bool {
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const n = std.Io.Dir.readLinkAbsolute(ctx.io, link, &buf) catch return false;
+    const n = t.dir.readLink(ctx.io, t.leaf, &buf) catch return false;
     return std.mem.eql(u8, buf[0..n], source);
 }
 
@@ -1149,7 +1195,7 @@ fn symlinkGlob(ctx: StepsCtx, obj: std.json.ObjectMap, source: []const u8, targe
     const dir_path = std.Io.Dir.path.dirname(source) orelse return false;
     const pattern = std.Io.Dir.path.basename(source);
 
-    std.Io.Dir.cwd().createDirPath(ctx.io, target) catch |e| return ioFail(ctx, "symlink", target, e);
+    if (!madeDir(ctx, "symlink", target)) return false;
     var dir = std.Io.Dir.openDirAbsolute(ctx.io, dir_path, .{ .iterate = true }) catch |e| switch (e) {
         error.FileNotFound => return true,
         else => return ioFail(ctx, "symlink", dir_path, e),
@@ -1286,7 +1332,15 @@ fn stepInreplace(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
 
     // Silent on any path out would report the phase as completed with the
     // declared edit never made.
-    const file = openSourceNoFollow(ctx, path) catch |e| switch (e) {
+    const t = openTarget(ctx, path) catch |e| switch (e) {
+        error.Missing => {
+            logUnsupported(ctx, "inreplace of a file the artefact did not ship");
+            return false;
+        },
+        error.Refused => return refusedOrMissing(ctx, "inreplace", path, e),
+    };
+    defer t.close(ctx.io);
+    const file = openLeafNoFollow(t, .{ .write = false }) catch |e| switch (e) {
         error.PathSandboxViolation => {
             logViolation(ctx, path);
             return false;
@@ -1314,7 +1368,7 @@ fn stepInreplace(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         break :blk replaceAnchoredLines(ctx, content, literal, after) orelse return false;
     } else text_replace.replaceAll(ctx.allocator, content, before, after) catch return false;
 
-    atomic.atomicReplaceFile(ctx.io, path, updated) catch |e| return ioFail(ctx, "inreplace", path, e);
+    atomic.atomicReplaceFileAt(ctx.io, t.dir, t.leaf, updated) catch |e| return ioFail(ctx, "inreplace", path, e);
     return true;
 }
 
@@ -1346,11 +1400,19 @@ fn stepRemove(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         if (!confined(ctx, path)) continue;
 
         var target_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const len = std.Io.Dir.readLinkAbsolute(ctx.io, path, &target_buf) catch |e| switch (e) {
-            error.FileNotFound, error.NotLink, error.NotDir => continue,
-            else => return ioFail(ctx, "remove", path, e),
+        const found = blk: {
+            const t = openTarget(ctx, path) catch |e| switch (e) {
+                error.Missing => continue,
+                error.Refused => return ioFail(ctx, "remove", path, error.Refused),
+            };
+            defer t.close(ctx.io);
+            const len = t.dir.readLink(ctx.io, t.leaf, &target_buf) catch |e| switch (e) {
+                error.FileNotFound, error.NotLink, error.NotDir => continue,
+                else => return ioFail(ctx, "remove", path, e),
+            };
+            break :blk std.mem.find(u8, target_buf[0..len], needle) != null;
         };
-        if (std.mem.find(u8, target_buf[0..len], needle) == null) continue;
+        if (!found) continue;
         if (!clearForLink(ctx, "remove", path)) return false;
     }
     return true;
@@ -1373,10 +1435,204 @@ fn removeTrees(ctx: StepsCtx, items: []const std.json.Value) bool {
                 logUnsupported(ctx, "recursive remove of a shared directory");
                 return false;
             }
-            std.Io.Dir.cwd().deleteTree(ctx.io, path) catch |e| return ioFail(ctx, "remove", path, e);
+            const t = openTarget(ctx, path) catch |e| switch (e) {
+                error.Missing => continue,
+                error.Refused => {
+                    logViolation(ctx, path);
+                    return false;
+                },
+            };
+            defer t.close(ctx.io);
+            if (sharedDir(ctx, t.path)) {
+                logUnsupported(ctx, "recursive remove of a shared directory");
+                return false;
+            }
+            t.dir.deleteTree(ctx.io, t.leaf) catch |e| return ioFail(ctx, "remove", path, e);
         }
     }
     return true;
+}
+
+/// A directory held open, and the one name in it a step may change. The
+/// change goes through `dir`, so a link planted after the check is not followed.
+const Target = struct {
+    dir: std.Io.Dir,
+    leaf: []const u8,
+    /// The string the checks ran on and the handle is bound to.
+    path: []const u8,
+
+    fn close(self: Target, io: std.Io) void {
+        self.dir.close(io);
+    }
+};
+
+/// Open the directory that holds `path`, no link followed in any part of it,
+/// and name the leaf. `Missing` means a part of the path is not there.
+fn openTarget(ctx: StepsCtx, path: []const u8) error{ Missing, Refused }!Target {
+    if (!std.Io.Dir.path.isAbsolute(path)) return error.Refused;
+    const resolved = checkedPath(ctx, path) orelse return error.Refused;
+    // The checks run on the string that is opened: the handle is bound to it
+    // below, so a link swapped in after an earlier check cannot lead elsewhere.
+    if (!withinRoots(ctx, resolved) or !notProtected(ctx, path, resolved)) return error.Refused;
+    const leaf = std.Io.Dir.path.basename(resolved);
+    if (leaf.len == 0 or std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, "..")) return error.Refused;
+    const parent = std.Io.Dir.path.dirname(resolved) orelse return error.Refused;
+    const dir = confined_source.openCanonicalDirNoFollow(ctx.io, parent) catch |e| return switch (e) {
+        error.FileNotFound, error.NotDir => error.Missing,
+        else => error.Refused,
+    };
+    // The handle must still be the directory that was checked.
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = dir.realPath(ctx.io, &buf) catch {
+        dir.close(ctx.io);
+        return error.Refused;
+    };
+    if (!std.mem.eql(u8, buf[0..n], parent)) {
+        dir.close(ctx.io);
+        return error.Refused;
+    }
+    return .{ .dir = dir, .leaf = leaf, .path = resolved };
+}
+
+/// Open the canonical directory `path`, making what is missing, one part at
+/// a time with no link followed. A link in `path` is an error, not a way out.
+fn makeDirsNoFollow(io: std.Io, path: []const u8) !std.Io.Dir {
+    if (!std.Io.Dir.path.isAbsolute(path)) return error.PathSandboxViolation;
+    var dir = try std.Io.Dir.openDirAbsolute(io, "/", .{ .follow_symlinks = false });
+    errdefer dir.close(io);
+    var parts = std.mem.tokenizeScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.PathSandboxViolation;
+        const next = dir.openDir(io, part, .{ .follow_symlinks = false }) catch |e| switch (e) {
+            error.FileNotFound => made: {
+                dir.createDir(io, part, .default_dir) catch |ce| switch (ce) {
+                    error.PathAlreadyExists => {},
+                    else => return ce,
+                };
+                break :made try dir.openDir(io, part, .{ .follow_symlinks = false });
+            },
+            else => return e,
+        };
+        dir.close(io);
+        dir = next;
+    }
+    return dir;
+}
+
+/// `path` with its links resolved, opened by `makeDirsNoFollow`.
+fn openDirMaking(ctx: StepsCtx, path: []const u8) !std.Io.Dir {
+    if (!std.Io.Dir.path.isAbsolute(path)) return error.PathSandboxViolation;
+    const flat = std.Io.Dir.path.resolveAllocPosix(ctx.allocator, &.{path}) catch return error.OutOfMemory;
+    const resolved = realDir(ctx, flat) orelse return error.OutOfMemory;
+    // Checked on the string that is made and opened, before anything is made.
+    // Only the bound: a change made through the handle is checked by its own step.
+    if (!withinRoots(ctx, resolved)) return error.PathSandboxViolation;
+    return makeDirsNoFollow(ctx.io, resolved);
+}
+
+/// Open the leaf of `t` in its directory, a link at the end refused.
+fn openLeafNoFollow(t: Target, intent: sandbox.OpenIntent) (sandbox.SandboxError || std.posix.OpenError)!std.Io.File {
+    const fd = std.posix.openat(t.dir.handle, t.leaf, .{
+        .ACCMODE = if (intent.write) .WRONLY else .RDONLY,
+        .CREAT = intent.create,
+        .TRUNC = intent.truncate,
+        .CLOEXEC = true,
+        .NOFOLLOW = true,
+        // A leftover process can put a FIFO here: a blocking read open would hang malt.
+        .NONBLOCK = !intent.write,
+    }, 0o666) catch |e| switch (e) {
+        error.SymLinkLoop => return error.PathSandboxViolation,
+        else => return e,
+    };
+    return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+}
+
+/// `path` is canonical, so it is compared with each root as written and as
+/// resolved: the root itself may be reached through a link (macOS `/tmp`).
+fn withinRoots(ctx: StepsCtx, path: []const u8) bool {
+    for (rootPairs(ctx).slice()) |pair| {
+        for (pair) |root| {
+            if (confined_source.pathHasPrefix(path, root)) return true;
+            const real = realDir(ctx, root) orelse continue;
+            if (confined_source.pathHasPrefix(path, real)) return true;
+        }
+    }
+    return false;
+}
+
+/// The held directory `d` (and `leaf` in it, when given) is not ground a cask
+/// may not change. The path read from the handle is the one that is judged.
+fn heldNotProtected(ctx: StepsCtx, d: std.Io.Dir, named: []const u8, leaf: ?[]const u8) bool {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = d.realPath(ctx.io, &buf) catch return false;
+    const real = if (leaf) |l|
+        std.Io.Dir.path.join(ctx.allocator, &.{ buf[0..n], l }) catch return false
+    else
+        ctx.allocator.dupe(u8, buf[0..n]) catch return false;
+    return notProtected(ctx, named, real);
+}
+
+/// Open the existing directory `path` names, links resolved first. The checks
+/// run on the resolved string and the open follows no link, so the handle is
+/// the directory that was checked.
+fn openDirChecked(ctx: StepsCtx, path: []const u8) error{ Missing, Refused }!std.Io.Dir {
+    if (!std.Io.Dir.path.isAbsolute(path)) return error.Refused;
+    const flat = std.Io.Dir.path.resolveAllocPosix(ctx.allocator, &.{path}) catch return error.Refused;
+    const resolved = realDir(ctx, flat) orelse return error.Refused;
+    if (!withinRoots(ctx, resolved) or !notProtected(ctx, path, resolved)) return error.Refused;
+    // Entries leave this directory, so shared ground is refused on the string that is opened.
+    if (sharedDir(ctx, resolved)) return error.Refused;
+    const dir = confined_source.openCanonicalDirNoFollow(ctx.io, resolved) catch |e| return switch (e) {
+        error.FileNotFound, error.NotDir => error.Missing,
+        else => error.Refused,
+    };
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = dir.realPath(ctx.io, &buf) catch {
+        dir.close(ctx.io);
+        return error.Refused;
+    };
+    if (!std.mem.eql(u8, buf[0..n], resolved)) {
+        dir.close(ctx.io);
+        return error.Refused;
+    }
+    return dir;
+}
+
+/// Open the directory that holds a source a step reads, bound to the string
+/// that was checked. A link at the leaf of a file is refused, as for a read.
+fn openSourceChecked(ctx: StepsCtx, path: []const u8) error{ Missing, Refused }!Target {
+    if (!std.Io.Dir.path.isAbsolute(path)) return error.Refused;
+    const flat = std.Io.Dir.path.resolveAllocPosix(ctx.allocator, &.{path}) catch return error.Refused;
+    const is_dir = isDir(ctx, flat);
+    const real = (if (is_dir) realDir(ctx, flat) else realTarget(ctx, flat)) orelse return error.Refused;
+    if (!withinRoots(ctx, real)) return error.Refused;
+    const leaf = std.Io.Dir.path.basename(real);
+    if (leaf.len == 0 or std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, "..")) return error.Refused;
+    const parent = std.Io.Dir.path.dirname(real) orelse return error.Refused;
+    const dir = confined_source.openCanonicalDirNoFollow(ctx.io, parent) catch |e| return switch (e) {
+        error.FileNotFound, error.NotDir => error.Missing,
+        else => error.Refused,
+    };
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = dir.realPath(ctx.io, &buf) catch {
+        dir.close(ctx.io);
+        return error.Refused;
+    };
+    if (!std.mem.eql(u8, buf[0..n], parent)) {
+        dir.close(ctx.io);
+        return error.Refused;
+    }
+    if (!is_dir) {
+        const st = dir.statFile(ctx.io, leaf, .{ .follow_symlinks = false }) catch {
+            dir.close(ctx.io);
+            return error.Missing;
+        };
+        if (st.kind == .sym_link) {
+            dir.close(ctx.io);
+            return error.Refused;
+        }
+    }
+    return .{ .dir = dir, .leaf = leaf, .path = real };
 }
 
 /// Shared ground no single package may delete or relocate: the prefix and
@@ -1474,7 +1730,7 @@ fn stepLinkChildren(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     const source = resolvePathSpec(ctx, obj, "source") orelse return false;
     const target = resolvePathSpec(ctx, obj, "target") orelse return false;
     if (!confined(ctx, target)) return false;
-    std.Io.Dir.cwd().createDirPath(ctx.io, target) catch |e| return ioFail(ctx, "link_children", target, e);
+    if (!madeDir(ctx, "link_children", target)) return false;
     // Same per-level guards as the DSL cp_r walk: neither side may resolve
     // out of the keg/prefix through a planted directory symlink.
     validateDirTarget(ctx, target) catch {
@@ -1525,7 +1781,7 @@ fn stepLinkDir(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
 fn linkDirRecursive(ctx: StepsCtx, src: []const u8, dst: []const u8) bool {
     // Each level: the tree's own names can lead from an allowed target into a protected one.
     if (!notProtected(ctx, dst, checkedPath(ctx, dst))) return false;
-    std.Io.Dir.cwd().createDirPath(ctx.io, dst) catch |e| return ioFail(ctx, "link_dir", dst, e);
+    if (!madeDir(ctx, "link_dir", dst)) return false;
     validateDirTarget(ctx, dst) catch {
         logViolation(ctx, dst);
         return false;
@@ -1578,7 +1834,8 @@ fn stepMove(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         return false;
     }
 
-    if (pathExists(ctx.io, target)) {
+    const exists = pathExists(ctx.io, target);
+    if (exists) {
         // Refused rather than skipped: the declared relocation did not happen
         // and the source is still sitting where the formula left it.
         if (!getFlag(obj, "overwrite") and !getFlag(obj, "force")) {
@@ -1590,31 +1847,38 @@ fn stepMove(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
             logUnsupported(ctx, "move over a shared directory");
             return false;
         }
-        // Swapped aside rather than deleted: if the relocation below fails,
-        // whatever the user had there is still recoverable.
-        const aside = asidePath(ctx, target) orelse return false;
-        std.Io.Dir.cwd().deleteTree(ctx.io, aside) catch {};
-        std.Io.Dir.renameAbsolute(target, aside, ctx.io) catch {
-            logCmdFail(ctx, ctx.allocator.print("could not clear {s}", .{target}) catch target);
-            return false;
-        };
-        if (atomic.atomicRename(ctx.io, ctx.allocator, source, target)) |_| {
-            std.Io.Dir.cwd().deleteTree(ctx.io, aside) catch {};
-            return true;
-        } else |_| {
-            std.Io.Dir.renameAbsolute(aside, target, ctx.io) catch {};
-            logCmdFail(ctx, ctx.allocator.print("could not relocate {s}", .{source}) catch source);
-            return false;
-        }
+    } else if (!mkParent(ctx, "move", target)) return false;
+
+    // Both ends are changed through directories opened here, so a link planted
+    // over either path meanwhile is not followed.
+    const from = openTarget(ctx, source) catch |e| return refusedOrMissing(ctx, "move", source, e);
+    defer from.close(ctx.io);
+    const to = openTarget(ctx, target) catch |e| return refusedOrMissing(ctx, "move", target, e);
+    defer to.close(ctx.io);
+    // The same checks again on what was opened, before the first change.
+    if (sharedDir(ctx, from.path)) {
+        logUnsupported(ctx, "move of a shared directory");
+        return false;
     }
-    if (!mkParent(ctx, "move", target)) return false;
-    // An aside can outlive a crash between the two renames below; drop it here
-    // too, or it lingers in the prefix with nothing to reclaim it.
-    std.Io.Dir.cwd().deleteTree(ctx.io, asidePath(ctx, target) orelse "") catch {};
-    atomic.atomicRename(ctx.io, ctx.allocator, source, target) catch {
+    if (exists and sharedDir(ctx, to.path)) {
+        logUnsupported(ctx, "move over a shared directory");
+        return false;
+    }
+    // Swapped aside rather than deleted: if the relocation below fails,
+    // whatever the user had there is still recoverable. An aside can outlive a
+    // crash; drop it here, or it lingers in the prefix with nothing to reclaim it.
+    const aside = ctx.allocator.print("{s}.malt-replaced", .{to.leaf}) catch return false;
+    to.dir.deleteTree(ctx.io, aside) catch {};
+    if (exists) to.dir.rename(to.leaf, to.dir, aside, ctx.io) catch {
+        logCmdFail(ctx, ctx.allocator.print("could not clear {s}", .{target}) catch target);
+        return false;
+    };
+    atomic.atomicRenameAt(ctx.io, ctx.allocator, from.dir, from.leaf, to.dir, to.leaf) catch {
+        if (exists) to.dir.rename(aside, to.dir, to.leaf, ctx.io) catch {};
         logCmdFail(ctx, ctx.allocator.print("could not relocate {s}", .{source}) catch source);
         return false;
     };
+    if (exists) to.dir.deleteTree(ctx.io, aside) catch {};
     return true;
 }
 
@@ -1639,14 +1903,25 @@ fn stepMoveContents(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         logUnsupported(ctx, "move_contents out of a shared directory");
         return false;
     }
-    std.Io.Dir.cwd().createDirPath(ctx.io, target) catch {};
+    // The entries move into this open directory, not into a path looked up again.
+    const to = openDirMaking(ctx, target) catch |e| switch (e) {
+        error.PathSandboxViolation => {
+            logViolation(ctx, target);
+            return false;
+        },
+        else => return ioFail(ctx, "move_contents", target, e),
+    };
+    defer to.close(ctx.io);
+    if (!heldNotProtected(ctx, to, target, null)) return false;
     validateDirTarget(ctx, target) catch {
         logViolation(ctx, target);
         return false;
     };
 
-    var dir = std.Io.Dir.openDirAbsolute(ctx.io, source, .{ .iterate = true }) catch {
-        logUnsupported(ctx, "move_contents whose source the artefact did not ship");
+    var dir = openDirChecked(ctx, through) catch |e| {
+        if (e == error.Refused) {
+            logViolation(ctx, source);
+        } else logUnsupported(ctx, "move_contents whose source the artefact did not ship");
         return false;
     };
     defer dir.close(ctx.io);
@@ -1661,7 +1936,7 @@ fn stepMoveContents(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         if (std.mem.eql(u8, child, target)) continue;
         const dest = std.Io.Dir.path.join(ctx.allocator, &.{ target, name }) catch continue;
         if (!notProtected(ctx, dest, checkedPath(ctx, dest))) return false;
-        std.Io.Dir.renameAbsolute(child, dest, ctx.io) catch {
+        dir.rename(name, to, name, ctx.io) catch {
             logCmdFail(ctx, ctx.allocator.print("could not relocate {s}", .{child}) catch child);
             return false;
         };
@@ -1777,7 +2052,16 @@ fn resolveLink(ctx: StepsCtx, path: []const u8) []const u8 {
 fn chmodConfined(ctx: StepsCtx, named: []const u8, mode: Mode) bool {
     const path = resolveLink(ctx, named);
     if (!notProtected(ctx, path, realDir(ctx, path))) return false;
-    const file = openTargetNoFollow(ctx, path, .{ .write = false }) catch |e| {
+    const t = openTarget(ctx, path) catch |e| {
+        if (e == error.Refused) {
+            logViolation(ctx, path);
+            return false;
+        }
+        ctx.flog.note(pathDetail(ctx, "post_install: skipped, could not open", path));
+        return true;
+    };
+    defer t.close(ctx.io);
+    const file = openLeafNoFollow(t, .{ .write = false }) catch |e| {
         if (e == error.PathSandboxViolation) {
             logViolation(ctx, path);
             return false;
@@ -1912,7 +2196,16 @@ fn userId(name: []const u8) ?std.posix.uid_t {
 fn chownConfined(ctx: StepsCtx, named: []const u8, uid: std.posix.uid_t, gid: std.posix.gid_t) bool {
     const path = resolveLink(ctx, named);
     if (!notProtected(ctx, path, realDir(ctx, path))) return false;
-    const file = openTargetNoFollow(ctx, path, .{ .write = false }) catch |e| {
+    const t = openTarget(ctx, path) catch |e| {
+        if (e == error.Refused) {
+            logViolation(ctx, path);
+            return false;
+        }
+        ctx.flog.note(pathDetail(ctx, "post_install: skipped, could not open", path));
+        return true;
+    };
+    defer t.close(ctx.io);
+    const file = openLeafNoFollow(t, .{ .write = false }) catch |e| {
         if (e == error.PathSandboxViolation) {
             logViolation(ctx, path);
             return false;
@@ -2107,15 +2400,25 @@ fn stepInstallGzippedExecutable(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     if (!notProtected(ctx, source, checkedPath(ctx, source))) return false;
     if (!confined(ctx, target)) return false;
 
+    const src = openSourceChecked(ctx, source) catch |e| return refusedOrMissing(ctx, "install_gzipped_executable", source, e);
+    defer src.close(ctx.io);
     const dir = std.Io.Dir.path.dirname(target) orelse return false;
-    std.Io.Dir.cwd().createDirPath(ctx.io, dir) catch {};
-    const tmp = ctx.allocator.print("{s}/.{s}.install-step", .{
-        dir,
-        std.Io.Dir.path.basename(target),
-    }) catch return false;
+    // Held open: the unpacked file and its rename go through this directory.
+    const d = openDirMaking(ctx, dir) catch |e| switch (e) {
+        error.PathSandboxViolation => {
+            logViolation(ctx, dir);
+            return false;
+        },
+        else => return ioFail(ctx, "install_gzipped_executable", dir, e),
+    };
+    defer d.close(ctx.io);
+    const leaf = std.Io.Dir.path.basename(target);
+    if (!heldNotProtected(ctx, d, target, leaf)) return false;
+    const tmp_leaf = ctx.allocator.print(".{s}.install-step", .{leaf}) catch return false;
+    const tmp = ctx.allocator.print("{s}/{s}", .{ dir, tmp_leaf }) catch return false;
 
-    gunzipConfined(ctx, source, tmp) catch {
-        std.Io.Dir.cwd().deleteFile(ctx.io, tmp) catch {};
+    gunzipConfined(ctx, src, .{ .dir = d, .leaf = tmp_leaf, .path = tmp }) catch {
+        d.deleteFile(ctx.io, tmp_leaf) catch {};
         logCmdFail(ctx, ctx.allocator.print("could not decompress {s}", .{source}) catch source);
         return false;
     };
@@ -2124,17 +2427,17 @@ fn stepInstallGzippedExecutable(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     // every re-run would take the "source not shipped" exit and report success
     // over a binary nobody can execute.
     if (!chmodConfined(ctx, tmp, .{ .absolute = 0o755 })) {
-        std.Io.Dir.cwd().deleteFile(ctx.io, tmp) catch {};
+        d.deleteFile(ctx.io, tmp_leaf) catch {};
         return false;
     }
     // No unlink first: rename replaces the destination atomically, so there is
     // never a moment where the executable is missing.
-    atomic.atomicRename(ctx.io, ctx.allocator, tmp, target) catch {
-        std.Io.Dir.cwd().deleteFile(ctx.io, tmp) catch {};
+    atomic.atomicRenameAt(ctx.io, ctx.allocator, d, tmp_leaf, d, leaf) catch {
+        d.deleteFile(ctx.io, tmp_leaf) catch {};
         logCmdFail(ctx, ctx.allocator.print("could not place {s}", .{target}) catch target);
         return false;
     };
-    std.Io.Dir.cwd().deleteFile(ctx.io, source) catch {};
+    src.dir.deleteFile(ctx.io, src.leaf) catch {};
     return true;
 }
 
@@ -2143,15 +2446,15 @@ fn stepInstallGzippedExecutable(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
 /// (bazel-real) is under a gigabyte, so this only ever catches a bomb.
 const max_unpacked_bytes: u64 = 4 << 30;
 
-fn gunzipConfined(ctx: StepsCtx, source: []const u8, dest: []const u8) !void {
-    const in = try openSourceNoFollow(ctx, source);
+fn gunzipConfined(ctx: StepsCtx, source: Target, dest: Target) !void {
+    const in = try openLeafNoFollow(source, .{ .write = false });
     defer in.close(ctx.io);
     var in_buf: [16 * 1024]u8 = undefined;
     var in_reader = in.reader(ctx.io, &in_buf);
     var window: [std.compress.flate.max_window_len]u8 = undefined;
     var decompress = std.compress.flate.Decompress.init(&in_reader.interface, .gzip, &window);
 
-    const out = try openTargetNoFollow(ctx, dest, .{
+    const out = try openLeafNoFollow(dest, .{
         .write = true,
         .create = true,
         .truncate = true,
@@ -2177,6 +2480,12 @@ fn gunzipConfined(ctx: StepsCtx, source: []const u8, dest: []const u8) !void {
 /// so dependents link against a stable name. The rewrite invalidates the
 /// signature on arm64, so it is re-signed exactly as relocation does.
 fn stepChangeDylibId(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
+    // The tools below take a path, so no open directory can guard them. Only
+    // formulae use this step; a cask is refused rather than left raceable.
+    if (ctx.subject == .cask) {
+        logUnsupported(ctx, "change_dylib_id in a cask");
+        return false;
+    }
     const source = resolvePathSpec(ctx, obj, "source") orelse return false;
     const raw_id = getString(obj, "id") orelse {
         logUnsupported(ctx, "change_dylib_id without an id");
@@ -3520,6 +3829,49 @@ fn ioFail(ctx: StepsCtx, step: []const u8, path: []const u8, e: anyerror) bool {
 }
 
 // --- tests -----------------------------------------------------------------
+
+fn linksTo(ctx: StepsCtx, link: []const u8, source: []const u8) bool {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = std.Io.Dir.readLinkAbsolute(ctx.io, link, &buf) catch return false;
+    return std.mem.eql(u8, buf[0..n], source);
+}
+
+const path_changing_calls = [_][]const u8{
+    "cwd().createDirPath", "cwd().deleteTree",    "cwd().deleteFile",   "cwd().symLink",
+    "deleteFileAbsolute",  "createDirAbsolute",   "symLinkAbsolute",    "renameAbsolute",
+    "createFileAbsolute",  "openTargetNoFollow(", "atomicReplaceFile(", "atomicRename(",
+    "cloneTree(",          "cwd().rename",
+};
+
+// `stepChangeDylibId` is a known exception: it hands a path to install_name_tool
+// and codesign, so a cask is refused and a formula keeps the path.
+/// Steps that change files only through a directory they opened, so the fence
+/// below fails when one of them goes back to a path it resolves again.
+const handle_steps = [_][]const u8{
+    "fn mkParent(",         "fn stepMkdirP(",       "fn stepMkdir(",        "fn stepTouch(",
+    "fn stepWrite(",        "fn stepSymlink(",      "fn clearForLink(",     "fn placeLink(",
+    "fn symlinkGlob(",      "fn stepRemove(",       "fn removeTrees(",      "fn stepInreplace(",
+    "fn stepLinkChildren(", "fn linkDirRecursive(", "fn chmodConfined(",    "fn chownConfined(",
+    "fn stepCopy(",         "fn stepMove(",         "fn stepMoveContents(", "fn stepInstallGzippedExecutable(",
+    "fn gunzipConfined(",
+};
+
+test "steps that change files do so through an open directory, not a path" {
+    const src = @embedFile("post_install_steps.zig");
+    const code = src[0..std.mem.find(u8, src, "// --- tests ---").?];
+    inline for (handle_steps) |sig| {
+        const start = std.mem.find(u8, code, "\n" ++ sig).?;
+        const end = std.mem.findPos(u8, code, start + 1, "\n}\n").?;
+        const body = code[start..end];
+        inline for (path_changing_calls) |call| {
+            if (std.mem.find(u8, body, call) != null) {
+                std.debug.print("{s} still uses {s}\n", .{ sig, call });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
 const OneShotFail = @import("../testing/one_shot_fail.zig").OneShotFail;
 // Inline because base resolution, templating, and the FS tier are pure
 // logic over a caller-supplied prefix; filesystem fixtures use `std.Io`
@@ -3628,6 +3980,98 @@ const TestHarness = struct {
         self.arena.deinit();
     }
 };
+
+test "a change through an opened target does not follow a link planted after the open" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const ctx = h.ctx();
+    const a = h.arena.allocator();
+    const root = h.prefix;
+    try std.Io.Dir.cwd().createDirPath(ctx.io, try a.print("{s}/in/dir", .{root}));
+    try std.Io.Dir.cwd().createDirPath(ctx.io, try a.print("{s}/out", .{root}));
+    try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = try a.print("{s}/in/dir/victim", .{root}), .data = "in" });
+    try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = try a.print("{s}/out/victim", .{root}), .data = "out" });
+
+    const t = try openTarget(ctx, try a.print("{s}/in/dir/victim", .{root}));
+    defer t.close(ctx.io);
+    // The check is done; now the directory becomes a link to a place outside.
+    try std.Io.Dir.cwd().rename(try a.print("{s}/in/dir", .{root}), std.Io.Dir.cwd(), try a.print("{s}/in/moved", .{root}), ctx.io);
+    try std.Io.Dir.cwd().symLink(ctx.io, try a.print("{s}/out", .{root}), try a.print("{s}/in/dir", .{root}), .{});
+
+    try t.dir.deleteTree(ctx.io, t.leaf);
+    try testing.expect(pathExists(ctx.io, try a.print("{s}/out/victim", .{root})));
+    try testing.expect(!pathExists(ctx.io, try a.print("{s}/in/moved/victim", .{root})));
+}
+
+test "openTarget names a leaf through a link the user made, and reports a missing parent" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const ctx = h.ctx();
+    const a = h.arena.allocator();
+    const root = h.prefix;
+    try std.Io.Dir.cwd().createDirPath(ctx.io, try a.print("{s}/real", .{root}));
+    try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = try a.print("{s}/real/f", .{root}), .data = "x" });
+    try std.Io.Dir.cwd().symLink(ctx.io, try a.print("{s}/real", .{root}), try a.print("{s}/lnk", .{root}), .{});
+
+    const t = try openTarget(ctx, try a.print("{s}/lnk/f", .{root}));
+    defer t.close(ctx.io);
+    try testing.expectEqualStrings("f", t.leaf);
+    try t.dir.deleteFile(ctx.io, t.leaf);
+    try testing.expect(!pathExists(ctx.io, try a.print("{s}/real/f", .{root})));
+
+    try testing.expectError(error.Missing, openTarget(ctx, try a.print("{s}/none/deeper/f", .{root})));
+    try testing.expectError(error.Refused, openTarget(ctx, "relative/f"));
+}
+
+test "makeDirsNoFollow makes the missing parts, and does not go through a link" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const io = h.io;
+    const a = h.arena.allocator();
+    // The helper takes a canonical path: /tmp itself is a link on macOS.
+    const root = realDir(h.ctx(), h.prefix).?;
+    try std.Io.Dir.cwd().createDirPath(io, try a.print("{s}/in", .{root}));
+    try std.Io.Dir.cwd().createDirPath(io, try a.print("{s}/out", .{root}));
+
+    var made = try makeDirsNoFollow(io, try a.print("{s}/in/a/b", .{root}));
+    made.close(io);
+    try testing.expect(dirExists(io, try a.print("{s}/in/a/b", .{root})));
+
+    // A link planted in the path must not carry the new directories outside.
+    try std.Io.Dir.cwd().symLink(io, try a.print("{s}/out", .{root}), try a.print("{s}/in/lnk", .{root}), .{});
+    if (makeDirsNoFollow(io, try a.print("{s}/in/lnk/new", .{root}))) |d| {
+        d.close(io);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    try testing.expect(!pathExists(io, try a.print("{s}/out/new", .{root})));
+}
+
+test "a leaf opened through the target goes into the opened directory, and a link at the leaf is refused" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const ctx = h.ctx();
+    const a = h.arena.allocator();
+    const root = h.prefix;
+    try std.Io.Dir.cwd().createDirPath(ctx.io, try a.print("{s}/in/dir", .{root}));
+    try std.Io.Dir.cwd().createDirPath(ctx.io, try a.print("{s}/out", .{root}));
+
+    const t = try openTarget(ctx, try a.print("{s}/in/dir/new", .{root}));
+    defer t.close(ctx.io);
+    try std.Io.Dir.cwd().rename(try a.print("{s}/in/dir", .{root}), std.Io.Dir.cwd(), try a.print("{s}/in/moved", .{root}), ctx.io);
+    try std.Io.Dir.cwd().symLink(ctx.io, try a.print("{s}/out", .{root}), try a.print("{s}/in/dir", .{root}), .{});
+
+    const f = try openLeafNoFollow(t, .{ .write = false, .create = true });
+    f.close(ctx.io);
+    try testing.expect(pathExists(ctx.io, try a.print("{s}/in/moved/new", .{root})));
+    try testing.expect(!pathExists(ctx.io, try a.print("{s}/out/new", .{root})));
+
+    // A link at the leaf is refused, not followed.
+    try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = try a.print("{s}/out/target", .{root}), .data = "x" });
+    try std.Io.Dir.cwd().symLink(ctx.io, try a.print("{s}/out/target", .{root}), try a.print("{s}/in/moved/lnk", .{root}), .{});
+    const t2 = try openTarget(ctx, try a.print("{s}/in/moved/lnk", .{root}));
+    defer t2.close(ctx.io);
+    try testing.expectError(error.PathSandboxViolation, openLeafNoFollow(t2, .{ .write = false }));
+}
 
 /// A cask subject over the same prefix: `box` staged under Caskroom, with
 /// `home` in a separate tree so escaping the prefix is observable.
@@ -10247,6 +10691,90 @@ test "change_dylib_id rewrites the install name on a real Mach-O" {
     } else {
         try testing.expect(!h.flog.hasErrors());
     }
+}
+
+test "change_dylib_id is refused for a cask and leaves the dylib as it was" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    ch.h.io = threaded.io();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+
+    const dylib = try a.print("{s}/lib/libsynth.dylib", .{ch.h.prefix});
+    try std.Io.Dir.cwd().createDirPath(c.io, std.Io.Dir.path.dirname(dylib).?);
+    try writeSynthDylib(c.io, dylib, "/placeholder/lib/libsynth.dylib");
+    const before = try fs_read.readFileAllAbsolute(c.io, a, dylib, 1 << 20);
+
+    runSteps(c, try parseSteps(&ch.h, try a.print(
+        \\[{{"type":"change_dylib_id","source":{{"path":"{s}"}},"id":"/x/libsynth.dylib"}}]
+    , .{dylib})));
+
+    try testing.expectEqualStrings(before, try fs_read.readFileAllAbsolute(c.io, a, dylib, 1 << 20));
+    try testing.expectEqual(@as(usize, 1), ch.h.flog.entries().len);
+    try testing.expectEqual(fallback_log.FallbackReason.unknown_method, ch.h.flog.entries()[0].reason);
+}
+
+test "a path whose directory now leads outside or into protected ground is refused before it is opened" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+    var outside = try Scratch.init("steps_swap_open");
+    defer outside.deinit();
+    try std.Io.Dir.cwd().createDirPath(c.io, outside.base);
+    const keychains = try a.print("{s}/Library/Keychains", .{ch.home});
+    try std.Io.Dir.cwd().createDirPath(c.io, keychains);
+
+    // As if a leftover process swapped a checked directory for a link.
+    const to_outside = try a.print("{s}/lnk_out", .{c.keg_path});
+    const to_keychains = try a.print("{s}/lnk_keys", .{c.keg_path});
+    try std.Io.Dir.symLinkAbsolute(c.io, outside.base, to_outside, .{});
+    try std.Io.Dir.symLinkAbsolute(c.io, keychains, to_keychains, .{});
+
+    try testing.expectError(error.Refused, openTarget(c, try a.print("{s}/victim", .{to_outside})));
+    try testing.expectError(error.Refused, openTarget(c, try a.print("{s}/login.keychain-db", .{to_keychains})));
+    try testing.expectError(error.PathSandboxViolation, openDirMaking(c, try a.print("{s}/made/deeper", .{to_outside})));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(c.io, try a.print("{s}/made", .{outside.base}), .{}));
+    try testing.expectError(error.Refused, openDirChecked(c, to_outside));
+    try testing.expectError(error.Refused, openDirChecked(c, to_keychains));
+
+    const secret = try a.print("{s}/secret", .{outside.base});
+    try atomic.atomicWriteFile(c.io, secret, "s");
+    try testing.expectError(error.Refused, openSourceChecked(c, try a.print("{s}/secret", .{to_outside})));
+
+    // What is inside stays reachable.
+    const inside = try a.print("{s}/kept", .{c.keg_path});
+    try atomic.atomicWriteFile(c.io, inside, "k");
+    const t = try openTarget(c, inside);
+    t.close(c.io);
+    const d = try openDirChecked(c, c.keg_path);
+    d.close(c.io);
+    const s2 = try openSourceChecked(c, inside);
+    s2.close(c.io);
+}
+
+test "a source directory that leads to shared ground is refused and nothing in it moves" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+    const library = try a.print("{s}/Library", .{ch.home});
+    const appdir = try a.print("{s}/Applications", .{ch.h.prefix});
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/keep", .{library}), "k");
+    try atomic.atomicWriteFile(c.io, try a.print("{s}/keep", .{appdir}), "k");
+
+    // As if the source were swapped, after its check, for a link to shared ground.
+    const to_library = try a.print("{s}/lnk_lib", .{c.keg_path});
+    const to_appdir = try a.print("{s}/lnk_apps", .{c.keg_path});
+    try std.Io.Dir.symLinkAbsolute(c.io, library, to_library, .{});
+    try std.Io.Dir.symLinkAbsolute(c.io, appdir, to_appdir, .{});
+    for ([_][]const u8{ library, appdir, to_library, to_appdir }) |source| {
+        try testing.expectError(error.Refused, openDirChecked(c, source));
+    }
+    try std.Io.Dir.cwd().access(c.io, try a.print("{s}/keep", .{library}), .{});
+    try std.Io.Dir.cwd().access(c.io, try a.print("{s}/keep", .{appdir}), .{});
 }
 
 test "the in-process CA bundle build refuses a cask target the prefix and home keep" {
