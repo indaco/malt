@@ -202,13 +202,13 @@ const Run = struct {
         return r.installer.install(&c);
     }
 
-    /// No `.part` or other leftover beside what the cache is meant to hold.
+    /// No partial archive or its dir left beside what the cache holds.
     fn partialLeft(r: *Run) !bool {
         const io = r.threaded.io();
         var dir = try std.Io.Dir.openDirAbsolute(io, r.fx.p("cache/Cask"), .{ .iterate = true });
         defer dir.close(io);
         var it = dir.iterate();
-        while (try it.next(io)) |e| if (std.mem.endsWith(u8, e.name, ".part")) return true;
+        while (try it.next(io)) |e| if (std.mem.find(u8, e.name, ".part") != null) return true;
         return false;
     }
 
@@ -262,6 +262,24 @@ test "a git subtree archive is written beside its cache entry and leaves no part
     try testing.expect(exists(r.threaded.io(), r.fx.p("cache/Cask/gtool-1.tar.gz")));
     try testing.expect(!try r.partialLeft());
     try testing.expect(exists(r.threaded.io(), r.fx.p("bin/tool")));
+}
+
+test "a link planted where a partial archive could go is never written through" {
+    var r: Run = undefined;
+    try r.init("planted");
+    defer r.deinit();
+    const io = r.threaded.io();
+    const victim = r.fx.p("victim");
+    const f = try test_io.createFileAbsolute(io, victim, .{ .truncate = true });
+    try f.writeStreamingAll(io, "keep");
+    f.close(io);
+    // The predictable name a fixed partial path would use.
+    try test_io.symLinkAbsolute(io, victim, r.fx.p("cache/Cask/gtool-1.tar.gz.part"), .{});
+    const app_path = try r.install();
+    defer testing.allocator.free(app_path);
+    const body = try test_io.readFileAbsoluteAlloc(io, testing.allocator, victim, 64);
+    defer testing.allocator.free(body);
+    try testing.expectEqualStrings("keep", body);
 }
 
 test "a git subtree archive one byte over the budget is refused and leaves nothing in the cache" {

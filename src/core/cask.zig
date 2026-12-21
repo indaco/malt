@@ -2457,9 +2457,16 @@ pub const CaskInstaller = struct {
         const tree = try self.allocator.print("{s}:{s}", .{ commit, spec.path });
         defer self.allocator.free(tree);
         // Beside the cache entry, so the final rename never crosses a volume.
-        const part = try self.allocator.print("{s}.part", .{dest});
+        // git opens its output by path and follows links, so the file goes in
+        // a fresh 0700 dir where nobody else can plant one.
+        var nonce: [16]u8 = undefined;
+        self.io.randomSecure(&nonce) catch return error.InstallFailed;
+        const part_dir = try self.allocator.print("{s}.part-{s}", .{ dest, std.fmt.bytesToHex(nonce, .lower) });
+        defer self.allocator.free(part_dir);
+        try std.Io.Dir.createDirAbsolute(self.io, part_dir, std.Io.File.Permissions.fromMode(0o700));
+        defer std.Io.Dir.cwd().deleteTree(self.io, part_dir) catch {};
+        const part = try self.allocator.print("{s}/payload.tar.gz", .{part_dir});
         defer self.allocator.free(part);
-        errdefer std.Io.Dir.cwd().deleteFile(self.io, part) catch {};
         const output = try self.allocator.print("--output={s}", .{part});
         defer self.allocator.free(output);
         try self.runGit(&(git ++ [_][]const u8{ "archive", "--format=tar.gz", output, tree }), &env);
