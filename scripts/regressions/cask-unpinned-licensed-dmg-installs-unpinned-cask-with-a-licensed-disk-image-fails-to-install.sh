@@ -102,14 +102,14 @@ out=$(MALT_PROGRESS=plain "$bin" upgrade --cask up </dev/null 2>&1) || fail "upg
 [[ -z $(find "$prefix/tmp" -name 'cask_*' -print 2>/dev/null) ]] || fail "scratch files stayed in the prefix"
 
 # A pinned artifact that is already cached is not downloaded. The server no
-# longer has it, so a download would fail. Plain mode must not report a done
-# download that never started.
+# longer has it, so a download would fail. Plain mode closes the row with
+# "done" and no "starting", as install and migrate do.
 mkdir -p "$MALT_CACHE/Cask"
 mv "$prefix/www/cached-3.dmg" "$MALT_CACHE/Cask/up-3.0.dmg"
 rm "$prefix/www/cached-3.dmg.gz"
 seed_json up 3.0 cached-3.dmg "$(shasum -a 256 "$MALT_CACHE/Cask/up-3.0.dmg" | cut -d' ' -f1)"
 out=$(MALT_PROGRESS=plain "$bin" upgrade --cask up </dev/null 2>&1) || fail "cached upgrade: $out"
-[[ $out != *"up: done"* ]] || fail "a cache hit reported a download: $out"
+[[ $out == *"up: done"* && $out != *"up: starting"* ]] || fail "a cache hit did not close its row: $out"
 [[ $(cat "$MALT_APPDIR/Test.app/Contents/MacOS/test") == 3.0 ]] || fail "the cached version is not in place: $out"
 hdiutil info -plist >"$prefix/info.plist"
 if grep -qF "$prefix/" "$prefix/info.plist"; then fail "an image stayed attached"; fi

@@ -1993,8 +1993,8 @@ fn upgradeCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []const 
     installer.progress = .{ .context = @ptrCast(sp.bind()), .func = &install_download_mod.progressBridge };
     const download = installer.downloadOnly(&parsed_cask);
     installer.progress = null;
-    // A cache hit never started a download.
-    if (!std.meta.isError(download) and sp.bar.current.load(.monotonic) != 0) sp.bar.finish();
+    // A failed download is not done; a cache hit still closes its row.
+    if (!std.meta.isError(download)) sp.bar.finish();
     sp.finish();
     const prefetched = download catch |dl_err| {
         // Distinct from the post-uninstall failure below: this one left the
