@@ -5,7 +5,7 @@ This file gives the install times of malt, nanobrew, zerobrew, and Homebrew. The
 <!-- BENCH:META:START -->
 - Install times on macOS 26 (Apple Silicon).
 - Benchmarked releases:
-  - malt `0.25.9`
+  - malt `0.25.10`
   - nanobrew `v0.1.216`
   - zerobrew `v0.4.2`
 <!-- BENCH:META:END -->
@@ -18,11 +18,11 @@ This file gives the install times of malt, nanobrew, zerobrew, and Homebrew. The
 
 | Package | malt | nanobrew | zerobrew | Homebrew |
 | ------- | ---- | -------- | -------- | -------- |
-| **tree** (0 deps) | 0.562±0.172s | 0.639±0.043s | 1.095±0.129s | 3.979±0.267s |
-| **wget** (7 deps) | 4.115±0.830s | 11.819±0.913s | 4.500±0.744s | 39.589±6.056s |
-| **ffmpeg** (14 deps) | 4.177±0.708s | 12.037±0.959s | 3.935±0.623s | 45.171±4.787s |
-| **openjdk** (29 deps) | 16.235±1.332s | 32.121±2.636s | 10.468±0.658s | ⚠️ n/a (>50s) |
-| **tesseract** (37 deps) | 10.778±0.659s | 30.660±2.605s | 8.695±1.468s | ⚠️ n/a (>50s) |
+| **tree** (0 deps) | 0.423±0.489s | 0.425±0.386s | 0.909±0.076s | 3.529±0.721s |
+| **wget** (7 deps) | 3.105±0.605s | 12.438±0.760s | 4.733±0.975s | 38.502±2.858s |
+| **ffmpeg** (14 deps) | 4.429±0.480s | 11.421±1.171s | 4.376±0.394s | 47.974±3.249s |
+| **openjdk** (29 deps) | 25.383±4.486s | 39.506±2.158s | 12.951±0.772s | ⚠️ n/a (>50s) |
+| **tesseract** (37 deps) | 11.945±0.694s | 31.567±1.187s | 8.397±0.450s | ⚠️ n/a (>50s) |
 
 > ⚠️ = cell omitted. That tool's cold install failed, or exceeded the
 > sanity ceiling (50 s), which reflects a regression in that tool rather
@@ -35,11 +35,11 @@ This file gives the install times of malt, nanobrew, zerobrew, and Homebrew. The
 
 | Package | malt | nanobrew | zerobrew |
 | ------- | ---- | -------- | -------- |
-| **tree** (0 deps) | 0.016s | 0.073s | 0.240s |
-| **wget** (7 deps) | 0.028s | 0.155s | 0.280s |
-| **ffmpeg** (14 deps) | 0.034s | 4.171s | 0.220s |
-| **openjdk** (29 deps) | 0.017s | 6.157s | 0.187s |
-| **tesseract** (37 deps) | 0.021s | 1.307s | 0.242s |
+| **tree** (0 deps) | 0.014s | 0.135s | 0.275s |
+| **wget** (7 deps) | 0.026s | 0.150s | 0.300s |
+| **ffmpeg** (14 deps) | 0.034s | 4.140s | 0.257s |
+| **openjdk** (29 deps) | 0.031s | 7.548s | 0.262s |
+| **tesseract** (37 deps) | 0.018s | 1.215s | 0.236s |
 <!-- BENCH:WARM:END -->
 
 <!-- BENCH:SIZE:START -->
@@ -47,12 +47,12 @@ This file gives the install times of malt, nanobrew, zerobrew, and Homebrew. The
 
 | Tool | Size |
 | ---- | ---- |
-| **malt** | 4.7 MB |
+| **malt** | 4.8 MB |
 | nanobrew | 3.6 MB |
 | zerobrew | 9.3 MB |
 <!-- BENCH:SIZE:END -->
 
-> Apple Silicon (GitHub Actions macos-26), 2026-12-15. Auto-updated weekly via the [benchmark workflow](.github/workflows/benchmark.yml).
+> Apple Silicon (GitHub Actions macos-26), 2026-12-21. Auto-updated weekly via the [benchmark workflow](.github/workflows/benchmark.yml).
 
 ## Methodology
 
