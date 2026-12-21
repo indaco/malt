@@ -2428,6 +2428,7 @@ pub const CaskInstaller = struct {
         for (git_env_passthrough) |name| {
             if (std.process.Environ.getPosix(self.environ, name)) |v| try env.put(name, v);
         }
+        // std has no git client, so the system tool is the interface here.
         const git = [_][]const u8{ system_tools.git, "-C", dir } ++ [_][]const u8{
             "-c", "protocol.allow=never",
             "-c", "protocol.https.allow=always",
