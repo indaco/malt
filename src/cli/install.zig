@@ -2090,8 +2090,8 @@ fn installCask(
 
     if (flags.download_only) {
         output.emitNdjsonEvent(.download_started, cask.token, null);
+        // A failed download is not done: no `finish` on this path.
         const cache_path = installer.downloadOnly(&cask) catch |e| {
-            if (sp) |*s| s.bar.finish();
             output.emitNdjsonEvent(.download_complete, cask.token, "failed");
             sink.err("Failed to download cask {s}: {s}", .{ cask.token, @errorName(e) });
             return InstallError.CaskNotFound;
@@ -2106,7 +2106,7 @@ fn installCask(
     sink.info("Installing cask {s} {s}...", .{ cask.token, cask.version });
 
     const installed = installer.install(&cask);
-    if (sp) |*s| s.bar.finish();
+    if (sp) |*s| if (!std.meta.isError(installed)) s.bar.finish();
     if (installer.preflight_ran) _ = flight.route(cask.token, .preflight, sink);
     const app_path = installed catch |e| {
         // A bare "failed to install" gives the user nothing to act on.

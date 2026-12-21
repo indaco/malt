@@ -1216,13 +1216,13 @@ pub fn materializeRubyFormula(
         // A pinned digest, not the transport, catches a substituted archive;
         // only an opted-out recipe leans on TLS.
         const integrity: client_mod.Integrity = if (resolved.checksum_opted_out) .transport_only else .digest_pinned;
+        // A failed download is not done: `finish` only on a 200.
         var download_resp = http.getWithHeaders(resolved.url, &.{}, bar_cb, integrity) catch {
-            if (sp) |*s| s.bar.finish();
             sink.err("Failed to download {s}", .{resolved.name});
             return InstallError.DownloadFailed;
         };
         defer download_resp.deinit();
-        if (sp) |*s| s.bar.finish();
+        if (sp) |*s| if (download_resp.status == 200) s.bar.finish();
 
         if (download_resp.status != 200) {
             sink.err("Download failed with status {d}", .{download_resp.status});
@@ -1711,7 +1711,6 @@ fn materializeTapCask(
         // version, so a bin entry this cask cannot take over is refused now,
         // while that version is still whole, as the core-API path does.
         installer.checkLinkConflicts(&cask) catch |e| {
-            if (sp) |*s| s.bar.finish();
             sink.err("Failed to prepare cask {s}: {s}", .{ cask.token, @errorName(e) });
             // Not through the sink: an upgrade runs this pass quiet, and the reason must show.
             if (e == error.AppThroughLink) post_install_mod.reportLinkedApp(&installer, true);
@@ -1723,8 +1722,8 @@ fn materializeTapCask(
             };
         };
         output.emitNdjsonEvent(.download_started, cask.token, null);
+        // A failed download is not done: no `finish` on this path.
         const cache_path = installer.downloadOnly(&cask) catch |e| {
-            if (sp) |*s| s.bar.finish();
             output.emitNdjsonEvent(.download_complete, cask.token, "failed");
             sink.err("Failed to download cask {s}: {s}", .{ cask.token, @errorName(e) });
             return switch (e) {
@@ -1749,7 +1748,7 @@ fn materializeTapCask(
     if (prefetch_slot) |slot| installer.prefetched_artifact = slot.*;
 
     const placed = installer.install(&cask);
-    if (sp) |*s| s.bar.finish();
+    if (sp) |*s| if (!std.meta.isError(placed)) s.bar.finish();
     if (installer.preflight_ran) _ = flight.route(cask.token, .preflight, sink);
     const app_path = placed catch |e| {
         install_mod.reportCaskInstallFailure(allocator, &cask, e, sink);
