@@ -1579,6 +1579,9 @@ pub const CaskInstaller = struct {
     /// rollback keeps its current version, so it stops at a Ctrl-C.
     put_back: bool = false,
     links_incomplete: bool = false,
+    /// A pkg put back from history with no `.pkg-spec`: installer used its
+    /// defaults and no command was linked. The caller warns.
+    pkg_spec_missing: bool = false,
     /// Runs `sudo installer`; a test swaps it so no package reaches the host.
     pkg_run: *const fn (std.Io, []const []const u8) child_mod.ChildError!void = child_mod.runOrFailInherit,
     /// Runs `git` for a subtree fetch; a test swaps it so nothing dials out.
@@ -2267,6 +2270,7 @@ pub const CaskInstaller = struct {
         const spec = if (at == .pkg) self.readPkgSpec(token, row.version) catch
             return CaskError.InstallFailed else null;
         defer if (spec) |bytes| self.allocator.free(bytes);
+        self.pkg_spec_missing = at == .pkg and spec == null;
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, spec orelse "{}", .{}) catch
             return CaskError.ParseFailed;
         defer parsed.deinit();

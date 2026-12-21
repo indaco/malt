@@ -550,6 +550,7 @@ fn dispatchCask(
     reconcileOutdatedSnapshot(ctx.io, allocator, db, .casks, token, target_pkg_version);
     output.info("{s} {s} {s}", .{ token, if (restore_current) "restored to" else "rolled back to", target_pkg_version });
     install_mod.warnSkippedLicense(&installer, token, install_sink_mod.terminal);
+    install_mod.warnMissingPkgSpec(&installer, token, target_pkg_version, install_sink_mod.terminal);
 }
 
 /// True while the row still names `version` and its files are still gone.

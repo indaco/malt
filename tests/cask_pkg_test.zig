@@ -207,6 +207,45 @@ test "a pkg whose choices installer cannot apply is refused before its download,
     try testing.expect(!exists(io, fx.p("Caskroom/sdk")));
 }
 
+test "a pkg put back with no recorded spec says installer used its defaults, and one with a spec does not" {
+    var fx = try Fixture.init("no_spec");
+    defer fx.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    FakeInstaller.reset();
+    defer FakeInstaller.reset();
+
+    var installer = cask.CaskInstaller.init(io, fx.environ, testing.allocator, &db, fx.base, fx.p("cache"));
+    const app_path = try installSdk(&fx, io, &installer,
+        \\{"pkg":["sdk.pkg",{"choices":[{"choiceIdentifier":"gui","choiceAttribute":"selected","attributeSetting":0}]}]}
+    );
+    var row = try cask.parseCaskWithMajor(testing.allocator,
+        \\{"token":"sdk","name":["SDK"],"version":"1","url":"https://example.invalid/sdk.pkg","sha256":"no_check"}
+    , null);
+    defer row.deinit();
+    try cask.recordInstall(&db, &row, app_path, null);
+    testing.allocator.free(app_path);
+
+    // The spec is there: the put-back replays the recorded choices.
+    try db.exec("UPDATE casks SET version = '2' WHERE token = 'sdk';");
+    FakeInstaller.reset();
+    try installer.reinstallFromHistory("sdk", "1");
+    try testing.expectEqual(@as(usize, 8), FakeInstaller.argv_len);
+    try testing.expect(!installer.pkg_spec_missing);
+
+    // History from before pkg specs, or a spec write that failed.
+    try test_io.cwd().deleteFile(io, fx.p("cache/Cask/sdk-1.pkg-spec"));
+    try db.exec("UPDATE casks SET version = '2' WHERE token = 'sdk';");
+    FakeInstaller.reset();
+    try installer.reinstallFromHistory("sdk", "1");
+    try testing.expectEqual(@as(usize, 6), FakeInstaller.argv_len);
+    try testing.expect(installer.pkg_spec_missing);
+}
+
 test "a pkg put back after a failed upgrade links what its own version recorded, not the new version's binaries" {
     var fx = try Fixture.init("put_back");
     defer fx.deinit();
