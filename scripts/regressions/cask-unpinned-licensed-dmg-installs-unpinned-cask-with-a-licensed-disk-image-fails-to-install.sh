@@ -71,6 +71,7 @@ PY
 
 make_image plain-1.dmg 1.0
 make_image licensed-2.dmg 2.0 --license
+make_image cached-3.dmg 3.0
 python3 "$prefix/server.py" "$prefix/port" "$prefix/www" &
 srv=$!
 for _ in $(seq 50); do
@@ -79,10 +80,10 @@ for _ in $(seq 50); do
 done
 port=$(cat "$prefix/port")
 
-# seed_json <token> <version> <image>
+# seed_json <token> <version> <image> [sha256]
 seed_json() {
   cat >"$MALT_CACHE/api/cask_$1.json" <<JSON
-{"token":"$1","version":"$2","url":"http://127.0.0.1:$port/$3","sha256":"no_check","artifacts":[{"app":["Test.app"]}]}
+{"token":"$1","version":"$2","url":"http://127.0.0.1:$port/$3","sha256":"${4:-no_check}","artifacts":[{"app":["Test.app"]}]}
 JSON
 }
 
@@ -95,9 +96,21 @@ out=$("$bin" install --cask fresh </dev/null 2>&1) || fail "install: $out"
 seed_json up 1.0 plain-1.dmg
 "$bin" install --cask up </dev/null >/dev/null 2>&1 || fail "install of the unlicensed version failed"
 seed_json up 2.0 licensed-2.dmg
-out=$("$bin" upgrade --cask up </dev/null 2>&1) || fail "upgrade: $out"
+out=$(MALT_PROGRESS=plain "$bin" upgrade --cask up </dev/null 2>&1) || fail "upgrade: $out"
+[[ $out == *"up: starting"*"up: done"* ]] || fail "missing cask download progress: $out"
 [[ $(cat "$MALT_APPDIR/Test.app/Contents/MacOS/test") == 2.0 ]] || fail "the old version is still in place: $out"
 [[ -z $(find "$prefix/tmp" -name 'cask_*' -print 2>/dev/null) ]] || fail "scratch files stayed in the prefix"
+
+# A pinned artifact that is already cached is not downloaded. The server no
+# longer has it, so a download would fail. Plain mode closes the row with
+# "done" and no "starting", as install and migrate do.
+mkdir -p "$MALT_CACHE/Cask"
+mv "$prefix/www/cached-3.dmg" "$MALT_CACHE/Cask/up-3.0.dmg"
+rm "$prefix/www/cached-3.dmg.gz"
+seed_json up 3.0 cached-3.dmg "$(shasum -a 256 "$MALT_CACHE/Cask/up-3.0.dmg" | cut -d' ' -f1)"
+out=$(MALT_PROGRESS=plain "$bin" upgrade --cask up </dev/null 2>&1) || fail "cached upgrade: $out"
+[[ $out == *"up: done"* && $out != *"up: starting"* ]] || fail "a cache hit did not close its row: $out"
+[[ $(cat "$MALT_APPDIR/Test.app/Contents/MacOS/test") == 3.0 ]] || fail "the cached version is not in place: $out"
 hdiutil info -plist >"$prefix/info.plist"
 if grep -qF "$prefix/" "$prefix/info.plist"; then fail "an image stayed attached"; fi
 echo "PASS: an unpinned licensed DMG installs and upgrades unattended"
