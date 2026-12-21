@@ -93,6 +93,11 @@ out=$("$bin" install --cask fresh </dev/null 2>&1) || fail "install: $out"
   fail "the install did not name the agreement it skipped: $out"
 "$bin" uninstall --cask fresh </dev/null >/dev/null 2>&1 || fail "uninstall failed"
 
+# A download that fails is not done, in any progress mode.
+seed_json gone 1.0 missing.dmg
+out=$(MALT_PROGRESS=plain "$bin" install --cask gone </dev/null 2>&1) && fail "install of a missing artifact passed: $out"
+[[ $out != *"gone: done"* ]] || fail "a failed download reported done: $out"
+
 seed_json up 1.0 plain-1.dmg
 "$bin" install --cask up </dev/null >/dev/null 2>&1 || fail "install of the unlicensed version failed"
 seed_json up 2.0 licensed-2.dmg
