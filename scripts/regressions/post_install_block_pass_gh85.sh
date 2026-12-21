@@ -121,7 +121,7 @@ if [[ -x /usr/bin/ruby ]] && [[ -n "$TAP" ]]; then
     fail "expected ${arch}-apple-*.cfg under $PREFIX/etc/clang after --use-system-ruby run"
   pass "clang config files written (${#cfg_files[@]} file(s) under etc/clang)"
 else
-  printf '  - skipping --use-system-ruby=llvm@21 check: tap or /usr/bin/ruby absent\n'
+  printf 'SKIP: --use-system-ruby=llvm@21 check, no homebrew-core tap or no /usr/bin/ruby\n'
 fi
 
 printf '\n✔ gh85 post_install block-pass regression passed\n'

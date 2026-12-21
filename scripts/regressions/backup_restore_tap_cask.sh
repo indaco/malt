@@ -3,9 +3,9 @@
 # cask rows so `mt restore` reinstalls from the right tap.
 #
 # Pre-fix, `backup.zig` SELECTed `token, version` only. A tap cask
-# (e.g. `yuzeguitarist/deck/deckclip`) wrote out as `cask deckclip` —
-# losing the `yuzeguitarist/deck` ownership. On restore that bare
-# token went through `mt install --cask deckclip`, hit the core
+# (e.g. `malt/fixture/maltfixtureapp`) wrote out as `cask maltfixtureapp` —
+# losing the `malt/fixture` ownership. On restore that bare
+# token went through `mt install --cask maltfixtureapp`, hit the core
 # Homebrew API, 404'd, and the package failed to re-install.
 #
 # The fix joins `casks.tap` into the SELECT and writes the qualified
@@ -23,7 +23,7 @@
 #
 # Usage: scripts/regressions/backup_restore_tap_cask.sh
 # Requirements: built `malt` at $MALT_BIN or zig-out/bin/malt, sqlite3
-# on PATH, network access. macOS only.
+# and python3 on PATH. macOS only.
 
 set -euo pipefail
 
@@ -46,25 +46,27 @@ export MALT_PREFIX="$PREFIX"
 export NO_COLOR=1
 export MALT_NO_EMOJI=1
 mkdir -p "$PREFIX"
-trap 'rm -rf "$PREFIX"' EXIT
+# shellcheck source=/dev/null
+. "$ROOT/scripts/lib/tap_cask_fixture.sh"
+fixture_up
 
 pass() { printf '  \xe2\x9c\x93 %s\n' "$*"; }
-skip() { printf '  - %s\n' "$*"; }
+skip() { printf 'SKIP: %s\n' "$*"; }
 fail() {
   printf '  \xe2\x9c\x97 %s\n' "$*" >&2
   exit 1
 }
 
-SLUG="yuzeguitarist/deck/deckclip"
+SLUG="$FIXTURE_SLUG"
 TOKEN="${SLUG##*/}"
-EXPECTED_TAP="yuzeguitarist/deck"
+EXPECTED_TAP="$FIXTURE_TAP"
 SNAP="$PREFIX/snap.txt"
 
 # ── Install ────────────────────────────────────────────────────────
 INSTALL_LOG="$PREFIX/install_${TOKEN}.log"
 printf '\xe2\x96\xb8 mt install %s (logs \xe2\x86\x92 %s)\n' "$SLUG" "$INSTALL_LOG"
 if ! "$BIN" install "$SLUG" >"$INSTALL_LOG" 2>&1; then
-  if grep -qE "rate limit|Network failure|Tap formula/cask not found|Failed to (install|download)|Sha256Mismatch|DownloadFailed" "$INSTALL_LOG"; then
+  if grep -qE "rate limit|Network failure|Cannot fetch tap" "$INSTALL_LOG"; then
     skip "${SLUG}: install hit a classified upstream condition; cannot exercise round-trip"
     exit 0
   fi
@@ -103,10 +105,11 @@ pass "backup did not duplicate as bare-token form"
 pass "${TOKEN}: uninstalled cleanly"
 
 RESTORE_LOG="$PREFIX/restore.log"
+fixture_seed_cache
 printf '\xe2\x96\xb8 mt restore %s (logs \xe2\x86\x92 %s)\n' "$SNAP" "$RESTORE_LOG"
 "$BIN" restore "$SNAP" >"$RESTORE_LOG" 2>&1 || true
 
-if grep -qE "rate limit|Network failure|Could not resolve" "$RESTORE_LOG"; then
+if grep -qE "rate limit|Network failure|Cannot fetch tap|Could not resolve" "$RESTORE_LOG"; then
   skip "restore hit a classified network condition; cannot assert round-trip"
   exit 0
 fi

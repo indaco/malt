@@ -7,15 +7,12 @@
 # cask. The fix dispatches DMG/PKG/cask-zip URLs to `core/cask.zig`,
 # reusing every install primitive the brew-API cask flow already has.
 #
-# This script walks real third-party tap casks, tolerates individual
-# upstream outages (network / release churn), and fails hard on the
-# original rejection symptom or a missing `.app` bundle in the chosen
-# Applications dir.
+# This script installs the fixture DMG cask from a local tap, so it fails
+# hard on the original rejection symptom or a missing `.app` bundle.
 #
 # Usage: scripts/regressions/tap_cask_dmg_gh136.sh
 # Requirements: built `malt` binary at $MALT_BIN or zig-out/bin/malt,
-# network access to GitHub raw + the upstream release hosts. macOS only
-# (the cask installer relies on hdiutil / ditto).
+# python3, sqlite3. The format-gate check needs network. macOS only.
 
 set -euo pipefail
 
@@ -34,83 +31,65 @@ export MALT_PREFIX="$PREFIX"
 export NO_COLOR=1
 export MALT_NO_EMOJI=1
 mkdir -p "$PREFIX"
-trap 'rm -rf "$PREFIX"' EXIT
+# shellcheck source=/dev/null
+. "$ROOT/scripts/lib/tap_cask_fixture.sh"
+fixture_up
 
 pass() { printf '  ✓ %s\n' "$*"; }
-skip() { printf '  - %s\n' "$*"; }
+skip() { printf 'SKIP: %s\n' "$*"; }
 fail() {
   printf '  ✗ %s\n' "$*" >&2
   exit 1
 }
 
-# ── Candidate tap casks shipping a `.dmg` ───────────────────────────────
-#
-# `<tap>:<token>:<bundle>` triples. The `.app` bundle name is the
-# observable we assert on — it must land under `$PREFIX/Applications/`
-# after install. Extend this list with any other tap cask that ships a
-# DMG and stays online; the regression only needs ONE candidate to
-# install for the gate to be considered fixed.
-declare -a CASKS=(
-  "yuzeguitarist/deck/deckclip:Deck.app"
-)
+full="$FIXTURE_SLUG"
+bundle="$FIXTURE_BUNDLE"
+token="$FIXTURE_TOKEN"
+LOG="$PREFIX/install_${token}.log"
+printf '▸ malt install %s (logs → %s)\n' "$full" "$LOG"
 
-installed_any=0
-for spec in "${CASKS[@]}"; do
-  full="${spec%:*}"
-  bundle="${spec##*:}"
-  token="${full##*/}"
-  LOG="$PREFIX/install_${token}.log"
-  printf '▸ malt install %s (logs → %s)\n' "$full" "$LOG"
+"$BIN" install "$full" >"$LOG" 2>&1 || true
 
-  "$BIN" install "$full" >"$LOG" 2>&1 || true
+# The blanket rejection is the regression we are guarding — even if
+# another part of the install fails, this line must never surface.
+if grep -q "Unsupported archive format for ${token}" "$LOG"; then
+  tail -20 "$LOG" >&2
+  fail "${full}: regression — DMG cask still rejected at the format gate"
+fi
 
-  # The blanket rejection is the regression we are guarding — even if
-  # another part of the install fails, this line must never surface.
-  if grep -q "Unsupported archive format for ${token}" "$LOG"; then
-    tail -20 "$LOG" >&2
-    fail "${full}: regression — DMG cask still rejected at the format gate"
-  fi
+if grep -qE "rate limit|Network failure|Cannot fetch tap" "$LOG"; then
+  skip "${full}: install hit a network condition; cannot exercise the DMG path"
+  exit 0
+fi
 
-  # Tolerate unrelated transient failures (upstream 404, sha256 drift,
-  # TLS hiccups) so one flaky tap does not mask the fix on the rest.
-  if grep -qE "Failed to (install|download)|Sha256Mismatch|DownloadFailed|Tap formula/cask not found" "$LOG"; then
-    skip "${full}: install reported a non-regression failure; continuing"
-    continue
-  fi
+app_path="$PREFIX/Applications/$bundle"
+if [[ ! -d "$app_path" ]]; then
+  tail -20 "$LOG" >&2
+  fail "${full}: expected ${app_path} after install"
+fi
 
-  app_path="$PREFIX/Applications/$bundle"
-  if [[ ! -d "$app_path" ]]; then
-    tail -20 "$LOG" >&2
-    fail "${full}: expected ${app_path} after install"
-  fi
+caskroom="$PREFIX/Caskroom/${token}"
+[[ -d "$caskroom" ]] || fail "${full}: missing Caskroom record at ${caskroom}"
 
-  caskroom="$PREFIX/Caskroom/${token}"
-  [[ -d "$caskroom" ]] || fail "${full}: missing Caskroom record at ${caskroom}"
+# `mt list` must surface the new cask: the fix synthesises a Homebrew-API
+# JSON and feeds it to `cask_mod.recordInstall`, so a missing row here
+# means the routing landed but the DB write never happened.
+"$BIN" list >"$PREFIX/list_${token}.txt" 2>&1
+grep -q "${token}" "$PREFIX/list_${token}.txt" ||
+  fail "${full}: ${token} missing from \`mt list\` after install"
 
-  # `mt list` must surface the new cask: the fix synthesises a Homebrew-API
-  # JSON and feeds it to `cask_mod.recordInstall`, so a missing row here
-  # means the routing landed but the DB write never happened.
-  "$BIN" list >"$PREFIX/list_${token}.txt" 2>&1
-  grep -q "${token}" "$PREFIX/list_${token}.txt" ||
-    fail "${full}: ${token} missing from \`mt list\` after install"
+pass "${full}: DMG cask installed → ${app_path}"
 
-  pass "${full}: DMG cask installed → ${app_path}"
-
-  # Round-trip uninstall must remove the bundle and the DB row.
-  "$BIN" uninstall "$token" >>"$LOG" 2>&1 ||
-    fail "${full}: uninstall reported failure"
-  [[ ! -d "$app_path" ]] ||
-    fail "${full}: uninstall left ${app_path} behind"
-  "$BIN" list -q >"$PREFIX/list_${token}_after.txt" 2>&1
-  if grep -Fqx "$token" "$PREFIX/list_${token}_after.txt"; then
-    fail "${full}: ${token} still in \`mt list\` after uninstall"
-  fi
-  pass "${full}: uninstall removed the bundle and DB row"
-
-  installed_any=1
-done
-
-((installed_any == 1)) || fail "no DMG cask installed — check network and candidate list"
+# Round-trip uninstall must remove the bundle and the DB row.
+"$BIN" uninstall "$token" >>"$LOG" 2>&1 ||
+  fail "${full}: uninstall reported failure"
+[[ ! -d "$app_path" ]] ||
+  fail "${full}: uninstall left ${app_path} behind"
+"$BIN" list -q >"$PREFIX/list_${token}_after.txt" 2>&1
+if grep -Fqx "$token" "$PREFIX/list_${token}_after.txt"; then
+  fail "${full}: ${token} still in \`mt list\` after uninstall"
+fi
+pass "${full}: uninstall removed the bundle and DB row"
 
 # ── Format-gate sanity: a fake .pkg URL must NOT bounce at the gate. ──
 #

@@ -14,8 +14,8 @@
 # feature exists to avoid.
 #
 # Usage: scripts/regressions/upgrade-tap-cask-backward-move-warns.sh
-# Requirements: built malt at $MALT_BIN or zig-out/bin/malt; sqlite3 on PATH;
-# network access to GitHub raw + the upstream release host. macOS only.
+# Requirements: built malt at $MALT_BIN or zig-out/bin/malt; sqlite3 and python3
+# on PATH. macOS only.
 
 set -euo pipefail
 
@@ -37,22 +37,22 @@ export NO_COLOR=1
 export MALT_NO_EMOJI=1
 unset MALT_OFFLINE MALT_OUTDATED_MAX_AGE CI
 mkdir -p "$PREFIX"
-trap 'rm -rf "$PREFIX"' EXIT
+# shellcheck source=/dev/null
+. "$ROOT/scripts/lib/tap_cask_fixture.sh"
+fixture_up
 
 pass() { printf '  \xe2\x9c\x93 %s\n' "$*"; }
-skip() { printf '  \xe2\x8a\x98 SKIP: %s\n' "$*"; }
+skip() { printf 'SKIP: %s\n' "$*"; }
 fail() {
   printf '  \xe2\x9c\x97 %s\n' "$*" >&2
   exit 1
 }
 
-is_network_blip() { grep -qiE "rate limit|Network failure|Could not resolve|timed out|Failed to (install|download)|Sha256Mismatch|DownloadFailed|Tap formula/cask not found" "$1"; }
+is_network_blip() { grep -qiE "rate limit|Network failure|Cannot fetch tap|Could not resolve|timed out" "$1"; }
 
-# A stable third-party tap cask malt is known to install (shared with
-# upgrade_tap_cask_force.sh).
-SLUG="yuzeguitarist/deck/deckclip"
+SLUG="$FIXTURE_SLUG"
 TOKEN="${SLUG##*/}"
-BUNDLE="Deck.app"
+BUNDLE="$FIXTURE_BUNDLE"
 APP_PATH="$PREFIX/Applications/$BUNDLE"
 DB="$PREFIX/db/malt.db"
 

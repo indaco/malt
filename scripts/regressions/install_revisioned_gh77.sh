@@ -44,14 +44,17 @@ get_ver() {
     python3 -c "import sys,json; d=json.load(sys.stdin); print(d['versions']['stable'])"
 }
 
-TARGET="${TARGET:-pcre2}" # overrideable if the caller knows a better candidate
-REV=$(get_rev "$TARGET")
-VER=$(get_ver "$TARGET")
+# A version bump resets the revision, so take the first candidate that has one.
+for TARGET in ${TARGET:-pcre2 libssh2 libevent}; do
+  REV=$(get_rev "$TARGET")
+  [[ "$REV" != "0" ]] && break
+done
 
 if [[ "$REV" == "0" ]]; then
-  printf '▸ skipping: %s currently has revision 0 — rerun once a revision bump lands\n' "$TARGET"
+  printf 'SKIP: no candidate formula has a revision now\n'
   exit 0
 fi
+VER=$(get_ver "$TARGET")
 
 PKGVER="${VER}_${REV}"
 printf '▸ target: %s  (version=%s  revision=%s  ⇒ Cellar dir = %s)\n' "$TARGET" "$VER" "$REV" "$PKGVER"
