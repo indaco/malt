@@ -2009,6 +2009,10 @@ fn installCask(
         sink.err("{s} requires macOS {s} {s}", .{ cask.token, req.op, req.version() });
         return InstallError.CaskNotFound;
     }
+    if (!cask.pkg_choices_valid) {
+        sink.err("{s} declares installer choices malt cannot apply", .{cask.token});
+        return InstallError.CaskNotFound;
+    }
 
     var artifact_type = cask.artifactType();
 

@@ -2037,6 +2037,78 @@ test "install refuses a cask whose depends_on is unmet" {
     try testing.expectError(error.FileNotFound, test_io.accessAbsolute(testIo(), fx.p("cache/Cask"), .{}));
 }
 
+/// `2` is no setting installer knows, so it would fall back to defaults.
+const bad_choices_cask =
+    \\{"token":"sdk","version":"2.0","url":"https://example.invalid/sdk.pkg","sha256":"no_check",
+    \\ "artifacts":[{"pkg":["sdk.pkg",{"choices":[{"choiceIdentifier":"gui","choiceAttribute":"selected","attributeSetting":2}]}]}]}
+;
+
+test "install refuses a pkg cask whose choices installer cannot apply, before any download" {
+    var fx = try Fixture.init("install_refuses_bad_choices");
+    defer fx.deinit();
+    _ = test_io.c.setenv("MALT_PREFIX", fx.base.ptr, 1);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    try seedCaskCache(&fx, "sdk", bad_choices_cask);
+    {
+        try test_io.cwd().createDirPath(testIo(), fx.p("db"));
+        var db = try sqlite.Database.open(fx.p("db/malt.db"));
+        defer db.close();
+        try schema.initSchema(&db);
+    }
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    const prior_quiet = malt.output.isQuiet();
+    malt.output.setQuiet(false);
+    malt.output.beginStderrCapture(testing.allocator, &captured);
+    defer {
+        malt.output.endStderrCapture();
+        malt.output.setQuiet(prior_quiet);
+    }
+
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const ctx: malt.app_ctx.AppCtx = .{ .io = threaded.io(), .environ = .empty, .offline = true };
+    try testing.expectError(error.PartialFailure, malt.install.execute(&ctx, testing.allocator, &.{ "--cask", "--dry-run", "sdk" }));
+
+    try testing.expect(std.mem.find(u8, captured.items, "sdk declares installer choices malt cannot apply") != null);
+    try testing.expect(std.mem.find(u8, captured.items, "Dry run") == null);
+    try testing.expectError(error.FileNotFound, test_io.accessAbsolute(testIo(), fx.p("cache/Cask"), .{}));
+}
+
+test "upgrade refuses a pkg cask whose new choices installer cannot apply" {
+    var fx = try Fixture.init("upgrade_refuses_bad_choices");
+    defer fx.deinit();
+    _ = test_io.c.setenv("MALT_PREFIX", fx.base.ptr, 1);
+    defer _ = test_io.c.unsetenv("MALT_PREFIX");
+    try seedCaskCache(&fx, "sdk", bad_choices_cask);
+    {
+        try test_io.cwd().createDirPath(testIo(), fx.p("db"));
+        var db = try sqlite.Database.open(fx.p("db/malt.db"));
+        defer db.close();
+        try schema.initSchema(&db);
+        try insertInstalledCask(&db, "sdk", "1.0");
+    }
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    const prior_quiet = malt.output.isQuiet();
+    malt.output.setQuiet(false);
+    malt.output.beginStderrCapture(testing.allocator, &captured);
+    defer {
+        malt.output.endStderrCapture();
+        malt.output.setQuiet(prior_quiet);
+    }
+
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const ctx: malt.app_ctx.AppCtx = .{ .io = threaded.io(), .environ = .empty, .offline = true };
+    malt.upgrade.execute(&ctx, testing.allocator, &.{ "--cask", "--dry-run", "sdk" }) catch {};
+
+    try testing.expect(std.mem.find(u8, captured.items, "sdk declares installer choices malt cannot apply") != null);
+    try testing.expect(std.mem.find(u8, captured.items, "would upgrade cask sdk") == null);
+}
+
 test "upgrade skips an incompatible cask and upgrades the rest" {
     var fx = try Fixture.init("upgrade_skips_unmet");
     defer fx.deinit();

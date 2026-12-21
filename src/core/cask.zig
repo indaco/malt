@@ -95,6 +95,9 @@ pub const Cask = struct {
     nested_container: ?[]const u8 = null,
     /// False when `depends_on.macos` rules out the running macOS.
     os_supported: bool = true,
+    /// False when the pkg stanza holds choices installer cannot apply.
+    /// Parse still succeeds so `info` can show the cask; install refuses it.
+    pkg_choices_valid: bool = true,
     /// The `depends_on.macos` clause, borrowed from `parsed`, for the
     /// refusal message. Null only when the cask declares none, so it is
     /// always set when `os_supported` is false.
@@ -259,7 +262,6 @@ pub fn parseCaskWithMajor(allocator: std.mem.Allocator, json_bytes: []const u8, 
     // resolves under the keg and symlinks into `<prefix>/bin`. Screen them at
     // the same choke point rather than at each sink.
     try validateArtifactPaths(obj.*);
-    _ = pkgChoices(obj.*, null) catch return error.ParseFailed;
 
     const container: ?std.json.ObjectMap = if (obj.get("container")) |v| switch (v) {
         .object => |o| o,
@@ -291,6 +293,7 @@ pub fn parseCaskWithMajor(allocator: std.mem.Allocator, json_bytes: []const u8, 
         .nested_container = nested,
         .os_supported = cask_variation.osSupported(requirement, macos_major),
         .os_requirement = requirement,
+        .pkg_choices_valid = if (pkgChoices(obj.*, null)) |_| true else |_| false,
         .flight_steps = parseFlightSteps(obj.*),
         .caveats = caveats_mod.blankToNull(getStr(obj.*, "caveats")),
         .parsed = parsed,
@@ -1816,6 +1819,8 @@ pub const CaskInstaller = struct {
         const artifact_type = self.artifact_type_override orelse cask.artifactType();
         if (artifact_type == .unknown) return CaskError.InstallFailed;
         if (self.caskroomLinked(cask)) return CaskError.InstallFailed;
+        // Before the download: installer would fall back to its defaults.
+        if (!cask.pkg_choices_valid) return CaskError.ParseFailed;
         self.links_incomplete = false;
 
         self.sweepStaleImages();
@@ -7288,10 +7293,17 @@ test "an absolute binary is refused without the pkg stanza or the uninstall root
     }
 }
 
-test "pkg refuses invalid choice settings before invoking installer" {
-    try std.testing.expectError(error.ParseFailed, parseCask(std.testing.allocator,
+test "pkg with choices installer cannot apply still parses for info, but is marked uninstallable" {
+    var bad = try parseCask(std.testing.allocator,
         \\{"token":"demo","url":"https://e/a.pkg","artifacts":[{"pkg":["a.pkg",{"choices":[{"choiceIdentifier":"demo","choiceAttribute":"selected","attributeSetting":2}]}]}]}
-    ));
+    );
+    defer bad.deinit();
+    try std.testing.expect(!bad.pkg_choices_valid);
+    var good = try parseCask(std.testing.allocator,
+        \\{"token":"demo","url":"https://e/a.pkg","artifacts":[{"pkg":["a.pkg",{"choices":[{"choiceIdentifier":"demo","choiceAttribute":"selected","attributeSetting":1}]}]}]}
+    );
+    defer good.deinit();
+    try std.testing.expect(good.pkg_choices_valid);
 }
 
 test "pkg choices escape identifiers and preserve selection order" {

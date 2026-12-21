@@ -181,6 +181,32 @@ test "a pkg hands installer its declared choices as a plist, and no choices flag
     try testing.expect(FakeInstaller.choices == null);
 }
 
+test "a pkg whose choices installer cannot apply is refused before its download, and installer never runs" {
+    var fx = try Fixture.init("bad_choices");
+    defer fx.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    FakeInstaller.reset();
+    defer FakeInstaller.reset();
+
+    var c = try cask.parseCaskWithMajor(testing.allocator,
+        \\{"token":"sdk","version":"1","url":"https://example.invalid/sdk.pkg","sha256":"no_check","artifacts":[
+        \\{"pkg":["sdk.pkg",{"choices":[{"choiceIdentifier":"gui","choiceAttribute":"selected","attributeSetting":2}]}]}]}
+    , null);
+    defer c.deinit();
+    var installer = cask.CaskInstaller.init(io, fx.environ, testing.allocator, &db, fx.base, fx.p("cache"));
+    // Offline with nothing cached: a download attempt fails as DownloadFailed.
+    installer.offline = true;
+    installer.pkg_run = FakeInstaller.run;
+    try testing.expectError(error.ParseFailed, installer.install(&c));
+    try testing.expectEqual(@as(usize, 0), FakeInstaller.calls);
+    try testing.expect(!exists(io, fx.p("Caskroom/sdk")));
+}
+
 test "a pkg put back after a failed upgrade links what its own version recorded, not the new version's binaries" {
     var fx = try Fixture.init("put_back");
     defer fx.deinit();

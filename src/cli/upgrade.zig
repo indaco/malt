@@ -1976,6 +1976,10 @@ fn upgradeCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []const 
         return error.Aborted;
     };
     defer parsed_cask.deinit();
+    if (!parsed_cask.pkg_choices_valid) {
+        output.err("{s} declares installer choices malt cannot apply", .{token});
+        return error.Aborted;
+    }
 
     // Bare on both sides, and correct only because a cask carries no revision
     // anywhere — the formula leg has to qualify both sides to obey the same
