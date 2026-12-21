@@ -74,10 +74,14 @@ const FakeInstaller = struct {
 fn installSdk(fx: *Fixture, io: std.Io, installer: *cask.CaskInstaller, artifacts: []const u8) ![]const u8 {
     const pkg = fx.p("cache/Cask/sdk-1.pkg");
     const f = try test_io.createFileAbsolute(io, pkg, .{ .truncate = true });
+    try f.writeStreamingAll(io, "pkg");
     f.close(io);
+    // Pinned, so a later reinstall reuses the cached package offline.
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("pkg", &digest, .{});
     const json = try fx.arena.allocator().print(
-        \\{{"token":"sdk","name":["SDK"],"version":"1","url":"https://example.invalid/sdk.pkg","sha256":"no_check","artifacts":[{s}]}}
-    , .{artifacts});
+        \\{{"token":"sdk","name":["SDK"],"version":"1","url":"https://example.invalid/sdk.pkg","sha256":"{x}","artifacts":[{s}]}}
+    , .{ digest, artifacts });
     var c = try cask.parseCaskWithMajor(testing.allocator, json, null);
     defer c.deinit();
     installer.offline = true;
@@ -175,4 +179,38 @@ test "a pkg hands installer its declared choices as a plist, and no choices flag
     ));
     try testing.expectEqual(@as(usize, 6), FakeInstaller.argv_len);
     try testing.expect(FakeInstaller.choices == null);
+}
+
+test "a pkg put back after a failed upgrade links what its own version recorded, not the new version's binaries" {
+    var fx = try Fixture.init("put_back");
+    defer fx.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    try testing.expect(!exists(io, missing_root));
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    FakeInstaller.reset();
+    defer FakeInstaller.reset();
+
+    var installer = cask.CaskInstaller.init(io, fx.environ, testing.allocator, &db, fx.base, fx.p("cache"));
+    // Version 1 declares the root but no command; its spec says so.
+    const app_path = try installSdk(&fx, io, &installer,
+        \\{"uninstall":[{"delete":"/Applications/MaltTestNoSuchSdk"}]},{"pkg":["sdk.pkg"]}
+    );
+    var row = try cask.parseCaskWithMajor(testing.allocator,
+        \\{"token":"sdk","name":["SDK"],"version":"1","url":"https://example.invalid/sdk.pkg","sha256":"no_check"}
+    , null);
+    defer row.deinit();
+    try cask.recordInstall(&db, &row, app_path, null);
+    testing.allocator.free(app_path);
+    try db.exec("UPDATE casks SET version = '2' WHERE token = 'sdk';");
+
+    // An upgrade hands in the failed version 2's binaries as the stand-in.
+    const stand_in = [_]cask.BinaryEntry{.{ .source = missing_root ++ "/bin/cc", .target = "cc" }};
+    installer.binary_entries_override = &stand_in;
+    try installer.reinstallFromHistory("sdk", "1");
+    try testing.expectEqual(@as(usize, 2), FakeInstaller.calls);
+    try testing.expect(!exists(io, fx.p("bin/cc")));
 }

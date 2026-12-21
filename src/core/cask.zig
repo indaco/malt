@@ -2218,6 +2218,9 @@ pub const CaskInstaller = struct {
         if (spec != null) {
             try validateArtifactPaths(parsed.value.object);
             _ = pkgChoices(parsed.value.object, null) catch return CaskError.ParseFailed;
+            // The recorded stanzas are this version's own; an upgrade's
+            // stand-in names the version that just failed.
+            self.binary_entries_override = null;
         }
 
         var synthetic: Cask = .{
