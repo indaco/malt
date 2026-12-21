@@ -229,6 +229,7 @@ pub fn build(b: *std.Build) void {
         "tests/cask_font_install_test.zig",
         "tests/cask_flight_steps_test.zig",
         "tests/cask_pkg_test.zig",
+        "tests/cask_git_subtree_test.zig",
         "tests/cask_font_uninstall_test.zig",
         "tests/cask_font_rollback_test.zig",
         "tests/cask_resolve_test.zig",

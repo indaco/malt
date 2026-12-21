@@ -28,6 +28,7 @@ comptime {
     _ = @import("cask_font_rollback_test.zig");
     _ = @import("cask_font_uninstall_test.zig");
     _ = @import("cask_pkg_test.zig");
+    _ = @import("cask_git_subtree_test.zig");
     _ = @import("cask_resolve_test.zig");
     _ = @import("cask_revision_invariant_test.zig");
     _ = @import("cask_test.zig");

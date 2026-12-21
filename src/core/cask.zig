@@ -1535,6 +1535,10 @@ pub const CaskInstaller = struct {
     links_incomplete: bool = false,
     /// Runs `sudo installer`; a test swaps it so no package reaches the host.
     pkg_run: *const fn (std.Io, []const []const u8) child_mod.ChildError!void = child_mod.runOrFailInherit,
+    /// Runs `git` for a subtree fetch; a test swaps it so nothing dials out.
+    git_run: *const fn (std.Io, std.mem.Allocator, []const []const u8, *const std.process.Environ.Map) child_mod.ChildError!void = child_mod.runOrFailEnv,
+    /// Largest git archive accepted, as for an HTTP download; a test lowers it.
+    git_archive_budget: u64 = 2 * 1024 * 1024 * 1024,
     /// Mirrors `ctx.offline` from the cli/ caller. Threaded onto the
     /// internal HttpClient so a download miss surfaces `OfflineRequired`
     /// instead of stalling on connect.
@@ -1665,6 +1669,7 @@ pub const CaskInstaller = struct {
             // this must not reach the user wearing a transient error's name.
             error.InsecureUrlScheme => return CaskError.InsecureOrigin,
             error.WatchdogSpawnFailed => return CaskError.DownloadLocalResourceExhausted,
+            error.UserInterrupted => return CaskError.UserInterrupted,
             else => return CaskError.DownloadFailed,
         };
         const cache_path = fetched.path;
@@ -2341,11 +2346,27 @@ pub const CaskInstaller = struct {
 
     /// A bare partial clone and an archive of one tree avoid a checkout
     /// and feed the normal cache, digest, extraction and rollback paths.
+    /// The developer tools location and a proxy are all git keeps from the
+    /// caller's environment.
+    const git_env_passthrough = [_][]const u8{ "DEVELOPER_DIR", "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY" };
+
     fn downloadGitSubtree(self: *CaskInstaller, url: []const u8, spec: GitSubtree, dest: []const u8) !void {
         if (self.offline) return error.OfflineRequired;
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const dir = try self.freshTempDir(&buf, "git", "repo");
         defer std.Io.Dir.cwd().deleteTree(self.io, dir) catch {};
+        // A tap picks this URL, so git reads none of the user's config, hooks
+        // or GIT_* variables, and never stops to prompt.
+        var env = std.process.Environ.Map.init(self.allocator);
+        defer env.deinit();
+        try env.put("HOME", dir);
+        try env.put("PATH", "/usr/bin:/bin");
+        try env.put("GIT_CONFIG_NOSYSTEM", "1");
+        try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+        try env.put("GIT_TERMINAL_PROMPT", "0");
+        for (git_env_passthrough) |name| {
+            if (std.process.Environ.getPosix(self.environ, name)) |v| try env.put(name, v);
+        }
         const git = [_][]const u8{ system_tools.git, "-C", dir } ++ [_][]const u8{
             "-c", "protocol.allow=never",
             "-c", "protocol.https.allow=always",
@@ -2354,18 +2375,34 @@ pub const CaskInstaller = struct {
             "-c", "core.hooksPath=/dev/null",
             "-c", "credential.helper=",
             "-c", "credential.interactive=false",
+            // Below 1 KiB/s for 30 s ends the transfer instead of hanging.
+            "-c", "http.lowSpeedLimit=1024",
+            "-c", "http.lowSpeedTime=30",
         };
-        try child_mod.runOrFail(self.io, self.allocator, &(git ++ [_][]const u8{
+        try self.runGit(&(git ++ [_][]const u8{
             "clone", "--quiet", "--bare", "--depth=1", "--filter=blob:none", "--single-branch", "--branch", spec.branch, "--", url, ".",
-        }));
+        }), &env);
         const tree = try self.allocator.print("refs/heads/{s}:{s}", .{ spec.branch, spec.path });
         defer self.allocator.free(tree);
-        try child_mod.runOrFail(self.io, self.allocator, &(git ++ [_][]const u8{
-            "archive", "--format=tar.gz", "--output=payload.tar.gz", tree,
-        }));
-        const archive = try self.allocator.print("{s}/payload.tar.gz", .{dir});
-        defer self.allocator.free(archive);
-        try atomic.atomicRename(self.io, self.allocator, archive, dest);
+        // Beside the cache entry, so the final rename never crosses a volume.
+        const part = try self.allocator.print("{s}.part", .{dest});
+        defer self.allocator.free(part);
+        errdefer std.Io.Dir.cwd().deleteFile(self.io, part) catch {};
+        const output = try self.allocator.print("--output={s}", .{part});
+        defer self.allocator.free(output);
+        try self.runGit(&(git ++ [_][]const u8{ "archive", "--format=tar.gz", output, tree }), &env);
+        const size = (try std.Io.Dir.cwd().statFile(self.io, part, .{})).size;
+        if (size > self.git_archive_budget) return error.ArchiveTooLarge;
+        try atomic.atomicRename(self.io, self.allocator, part, dest);
+    }
+
+    /// git shares the terminal's process group, so Ctrl-C ends it first; its
+    /// failed exit is then the interrupt, not a failed fetch.
+    fn runGit(self: *CaskInstaller, argv: []const []const u8, env: *const std.process.Environ.Map) !void {
+        self.git_run(self.io, self.allocator, argv, env) catch |e| {
+            if (signals.isInterrupted()) return error.UserInterrupted;
+            return e;
+        };
     }
 
     fn downloadToCache(self: *CaskInstaller, cask: *const Cask, cache_dir: []const u8, progress: ?client_mod.ProgressCallback) !CachedArtifact {
