@@ -1533,6 +1533,8 @@ pub const CaskInstaller = struct {
     /// rollback keeps its current version, so it stops at a Ctrl-C.
     put_back: bool = false,
     links_incomplete: bool = false,
+    /// Runs `sudo installer`; a test swaps it so no package reaches the host.
+    pkg_run: *const fn (std.Io, []const []const u8) child_mod.ChildError!void = child_mod.runOrFailInherit,
     /// Mirrors `ctx.offline` from the cli/ caller. Threaded onto the
     /// internal HttpClient so a download miss surfaces `OfflineRequired`
     /// instead of stalling on connect.
@@ -1767,6 +1769,7 @@ pub const CaskInstaller = struct {
         const artifact_type = self.artifact_type_override orelse cask.artifactType();
         if (artifact_type == .unknown) return CaskError.InstallFailed;
         if (self.caskroomLinked(cask)) return CaskError.InstallFailed;
+        self.links_incomplete = false;
 
         self.sweepStaleImages();
 
@@ -3365,10 +3368,14 @@ pub const CaskInstaller = struct {
             const path = try self.allocator.print("{s}/choices.plist", .{dir});
             defer self.allocator.free(path);
             try cask_font.writeManifest(self.io, path, xml.written());
-            try child_mod.runOrFailInherit(self.io, &(argv ++ [_][]const u8{ "-applyChoiceChangesXML", path }));
-        } else try child_mod.runOrFailInherit(self.io, &argv);
+            try self.pkg_run(self.io, &(argv ++ [_][]const u8{ "-applyChoiceChangesXML", path }));
+        } else try self.pkg_run(self.io, &argv);
         try self.recordCaskroom(cask);
-        try self.linkPlacedBinaries(cask, pkg_path);
+        // The package is on the host now; failing here would leave it with
+        // no record to uninstall or roll back.
+        self.linkPlacedBinaries(cask, pkg_path) catch {
+            self.links_incomplete = true;
+        };
         // PKG installs don't have a single app path — record the pkg location
         return self.allocator.print("{s}", .{pkg_path}) catch return error.OutOfMemory;
     }
