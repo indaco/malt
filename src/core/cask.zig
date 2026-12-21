@@ -7363,6 +7363,110 @@ test "Git subtree casks refuse unsafe paths, option-like refs and conflicting re
     }
 }
 
+test "Git subtree specs refuse each shape git could read as another ref, path or option" {
+    // One row per guard; each url_specs reaches git's argv or the archive tree.
+    for ([_][]const u8{
+        \\{"url":"https://e/a.git","url_specs":{"branch":"main","only_path":"dir/./x"}}
+        ,
+        \\{"url":"https://e/a.git","url_specs":{"branch":"main","only_path":"dir","tag":"v1"}}
+        ,
+        \\{"url":"https://e/a.git","url_specs":{"only_path":"dir"}}
+        ,
+        \\{"url":"https://e/a.git","url_specs":{"branch":"main~1","only_path":"dir"}}
+        ,
+        \\{"url":"https://e/a.git","url_specs":{"branch":"ma in","only_path":"dir"}}
+        ,
+        \\{"url":"https://e/a.git","url_specs":{"branch":"-x","only_path":"dir"}}
+        ,
+        \\{"url":"https://e/a.git","url_specs":{"branch":"main","only_path":"di\u0001r"}}
+        ,
+        \\{"url":"https://e/a\u0001.git","url_specs":{"branch":"main","only_path":"dir"}}
+        ,
+        \\{"url":"http://e/a.git","url_specs":{"branch":"main","only_path":"dir"}}
+        ,
+        \\{"url":"https://e/a.git","url_specs":{"branch":"main","only_path":7}}
+        ,
+    }) |shape| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, shape, .{});
+        defer parsed.deinit();
+        const url = parsed.value.object.get("url").?.string;
+        if (GitSubtree.parse(parsed.value.object, url)) |_| {
+            std.debug.print("accepted: {s}\n", .{shape});
+            return error.TestExpectedError;
+        } else |e| try std.testing.expectEqual(error.ParseFailed, e);
+    }
+}
+
+test "Git subtree specs keep every branch character git allows, and ignore a non-git URL" {
+    const ok = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"url_specs":{"branch":"rel-1.2_rc/x","only_path":"a/b"}}
+    , .{});
+    defer ok.deinit();
+    const g = (try GitSubtree.parse(ok.value.object, "https://e/a.git")).?;
+    try std.testing.expectEqualStrings("rel-1.2_rc/x", g.branch);
+    try std.testing.expectEqualStrings("a/b", g.path);
+    // A plain archive URL with only_path is an ordinary download, not git.
+    try std.testing.expect(try GitSubtree.parse(ok.value.object, "https://e/a.tar.gz") == null);
+    const no_path = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"url_specs":{"branch":"main"}}
+    , .{});
+    defer no_path.deinit();
+    try std.testing.expect(try GitSubtree.parse(no_path.value.object, "https://e/a.git") == null);
+}
+
+test "pkg choices refuse each malformed setting, never falling back to installer defaults" {
+    for ([_][]const u8{
+        \\"x"
+        ,
+        \\["x"]
+        ,
+        \\[{"choiceAttribute":"selected","attributeSetting":1}]
+        ,
+        \\[{"choiceIdentifier":"a","attributeSetting":1}]
+        ,
+        \\[{"choiceIdentifier":"a","choiceAttribute":"selected"}]
+        ,
+        \\[{"choiceIdentifier":"","choiceAttribute":"selected","attributeSetting":1}]
+        ,
+        \\[{"choiceIdentifier":"a\u0001","choiceAttribute":"selected","attributeSetting":1}]
+        ,
+        \\[{"choiceIdentifier":"a","choiceAttribute":"visible","attributeSetting":1}]
+        ,
+        \\[{"choiceIdentifier":"a","choiceAttribute":"selected","attributeSetting":true}]
+        ,
+        \\[{"choiceIdentifier":"a","choiceAttribute":"selected","attributeSetting":-1}]
+        ,
+    }) |choices| {
+        const json = try std.testing.allocator.print(
+            \\{{"artifacts":[{{"pkg":["a.pkg",{{"choices":{s}}}]}}]}}
+        , .{choices});
+        defer std.testing.allocator.free(json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+        defer parsed.deinit();
+        if (pkgChoices(parsed.value.object, null)) |_| {
+            std.debug.print("accepted: {s}\n", .{choices});
+            return error.TestExpectedError;
+        } else |e| try std.testing.expectEqual(error.ParseFailed, e);
+    }
+}
+
+test "pkg with null, empty or no choices runs installer without a choices file" {
+    for ([_][]const u8{
+        \\{"artifacts":[{"pkg":["a.pkg",{"choices":null}]}]}
+        ,
+        \\{"artifacts":[{"pkg":["a.pkg",{"choices":[]}]}]}
+        ,
+        \\{"artifacts":[{"pkg":["a.pkg",{"allow_untrusted":true}]}]}
+        ,
+        \\{"artifacts":[{"pkg":["a.pkg"]}]}
+        ,
+    }) |json| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+        defer parsed.deinit();
+        try std.testing.expect(!try pkgChoices(parsed.value.object, null));
+    }
+}
+
 test "Git subtree casks require HTTPS even with a declared digest" {
     try std.testing.expectError(error.ParseFailed, parseCask(std.testing.allocator,
         \\{"token":"test","url":"file:///tmp/assets.git","url_specs":{"branch":"main","only_path":"files"},

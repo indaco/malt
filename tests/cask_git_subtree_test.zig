@@ -443,3 +443,36 @@ test "a git subtree install served from the cache records no commit it did not f
     // gtool's commit is not gtool2's version.
     try testing.expect(!exists(io, r.fx.p("cache/Cask/gtool2-1.git-spec")));
 }
+
+test "a git subtree install served from the cache keeps the commit its first fetch recorded" {
+    var r: Run = undefined;
+    try r.init("cache_carry");
+    defer r.deinit();
+    const app_path = try r.install();
+    defer testing.allocator.free(app_path);
+    const io = r.threaded.io();
+    const a = r.fx.arena.allocator();
+    const bytes = try test_io.readFileAbsoluteAlloc(io, a, r.fx.p("archive.tar.gz"), 1 << 20);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    const pinned = try a.print(
+        \\{{"token":"gtool2","name":["G"],"version":"1","url":"https://127.0.0.1:1/repo.git",
+        \\ "url_specs":{{"branch":"main","only_path":"pkg/tool"}},"sha256":"{s}","artifacts":[{{"binary":["tool",{{"target":"tool2"}}]}}]}}
+    , .{&std.fmt.bytesToHex(digest, .lower)});
+    var c = try cask.parseCaskWithMajor(testing.allocator, pinned, null);
+    defer c.deinit();
+    const first = try r.installer.install(&c);
+    testing.allocator.free(first);
+    try testing.expectEqual(@as(usize, 2), FakeGit.clones);
+
+    try test_io.deleteTreeAbsolute(io, r.fx.p("Caskroom/gtool2"));
+    try test_io.deleteFileAbsolute(io, r.fx.p("bin/tool2"));
+    FakeGit.tip = commit_b;
+    const again = try r.installer.install(&c);
+    testing.allocator.free(again);
+    // Served from the cache, so the archive is still the commit_a one.
+    try testing.expectEqual(@as(usize, 2), FakeGit.clones);
+    const spec = try test_io.readFileAbsoluteAlloc(io, a, r.fx.p("cache/Cask/gtool2-1.git-spec"), 1 << 16);
+    try testing.expect(std.mem.find(u8, spec, commit_a) != null);
+    try testing.expect(std.mem.find(u8, spec, commit_b) == null);
+}
