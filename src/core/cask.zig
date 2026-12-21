@@ -1179,8 +1179,9 @@ fn validateArtifactPaths(obj: std.json.ObjectMap) CaskError!void {
         if (art.get("binary")) |val| if (val == .array) {
             for (val.array.items, 0..) |entry, i| switch (entry) {
                 .string => |s| {
-                    if (i == 0 and pkgBinaryRoot(obj, s) != null and
-                        artifactTypeFromUrl(getStr(obj, "url") orelse "") == .pkg) continue;
+                    // The pkg stanza decides, not the URL: many pkg URLs name
+                    // no file and resolve their type on download.
+                    if (i == 0 and pkgBinaryRoot(obj, s) != null) continue;
                     const rel = if (std.mem.startsWith(u8, s, homebrew_prefix_var))
                         s[homebrew_prefix_var.len..]
                     else
@@ -7257,6 +7258,31 @@ test "pkg rejects absolute sources outside its installation tree" {
         , .{source});
         defer std.testing.allocator.free(bytes);
         try std.testing.expectError(error.ParseFailed, parseCask(std.testing.allocator, bytes));
+    }
+}
+
+test "pkg accepts its absolute binaries when the URL names no .pkg file" {
+    var cask = try parseCask(std.testing.allocator,
+        \\{"token":"sdk","url":"https://e/download?id=1","artifacts":[{"uninstall":[{"delete":"/Applications/SDK/1"}]},{"pkg":["sdk.pkg"]},{"binary":["/Applications/SDK/1/bin/cc"]}]}
+    );
+    cask.deinit();
+}
+
+test "an absolute binary is refused without the pkg stanza or the uninstall root that confines it" {
+    for ([_][]const u8{
+        \\{"token":"sdk","url":"https://e/sdk.pkg","artifacts":[{"uninstall":[{"delete":"/Applications/SDK/1"}]},{"binary":["/Applications/SDK/1/bin/cc"]}]}
+        ,
+        \\{"token":"sdk","url":"https://e/sdk.pkg","artifacts":[{"pkg":["sdk.pkg"]},{"binary":["/Applications/SDK/1/bin/cc"]}]}
+        ,
+        \\{"token":"sdk","url":"https://e/sdk.pkg","artifacts":[{"uninstall":[{"delete":"/Applications"}]},{"pkg":["sdk.pkg"]},{"binary":["/Applications/SDK/1/bin/cc"]}]}
+    }) |bytes| {
+        var cask = parseCask(std.testing.allocator, bytes) catch |e| {
+            try std.testing.expectEqual(error.ParseFailed, e);
+            continue;
+        };
+        cask.deinit();
+        std.debug.print("accepted: {s}\n", .{bytes});
+        return error.TestExpectedError;
     }
 }
 
