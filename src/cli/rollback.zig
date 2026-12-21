@@ -625,7 +625,7 @@ fn currentFilesGone(io: std.Io, allocator: std.mem.Allocator, db: *sqlite.Databa
         return error.Aborted;
     };
     // A failed copy or delete can leave an empty app directory. A pkg's probe
-    // dir is empty by design.
+    // dir holds only malt's own link records, never the payload.
     if (!gone and !is_pkg) gone = cask_mod.goneOrEmptyDir(io, probe);
     if (gone and hist == null) {
         notInCaskHistory(token, row.version());

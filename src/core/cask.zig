@@ -1860,8 +1860,9 @@ pub const CaskInstaller = struct {
         errdefer self.allocator.free(app_path);
 
         // An app cask's helpers are linked once its bundle is in place,
-        // whatever container it came in. A pkg, a font cask and a binary-only
-        // cask (which returns its first link) have nothing left to link.
+        // whatever container it came in. A pkg links inside installPkg; a font
+        // cask and a binary-only cask (which returns its first link) have
+        // nothing left to link.
         var bin_dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const bin_dir = std.mem.print(&bin_dir_buf, "{s}/bin/", .{self.prefix}) catch return CaskError.InstallFailed;
         const placed_bundle = artifact_type != .pkg and

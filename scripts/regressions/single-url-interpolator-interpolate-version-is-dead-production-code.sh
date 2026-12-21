@@ -19,8 +19,7 @@ if hits=$(grep -rnE 'fn interpolateVersion\b' "$root/src" "$root/tests"); then
   fail=1
 fi
 
-# One needle definition in args.zig == one interpolator. rb_parse.zig keeps
-# its own needle for validation only; it does not expand.
+# One needle definition in args.zig == one interpolator.
 n=$(grep -cF '"#" ++ "{version}"' "$args" || true)
 if [ "${n:-0}" -ne 1 ]; then
   echo "FAIL: expected 1 #{version} needle in args.zig, found ${n:-0}:" >&2
