@@ -2108,6 +2108,8 @@ pub const CaskInstaller = struct {
         else
             false;
 
+        // The file stays for the install pass, but the old links go now: the
+        // Caskroom wipe below removes the anchors they point at.
         if (spared) self.removeOwnedLinks(token, version_buf[0..version_len], null, null);
         if (app_path_len > 0 and !spared) {
             const app_path = app_path_buf[0..app_path_len];

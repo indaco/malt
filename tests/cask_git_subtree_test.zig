@@ -407,11 +407,9 @@ test "a git subtree history row whose recorded spec was pruned is refused before
     try recordGtool(&r, app_path);
     const io = r.threaded.io();
     try testing.expect(exists(io, r.fx.p("cache/Cask/gtool-1.git-spec")));
-    // `mt cleanup` prunes every sidecar it knows; a spec it misses would
-    // outlive its archive.
-    for (cask.sidecar_extensions) |ext| {
-        test_io.cwd().deleteFile(io, try r.fx.arena.allocator().print("{s}{s}", .{ r.fx.p("cache/Cask/gtool-1"), ext })) catch {};
-    }
+    // The prune `mt cleanup` runs: a spec it missed would outlive its archive.
+    try testing.expect(cask.deletePerVersionCacheFile(io, r.fx.p("cache"), "gtool", "1", null));
+    try testing.expect(!exists(io, r.fx.p("cache/Cask/gtool-1.git-spec")));
     try testing.expectError(cask.CaskError.InstallFailed, r.installer.reinstallFromHistory("gtool", "1"));
     try testing.expectEqual(@as(usize, 1), FakeGit.clones);
 }

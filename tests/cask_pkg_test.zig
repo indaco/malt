@@ -46,6 +46,12 @@ fn exists(io: std.Io, path: []const u8) bool {
     return if (std.Io.Dir.accessAbsolute(io, path, .{})) |_| true else |_| false;
 }
 
+/// `exists` follows the link, so a dangling one would read as gone.
+fn isLink(io: std.Io, path: []const u8) bool {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    return if (std.Io.Dir.readLinkAbsolute(io, path, &buf)) |_| true else |_| false;
+}
+
 /// Counts calls and keeps the choices file, which installPkg deletes as
 /// soon as the installer returns.
 const FakeInstaller = struct {
@@ -244,6 +250,52 @@ test "a pkg put back with no recorded spec says installer used its defaults, and
     try installer.reinstallFromHistory("sdk", "1");
     try testing.expectEqual(@as(usize, 6), FakeInstaller.argv_len);
     try testing.expect(installer.pkg_spec_missing);
+}
+
+test "an upgrade's uninstall that keeps the pkg for reuse still removes the links the old version placed" {
+    var fx = try Fixture.init("spared");
+    defer fx.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .environ = fx.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var db = try sqlite.Database.open(":memory:");
+    defer db.close();
+    try schema.initSchema(&db);
+    FakeInstaller.reset();
+    defer FakeInstaller.reset();
+
+    var installer = cask.CaskInstaller.init(io, fx.environ, testing.allocator, &db, fx.base, fx.p("cache"));
+    const app_path = try installSdk(&fx, io, &installer,
+        \\{"pkg":["sdk.pkg"]}
+    );
+    defer testing.allocator.free(app_path);
+    var row = try cask.parseCaskWithMajor(testing.allocator,
+        \\{"token":"sdk","name":["SDK"],"version":"1","url":"https://example.invalid/sdk.pkg","sha256":"no_check"}
+    , null);
+    defer row.deinit();
+    try cask.recordInstall(&db, &row, app_path, null);
+
+    // What a linked pkg binary leaves: an anchor in the Caskroom, a link to
+    // it, and the manifest line that names the link.
+    try test_io.cwd().createDirPath(io, fx.p("Caskroom/sdk/1"));
+    // Under the real path, as the link pass writes it (/tmp is a link).
+    var room_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const room_len = try std.Io.Dir.realPathFileAbsolute(io, fx.p("Caskroom/sdk/1"), &room_buf);
+    const anchor = try fx.arena.allocator().print("{s}/.pkg-cc", .{room_buf[0..room_len]});
+    try test_io.cwd().createDirPath(io, fx.p("bin"));
+    (try test_io.createFileAbsolute(io, anchor, .{ .truncate = true })).close(io);
+    try std.Io.Dir.symLinkAbsolute(io, anchor, fx.p("bin/cc"), .{});
+    const manifest = try test_io.createFileAbsolute(io, fx.p("Caskroom/sdk/1/" ++ cask.LINKS_MANIFEST_NAME), .{ .truncate = true });
+    try manifest.writeStreamingAll(io, try fx.arena.allocator().print("{s}\n", .{fx.p("bin/cc")}));
+    manifest.close(io);
+    try testing.expect(isLink(io, fx.p("bin/cc")));
+
+    // The upgrade prefetched the very package this row names, so uninstall
+    // spares the file; the old links must still go.
+    try testing.expectEqualStrings(installer.prefetched_artifact.?, app_path);
+    try installer.uninstall("sdk");
+    try testing.expect(exists(io, app_path));
+    try testing.expect(!isLink(io, fx.p("bin/cc")));
 }
 
 test "a pkg put back after a failed upgrade links what its own version recorded, not the new version's binaries" {
