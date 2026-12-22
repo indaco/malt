@@ -311,6 +311,48 @@ fn coversInstalledSet(formula: audit_mod.Plan, cask: audit_mod.Plan) bool {
     return formula.full_keg and cask.full_keg;
 }
 
+const PutBackCapture = struct {
+    lines: std.ArrayList([]u8) = .empty,
+
+    fn onWarn(ctx: ?*anyopaque, msg: []const u8) void {
+        const self: *PutBackCapture = @ptrCast(@alignCast(ctx.?));
+        self.lines.append(std.testing.allocator, std.testing.allocator.dupe(u8, msg) catch return) catch {};
+    }
+    fn drop(_: ?*anyopaque, _: []const u8) void {}
+    fn sink(self: *PutBackCapture) install_sink_mod.OutputSink {
+        return .{ .ctx = self, .writeInfo = drop, .writeWarn = onWarn, .writeSuccess = drop, .writeErr = drop };
+    }
+    fn deinit(self: *PutBackCapture) void {
+        for (self.lines.items) |l| std.testing.allocator.free(l);
+        self.lines.deinit(std.testing.allocator);
+    }
+};
+
+test "a put-back pkg with no record of its choices says so, so the restore does not look like the original" {
+    var installer: cask_mod.CaskInstaller = .init(std.testing.io, .empty, std.testing.allocator, undefined, "/p", "/c");
+    var cap: PutBackCapture = .{};
+    defer cap.deinit();
+    installer.pkg_spec_missing = true;
+    reportPutBack(&installer, "sdk", "1.2", false, cap.sink());
+    try std.testing.expectEqual(@as(usize, 2), cap.lines.items.len);
+    try std.testing.expectEqualStrings("sdk 1.2 is back in place", cap.lines.items[0]);
+    try std.testing.expectEqualStrings(
+        "sdk 1.2 has no record of its installer choices or commands, so installer used its defaults and malt linked no commands",
+        cap.lines.items[1],
+    );
+}
+
+test "a put-back with its record says only that it is back, with or without its links" {
+    var installer: cask_mod.CaskInstaller = .init(std.testing.io, .empty, std.testing.allocator, undefined, "/p", "/c");
+    var cap: PutBackCapture = .{};
+    defer cap.deinit();
+    reportPutBack(&installer, "sdk", "1.2", false, cap.sink());
+    reportPutBack(&installer, "sdk", "1.2", true, cap.sink());
+    try std.testing.expectEqual(@as(usize, 2), cap.lines.items.len);
+    try std.testing.expectEqualStrings("sdk 1.2 is back in place", cap.lines.items[0]);
+    try std.testing.expectEqualStrings("sdk 1.2 is back in place, but its command-line links could not be created", cap.lines.items[1]);
+}
+
 test "coversInstalledSet needs both kinds' audits, so a failed one cannot be masked" {
     var full: audit_mod.Plan = .empty;
     full.full_keg = true;
@@ -1561,9 +1603,9 @@ fn upgradeRoutedTapCask(
         installer.prefetched_artifact = null;
         installer.put_back = true;
         if (installer.reinstallFromHistory(token, installed_version)) |_| {
-            output.warn("{s} {s} is back in place", .{ token, installed_version });
+            reportPutBack(&installer, token, installed_version, false, install_sink_mod.terminal);
         } else |re_err| switch (re_err) {
-            error.LinksIncomplete => output.warn("{s} {s} is back in place, but its command-line links could not be created", .{ token, installed_version }),
+            error.LinksIncomplete => reportPutBack(&installer, token, installed_version, true, install_sink_mod.terminal),
             else => {
                 reportPutBackFailed(installer.db, allocator, token, installed_version, install_mod.installErrorText(re_err));
                 return error.Aborted;
@@ -1634,6 +1676,15 @@ fn rollbackRefused(db: *sqlite.Database, allocator: std.mem.Allocator, token: []
     var hist = (cask_mod.lookupCaskVersion(allocator, db, token, version) catch return false) orelse return false;
     defer hist.deinit(allocator);
     return cask_mod.artifactIntegrity(hist.sha256) == .transport_only and cask_mod.artifactTypeFromTag(hist.artifact_type) == .pkg;
+}
+
+/// Both upgrade routes report a put-back that worked the same way.
+fn reportPutBack(installer: *const cask_mod.CaskInstaller, token: []const u8, version: []const u8, links_incomplete: bool, sink: install_sink_mod.OutputSink) void {
+    if (links_incomplete)
+        sink.warn("{s} {s} is back in place, but its command-line links could not be created", .{ token, version })
+    else
+        sink.warn("{s} {s} is back in place", .{ token, version });
+    install_mod.warnMissingPkgSpec(installer, token, version, sink);
 }
 
 /// Say the put-back failed. The command to run is left out when rollback
@@ -2142,9 +2193,9 @@ fn upgradeCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []const 
         installer.binary_entries_override = stand_in;
         installer.put_back = true;
         if (installer.reinstallFromHistory(token, old_version)) |_| {
-            output.warn("{s} {s} is back in place", .{ token, old_version });
+            reportPutBack(&installer, token, old_version, false, install_sink_mod.terminal);
         } else |re_err| switch (re_err) {
-            error.LinksIncomplete => output.warn("{s} {s} is back in place, but its command-line links could not be created", .{ token, old_version }),
+            error.LinksIncomplete => reportPutBack(&installer, token, old_version, true, install_sink_mod.terminal),
             else => {
                 reportPutBackFailed(installer.db, allocator, token, old_version, install_mod.installErrorText(re_err));
                 return error.Aborted;
