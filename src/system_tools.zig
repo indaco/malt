@@ -4,6 +4,7 @@
 
 const std = @import("std");
 
+pub const git = "/usr/bin/git";
 pub const codesign = "/usr/bin/codesign";
 pub const install_name_tool = "/usr/bin/install_name_tool";
 pub const unzip = "/usr/bin/unzip";
@@ -26,7 +27,7 @@ test "every trusted system tool uses an absolute path" {
     const paths = [_][]const u8{
         codesign,  install_name_tool, unzip, tar,       ditto, chmod,   hdiutil, sudo,
         installer, install,           ln,    launchctl, pgrep, sw_vers, killall, pkill,
-        security,
+        security,  git,
     };
     for (paths) |path| {
         try std.testing.expect(std.Io.Dir.path.isAbsolute(path));

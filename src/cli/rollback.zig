@@ -550,6 +550,7 @@ fn dispatchCask(
     reconcileOutdatedSnapshot(ctx.io, allocator, db, .casks, token, target_pkg_version);
     output.info("{s} {s} {s}", .{ token, if (restore_current) "restored to" else "rolled back to", target_pkg_version });
     install_mod.warnSkippedLicense(&installer, token, install_sink_mod.terminal);
+    install_mod.warnMissingPkgSpec(&installer, token, target_pkg_version, install_sink_mod.terminal);
 }
 
 /// True while the row still names `version` and its files are still gone.
@@ -625,7 +626,7 @@ fn currentFilesGone(io: std.Io, allocator: std.mem.Allocator, db: *sqlite.Databa
         return error.Aborted;
     };
     // A failed copy or delete can leave an empty app directory. A pkg's probe
-    // dir is empty by design.
+    // dir holds only malt's own link records, never the payload.
     if (!gone and !is_pkg) gone = cask_mod.goneOrEmptyDir(io, probe);
     if (gone and hist == null) {
         notInCaskHistory(token, row.version());

@@ -1805,6 +1805,16 @@ pub fn warnSkippedLicense(installer: *const cask_mod.CaskInstaller, token: []con
     if (installer.license_skipped) sink.warn(skipped_license_fmt, .{token});
 }
 
+/// A pkg stays installed when a link fails after `installer` ran.
+pub fn warnIncompleteLinks(installer: *const cask_mod.CaskInstaller, token: []const u8, version: []const u8, sink: OutputSink) void {
+    if (installer.links_incomplete) sink.warn("{s} {s} is installed, but malt could not link all of its commands", .{ token, version });
+}
+
+/// A pkg put back with no record of its choices must not look like the original install.
+pub fn warnMissingPkgSpec(installer: *const cask_mod.CaskInstaller, token: []const u8, version: []const u8, sink: OutputSink) void {
+    if (installer.pkg_spec_missing) sink.warn("{s} {s} has no record of its installer choices or commands, so installer used its defaults and malt linked no commands", .{ token, version });
+}
+
 /// An empty install has a cause the user can read; any other error keeps its name.
 pub fn reportCaskInstallFailure(allocator: std.mem.Allocator, c: *const cask_mod.Cask, e: anyerror, sink: OutputSink) void {
     switch (e) {
@@ -2004,6 +2014,10 @@ fn installCask(
         sink.err("{s} requires macOS {s} {s}", .{ cask.token, req.op, req.version() });
         return InstallError.CaskNotFound;
     }
+    if (!cask.pkg_choices_valid) {
+        sink.err("{s} declares installer choices malt cannot apply", .{cask.token});
+        return InstallError.CaskNotFound;
+    }
 
     var artifact_type = cask.artifactType();
 
@@ -2132,6 +2146,7 @@ fn installCask(
     sink.success("{s} {s} installed", .{ cask.token, cask.version });
     warnSkippedWrappers(allocator, &cask, sink);
     warnSkippedLicense(&installer, cask.token, sink);
+    warnIncompleteLinks(&installer, cask.token, cask.version, sink);
     printCaskCaveats(allocator, prefix, &cask, app_path, sink);
 }
 
@@ -2991,6 +3006,33 @@ test "warnSkippedLicense speaks only when an install passed over a license" {
     warnSkippedLicense(&installer, "vault", cap.sink());
     try std.testing.expectEqual(@as(usize, 1), cap.lines.items.len);
     try std.testing.expect(std.mem.startsWith(u8, cap.lines.items[0], "vault comes with a license agreement"));
+}
+
+test "warnIncompleteLinks names the cask and version only when a link was left out" {
+    var installer: cask_mod.CaskInstaller = .init(std.testing.io, .empty, std.testing.allocator, undefined, "/p", "/c");
+    var cap: WarnCapture = .{};
+    defer cap.deinit();
+    warnIncompleteLinks(&installer, "sdk", "1.2", cap.sink());
+    try std.testing.expectEqual(@as(usize, 0), cap.lines.items.len);
+    installer.links_incomplete = true;
+    warnIncompleteLinks(&installer, "sdk", "1.2", cap.sink());
+    try std.testing.expectEqual(@as(usize, 1), cap.lines.items.len);
+    try std.testing.expectEqualStrings("sdk 1.2 is installed, but malt could not link all of its commands", cap.lines.items[0]);
+}
+
+test "warnMissingPkgSpec names the cask and version only when the pkg record is missing" {
+    var installer: cask_mod.CaskInstaller = .init(std.testing.io, .empty, std.testing.allocator, undefined, "/p", "/c");
+    var cap: WarnCapture = .{};
+    defer cap.deinit();
+    warnMissingPkgSpec(&installer, "sdk", "1.2", cap.sink());
+    try std.testing.expectEqual(@as(usize, 0), cap.lines.items.len);
+    installer.pkg_spec_missing = true;
+    warnMissingPkgSpec(&installer, "sdk", "1.2", cap.sink());
+    try std.testing.expectEqual(@as(usize, 1), cap.lines.items.len);
+    try std.testing.expectEqualStrings(
+        "sdk 1.2 has no record of its installer choices or commands, so installer used its defaults and malt linked no commands",
+        cap.lines.items[0],
+    );
 }
 
 test "printCaveats writes a header then one expanded line per text line" {

@@ -279,6 +279,27 @@ test "tapCaskArtifactKind: tar.gz formula archives stay on the keg path" {
 
 // ─── interpolateUrl ──────────────────────────────────────────────────
 
+test "interpolateUrl copies an unknown field verbatim and still expands the known ones" {
+    // A binary source carries `#{appdir}`, which a later pass rewrites.
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        "#{appdir}/Foo.app/foo-1.2.3",
+        install_args.interpolateUrl(&buf, "#{appdir}/Foo.app/foo-#{version}", "1.2.3", ""),
+    );
+    try testing.expectEqualStrings(
+        "https://e/1.2.3/#{unknown}/arm",
+        install_args.interpolateUrl(&buf, "https://e/#{version}/#{unknown}/#{arch}", "1.2.3", "arm"),
+    );
+}
+
+test "interpolateUrl keeps an unterminated #{ verbatim after an expanded field" {
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        "https://e/1.2.3/#{oops",
+        install_args.interpolateUrl(&buf, "https://e/#{version}/#{oops", "1.2.3", ""),
+    );
+}
+
 test "interpolateUrl substitutes #{version} and #{arch} together" {
     var buf: [256]u8 = undefined;
     const got = install_args.interpolateUrl(

@@ -1772,6 +1772,7 @@ fn materializeTapCask(
     sink.success("{s} {s} installed", .{ cask.token, cask.version });
     install_mod.warnSkippedWrappers(allocator, &cask, sink);
     install_mod.warnSkippedLicense(&installer, cask.token, sink);
+    install_mod.warnIncompleteLinks(&installer, cask.token, cask.version, sink);
     install_mod.printCaskCaveats(allocator, prefix_z, &cask, app_path, sink);
 }
 
@@ -2249,6 +2250,23 @@ test "a tap binary source carries the same interpolations as the url" {
     var buf: [512]u8 = undefined;
     try std.testing.expectEqualStrings("foo-1.2.3-arm64/foo", resolvedCaskBinary(&buf, rb, "1.2.3", "arm64").?);
     try std.testing.expect(resolvedCaskBinary(&buf, "cask \"x\" do\nend", "1", "arm64") == null);
+}
+
+test "a tap binary source keeps #{appdir} for the synthetic JSON while expanding #{version}" {
+    // `#{appdir}/` is rewritten later by buildSyntheticCaskJson, so the
+    // expander must pass it through and still expand the fields it knows.
+    const rb =
+        \\cask "foo" do
+        \\  version "1.2.3"
+        \\  app "Foo.app"
+        \\  binary "#{appdir}/Foo.app/Contents/MacOS/foo-#{version}"
+        \\end
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "#{appdir}/Foo.app/Contents/MacOS/foo-1.2.3",
+        resolvedCaskBinary(&buf, rb, "1.2.3", "arm64").?,
+    );
 }
 
 test "buildSyntheticCaskJson keeps a binary-only tap cask and an unusable target as before" {

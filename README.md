@@ -345,7 +345,7 @@ For local installs, malt reads these fields:
 
 Some blocks only name a plist that the formula installs (`name macos: "..."`). malt reads that plist from `<label>.plist` in the keg and makes a malt service from it. malt does not relocate the text in tap and local archives, so the plist must already contain the malt prefix. If the plist uses a launchd key that malt does not support, malt skips the plist and shows a warning with the key name. Keg-relative roots (`bin/"x"`, `libexec/"x"`) attach the plist to the Cellar path of the installed version. If the service must continue to work after `mt rollback`, use `opt_bin/"x"`. If you installed a keg before malt recognised its service, the next `mt install --force` or `mt upgrade` adds the service.
 
-malt does not evaluate `post_install` for local installs. If you need it, publish the formula to a tap and install it with `mt install user/tap/formula`. malt skips all content in `on_linux`, in a macOS-release block (`on_ventura :or_newer`), and in an `if MacOS.version` branch. If a package declares its download only there, malt refuses the package and does not guess. malt also refuses a `url` that uses an interpolation other than `#{version}` and `#{arch}`.
+malt does not evaluate `post_install` for local installs. If you need it, publish the formula to a tap and install it with `mt install user/tap/formula`. malt skips all content in `on_linux`, in a macOS-release block (`on_ventura :or_newer`), and in an `if MacOS.version` branch. If a package declares its download only there, malt refuses the package and does not guess. malt also refuses a `url` that uses an interpolation other than `#{version}`, `#{version.csv.first}`, `#{version.csv.second}` and `#{arch}`.
 
 The supported archive formats are `.tar.gz`, `.tgz`, `.tar.xz`, and `.zip`. The formula name comes from the basename of the file: `hello.rb` installs `hello`. This is a minimal compatible `.rb`:
 
@@ -570,6 +570,8 @@ mt untap --force user/repo                        # remove it anyway, keeping it
 ```
 
 The install resolves taps automatically (`mt install user/repo/formula`). Thus, `mt tap` is optional. Use it if you want the explicit Homebrew-style workflow.
+
+A tap cask can get its files from a subdirectory of a Git repository (`url_specs` with `only_path`). malt uses `/usr/bin/git` for this download, and that tool needs the Xcode Command Line Tools. If they are not installed, macOS shows the install dialog and the cask install fails. To install them, run `xcode-select --install`.
 
 #### Supported forges
 

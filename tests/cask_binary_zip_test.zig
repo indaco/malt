@@ -1290,13 +1290,20 @@ test "the conflict check screens only the links the install will create" {
     var installer = cask.CaskInstaller.init(io, .empty, testing.allocator, &db, fx.base, fx.p("cache"));
     try testing.expectError(error.LinkConflict, installer.checkLinkConflicts(&c));
 
-    // A pkg never links, whatever it declares.
+    // A pkg without a matching install root still skips bundle-relative sources.
     var pkg = try cask.parseCask(testing.allocator,
         \\{"token":"pad","name":["Pad"],"version":"1.0","url":"https://example.invalid/pad.pkg","sha256":"no_check",
         \\ "artifacts":[{"binary":["$APPDIR/Pad.app/Contents/MacOS/pad"],"target":"pad"}]}
     );
     defer pkg.deinit();
     try installer.checkLinkConflicts(&pkg);
+
+    var sdk = try cask.parseCask(testing.allocator,
+        \\{"token":"sdk","url":"https://example.invalid/sdk.pkg","artifacts":[{"pkg":["sdk.pkg"]},
+        \\{"uninstall":[{"delete":["/Applications/SDK"]}]},{"binary":["/Applications/SDK/bin/pad"]}]}
+    );
+    defer sdk.deinit();
+    try testing.expectError(error.LinkConflict, installer.checkLinkConflicts(&sdk));
 }
 
 test "an upgrade repoints the relative link at the new Caskroom copy and drops the old one" {

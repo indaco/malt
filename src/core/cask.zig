@@ -19,6 +19,7 @@ const sandbox = @import("dsl/sandbox.zig");
 const child_mod = @import("child.zig");
 const signals = @import("signals.zig");
 const cask_font = @import("cask_font.zig");
+const plist_mod = @import("services/plist.zig");
 const caveats_mod = @import("caveats.zig");
 const cask_variation = @import("../net/cask_variation.zig");
 const steps_mod = @import("post_install_steps.zig");
@@ -89,11 +90,15 @@ pub const Cask = struct {
     /// Borrowed from `parsed` when present.
     sha256: ?[]const u8,
     auto_updates: bool,
+    git_subtree: ?GitSubtree = null,
     container_type: ArtifactType = .unknown,
     /// Borrowed from `parsed` when present.
     nested_container: ?[]const u8 = null,
     /// False when `depends_on.macos` rules out the running macOS.
     os_supported: bool = true,
+    /// False when the pkg stanza holds choices installer cannot apply.
+    /// Parse still succeeds so `info` can show the cask; install refuses it.
+    pkg_choices_valid: bool = true,
     /// The `depends_on.macos` clause, borrowed from `parsed`, for the
     /// refusal message. Null only when the cask declares none, so it is
     /// always set when `os_supported` is false.
@@ -112,6 +117,7 @@ pub const Cask = struct {
     }
 
     pub fn artifactType(self: *const Cask) ArtifactType {
+        if (self.git_subtree != null) return .tar_gz;
         return if (self.container_type != .unknown) self.container_type else artifactTypeFromUrl(self.url);
     }
 };
@@ -153,6 +159,68 @@ fn parseFlightSteps(obj: std.json.ObjectMap) FlightSteps {
     return out;
 }
 
+/// Homebrew resolves artifact paths relative to url_specs.only_path.
+/// A branch and a tree path are distinct from Git revision expressions.
+const GitSubtree = struct {
+    branch: []const u8,
+    path: []const u8,
+    /// Set only from history: a rollback takes the commit it installed.
+    commit: ?[]const u8 = null,
+
+    fn parse(obj: std.json.ObjectMap, url: []const u8) !?GitSubtree {
+        if (!std.mem.endsWith(u8, url, ".git")) return null;
+        const specs = obj.get("url_specs") orelse return null;
+        if (specs != .object or !specs.object.contains("only_path")) return null;
+        if (!std.mem.startsWith(u8, url, "https://") or path_component.hasControlByte(url) or
+            specs.object.contains("revision") or specs.object.contains("tag")) return error.ParseFailed;
+        const branch = getStr(specs.object, "branch") orelse return error.ParseFailed;
+        const path = getStr(specs.object, "only_path") orelse return error.ParseFailed;
+        if (!path_component.isRelativeSubpath(branch) or branch[0] == '-' or
+            !path_component.isRelativeSubpath(path) or path_component.hasControlByte(path)) return error.ParseFailed;
+        for (branch) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "-._/", c) == null)
+            return error.ParseFailed;
+        var parts = std.mem.splitScalar(u8, path, '/');
+        while (parts.next()) |part| if (std.mem.eql(u8, part, ".")) return error.ParseFailed;
+        return .{ .branch = branch, .path = path };
+    }
+};
+
+/// A full object name as git writes it (SHA-1 or SHA-256). Anything else
+/// would reach git's argv as a revision expression or an option.
+fn isCommitId(s: []const u8) bool {
+    if (s.len != 40 and s.len != 64) return false;
+    for (s) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return false;
+    return true;
+}
+
+/// The commit `refs/heads/<branch>` names in the bare repo at `dir`. A loose
+/// ref wins over packed-refs, as in git; a depth-1 clone writes only the latter.
+fn readBranchCommit(io: std.Io, allocator: std.mem.Allocator, dir: []const u8, branch: []const u8, out: *[64]u8) ![]const u8 {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const loose = try std.mem.print(&buf, "{s}/refs/heads/{s}", .{ dir, branch });
+    if (std.Io.Dir.cwd().readFileAlloc(io, loose, allocator, .limited(256))) |bytes| {
+        defer allocator.free(bytes);
+        return copyCommit(std.mem.trimEnd(u8, bytes, "\n"), out);
+    } else |err| if (err != error.FileNotFound) return err;
+    const packed_path = try std.mem.print(&buf, "{s}/packed-refs", .{dir});
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, packed_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(bytes);
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        const sp = std.mem.findScalar(u8, line, ' ') orelse continue;
+        const name = line[sp + 1 ..];
+        if (std.mem.startsWith(u8, name, "refs/heads/") and std.mem.eql(u8, name["refs/heads/".len..], branch))
+            return copyCommit(line[0..sp], out);
+    }
+    return error.GitRefMissing;
+}
+
+fn copyCommit(id: []const u8, out: *[64]u8) ![]const u8 {
+    if (!isCommitId(id)) return error.GitRefMalformed;
+    @memcpy(out[0..id.len], id);
+    return out[0..id.len];
+}
+
 /// Parse cask JSON from Homebrew API, resolved for the running macOS.
 pub fn parseCask(allocator: std.mem.Allocator, json_bytes: []const u8) !Cask {
     return parseCaskWithMajor(allocator, json_bytes, cask_variation.runningMacosMajor());
@@ -178,6 +246,7 @@ pub fn parseCaskWithMajor(allocator: std.mem.Allocator, json_bytes: []const u8, 
     if (macos_major) |major| try overlayVariation(parsed.arena.allocator(), obj, major);
 
     const token = getStr(obj.*, "token") orelse return CaskError.ParseFailed;
+    const url = getStr(obj.*, "url") orelse return CaskError.ParseFailed;
     const version = getStr(obj.*, "version") orelse "unknown";
     // `token` and `version` are interpolated verbatim into Caskroom,
     // cache, and mount paths, so a value that escapes its own path
@@ -217,13 +286,15 @@ pub fn parseCaskWithMajor(allocator: std.mem.Allocator, json_bytes: []const u8, 
         .version = version,
         .desc = getStr(obj.*, "desc") orelse "",
         .homepage = getStr(obj.*, "homepage") orelse "",
-        .url = getStr(obj.*, "url") orelse return CaskError.ParseFailed,
+        .url = url,
+        .git_subtree = try GitSubtree.parse(obj.*, url),
         .sha256 = getStr(obj.*, "sha256"),
         .auto_updates = getBool(obj.*, "auto_updates") orelse false,
         .container_type = if (container) |c| if (getStr(c, "type")) |tag| artifactTypeFromTag(tag) else .unknown else .unknown,
         .nested_container = nested,
         .os_supported = cask_variation.osSupported(requirement, macos_major),
         .os_requirement = requirement,
+        .pkg_choices_valid = if (pkgChoices(obj.*, null)) |_| true else |_| false,
         .flight_steps = parseFlightSteps(obj.*),
         .caveats = caveats_mod.blankToNull(getStr(obj.*, "caveats")),
         .parsed = parsed,
@@ -571,7 +642,7 @@ pub const ArtifactType = enum { dmg, zip, pkg, tar_gz, tar_xz, unknown };
 pub const cache_extensions = [_][]const u8{ ".dmg", ".zip", ".pkg", ".tar.gz", ".tar.xz" };
 
 /// Per-version stanza sidecars that travel with the artefact and go with it.
-pub const sidecar_extensions = [_][]const u8{ ".fonts", ".binaries" };
+pub const sidecar_extensions = [_][]const u8{ ".fonts", ".binaries", ".pkg-spec", ".git-spec" };
 
 /// Canonical suffix a downloaded artefact is staged under. Aliases collapse
 /// here (`.tgz` stages as `.tar.gz`) so the sweep only has to know one name
@@ -1032,6 +1103,54 @@ fn deleteAppTree(io: std.Io, path: []const u8) void {
     std.Io.Dir.cwd().deleteTree(io, path) catch {};
 }
 
+/// Only a PKG may link out of its staging area. Require a specific install
+/// tree declared by the cask, never all of /Applications or a sibling tree.
+fn pkgBinaryRoot(obj: std.json.ObjectMap, source: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, source, "/Applications/")) return null;
+    _ = firstArtifactArray(obj, "pkg") orelse return null;
+    const uninstall = firstArtifactArray(obj, "uninstall") orelse return null;
+    if (uninstall.items.len == 0 or uninstall.items[0] != .object) return null;
+    const deletes = uninstall.items[0].object.get("delete") orelse return null;
+    const roots = if (deletes == .array) deletes.array.items else &[_]std.json.Value{deletes};
+    if (!path_component.isRelativeSubpath(source[1..]) or
+        path_component.hasControlByte(source) or std.mem.find(u8, source, "/./") != null) return null;
+    for (roots) |candidate| {
+        if (candidate != .string) continue;
+        const root = candidate.string;
+        if (root.len > "/Applications/".len and root.len < source.len and
+            source[root.len] == '/' and std.mem.startsWith(u8, source, root)) return root;
+    }
+    return null;
+}
+
+/// Only selected component changes are supported. Never silently fall back
+/// to installer defaults when a recipe supplied malformed choices.
+fn pkgChoices(obj: std.json.ObjectMap, writer: ?*std.Io.Writer) !bool {
+    const pkg = firstArtifactArray(obj, "pkg") orelse return false;
+    if (pkg.items.len < 2 or pkg.items[1] != .object) return false;
+    const choices = pkg.items[1].object.get("choices") orelse return false;
+    if (choices == .null) return false;
+    if (choices != .array) return error.ParseFailed;
+    if (choices.array.items.len == 0) return false;
+    if (writer) |w| try w.writeAll("<?xml version=\"1.0\"?><plist version=\"1.0\"><array>");
+    for (choices.array.items) |item| {
+        if (item != .object) return error.ParseFailed;
+        const id = getStr(item.object, "choiceIdentifier") orelse return error.ParseFailed;
+        const attr = getStr(item.object, "choiceAttribute") orelse return error.ParseFailed;
+        const value = item.object.get("attributeSetting") orelse return error.ParseFailed;
+        if (id.len == 0 or path_component.hasControlByte(id) or !std.mem.eql(u8, attr, "selected") or
+            value != .integer or (value.integer != 0 and value.integer != 1)) return error.ParseFailed;
+        if (writer) |w| {
+            try w.writeAll("<dict><key>choiceIdentifier</key><string>");
+            try plist_mod.writeEscaped(w, id);
+            try w.writeAll("</string><key>choiceAttribute</key><string>selected</string>");
+            try w.print("<key>attributeSetting</key><integer>{d}</integer></dict>", .{value.integer});
+        }
+    }
+    if (writer) |w| try w.writeAll("</array></plist>");
+    return true;
+}
+
 /// Reject any `app`, `binary` or `command_wrapper` artifact string that would
 /// escape the directory it is resolved against. Only the artifact kinds malt
 /// actually turns into paths are screened: `font` has its own sanitizer in
@@ -1064,6 +1183,9 @@ fn validateArtifactPaths(obj: std.json.ObjectMap) CaskError!void {
         if (art.get("binary")) |val| if (val == .array) {
             for (val.array.items, 0..) |entry, i| switch (entry) {
                 .string => |s| {
+                    // The pkg stanza decides, not the URL: many pkg URLs name
+                    // no file and resolve their type on download.
+                    if (i == 0 and pkgBinaryRoot(obj, s) != null) continue;
                     const rel = if (std.mem.startsWith(u8, s, homebrew_prefix_var))
                         s[homebrew_prefix_var.len..]
                     else
@@ -1449,11 +1571,23 @@ pub const CaskInstaller = struct {
     /// user already had, so a link that cannot be created is reported
     /// rather than paid for with the bundle.
     restoring: bool = false,
+    /// The commit the last git subtree fetch archived; `.git-spec` records it.
+    git_commit_buf: [64]u8 = undefined,
+    git_commit_len: usize = 0,
     /// Set by an upgrade before it puts the old version back. The old
     /// version is already gone, so a Ctrl-C does not stop the attach. A
     /// rollback keeps its current version, so it stops at a Ctrl-C.
     put_back: bool = false,
     links_incomplete: bool = false,
+    /// A pkg put back from history with no `.pkg-spec`: installer used its
+    /// defaults and no command was linked. The caller warns.
+    pkg_spec_missing: bool = false,
+    /// Runs `sudo installer`; a test swaps it so no package reaches the host.
+    pkg_run: *const fn (std.Io, []const []const u8) child_mod.ChildError!void = child_mod.runOrFailInherit,
+    /// Runs `git` for a subtree fetch; a test swaps it so nothing dials out.
+    git_run: *const fn (std.Io, std.mem.Allocator, []const []const u8, *const std.process.Environ.Map) child_mod.ChildError!void = child_mod.runOrFailEnv,
+    /// Largest git archive accepted, as for an HTTP download; a test lowers it.
+    git_archive_budget: u64 = 2 * 1024 * 1024 * 1024,
     /// Mirrors `ctx.offline` from the cli/ caller. Threaded onto the
     /// internal HttpClient so a download miss surfaces `OfflineRequired`
     /// instead of stalling on connect.
@@ -1584,6 +1718,7 @@ pub const CaskInstaller = struct {
             // this must not reach the user wearing a transient error's name.
             error.InsecureUrlScheme => return CaskError.InsecureOrigin,
             error.WatchdogSpawnFailed => return CaskError.DownloadLocalResourceExhausted,
+            error.UserInterrupted => return CaskError.UserInterrupted,
             else => return CaskError.DownloadFailed,
         };
         const cache_path = fetched.path;
@@ -1688,6 +1823,9 @@ pub const CaskInstaller = struct {
         const artifact_type = self.artifact_type_override orelse cask.artifactType();
         if (artifact_type == .unknown) return CaskError.InstallFailed;
         if (self.caskroomLinked(cask)) return CaskError.InstallFailed;
+        // Before the download: installer would fall back to its defaults.
+        if (!cask.pkg_choices_valid) return CaskError.ParseFailed;
+        self.links_incomplete = false;
 
         self.sweepStaleImages();
 
@@ -1723,7 +1861,7 @@ pub const CaskInstaller = struct {
                 // No staging for a package: upstream's staged_path is the
                 // Caskroom dir the .pkg would sit in.
                 try self.preflight(cask, null);
-                break :blk self.installPkg(cache_path) catch return CaskError.InstallFailed;
+                break :blk self.installPkg(cache_path, cask) catch return CaskError.InstallFailed;
             },
             .tar_gz, .tar_xz => self.installTarball(cache_path, app_dir, cask, artifact_type) catch |e| return installError(e),
             .unknown => return CaskError.InstallFailed,
@@ -1731,8 +1869,9 @@ pub const CaskInstaller = struct {
         errdefer self.allocator.free(app_path);
 
         // An app cask's helpers are linked once its bundle is in place,
-        // whatever container it came in. A pkg, a font cask and a binary-only
-        // cask (which returns its first link) have nothing left to link.
+        // whatever container it came in. A pkg links inside installPkg; a font
+        // cask and a binary-only cask (which returns its first link) have
+        // nothing left to link.
         var bin_dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const bin_dir = std.mem.print(&bin_dir_buf, "{s}/bin/", .{self.prefix}) catch return CaskError.InstallFailed;
         const placed_bundle = artifact_type != .pkg and
@@ -1759,7 +1898,13 @@ pub const CaskInstaller = struct {
         // rollback re-links offline without the cask JSON. Best-effort, as
         // with the history row: a lost sidecar only degrades that rollback.
         // A record that just failed to link is not worth keeping.
-        if (!self.links_incomplete) self.writeLinkedBinarySpec(cask) catch {};
+        if (artifact_type == .pkg) {
+            // The binary sources need their declared roots, and a rollback
+            // must use this version's component selection.
+            if (!self.restoring) self.writePkgSpec(cask) catch {};
+        } else if (!self.links_incomplete) self.writeLinkedBinarySpec(cask) catch {};
+        // A rollback rebuilds the cask from history, which has no url_specs.
+        if (cask.git_subtree != null and !self.restoring) self.writeGitSpec(cask) catch {};
 
         // History row for `mt rollback <cask> --list / --to`. Best-effort:
         // a failed history insert must not undo a successful install.
@@ -1817,10 +1962,8 @@ pub const CaskInstaller = struct {
     /// upgrade can ask before it removes the old version.
     pub fn checkLinkConflicts(self: *CaskInstaller, cask: *const Cask) CaskError!void {
         self.linked_len = 0;
-        // Only the stanzas the install will link are screened: a pkg and a
-        // font cask link none.
+        // A font cask links no binaries.
         const obj = cask.parsed.value.object;
-        if ((self.artifact_type_override orelse cask.artifactType()) == .pkg) return;
         if (try cask_font.collectFontArtifacts(self.allocator, obj)) |fonts| {
             self.allocator.free(fonts);
             return;
@@ -1852,6 +1995,8 @@ pub const CaskInstaller = struct {
         else
             null;
         for (entries) |e| {
+            if ((self.artifact_type_override orelse cask.artifactType()) == .pkg and
+                (e.wrapper != null or pkgBinaryRoot(obj, e.source) == null)) continue;
             const name = e.target orelse std.Io.Dir.path.basename(e.source);
             var link_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const link_path = std.mem.print(&link_buf, "{s}/bin/{s}", .{ self.prefix, name }) catch return CaskError.InstallFailed;
@@ -1963,6 +2108,9 @@ pub const CaskInstaller = struct {
         else
             false;
 
+        // The file stays for the install pass, but the old links go now: the
+        // Caskroom wipe below removes the anchors they point at.
+        if (spared) self.removeOwnedLinks(token, version_buf[0..version_len], null, null);
         if (app_path_len > 0 and !spared) {
             const app_path = app_path_buf[0..app_path_len];
 
@@ -2121,14 +2269,29 @@ pub const CaskInstaller = struct {
             return CaskError.InstallFailed;
         defer meta.deinit(self.allocator);
 
-        // Parse "{}" so the synthetic Cask carries a valid (empty)
-        // ObjectMap — `parseAppName` falls through to `findAppInDir`,
-        // which is the same fallback shape used for any cask whose API
-        // payload didn't ship an explicit `app:` artifact. The Parsed
-        // value owns its own arena; one `deinit` releases everything.
-        var parsed_empty = std.json.parseFromSlice(std.json.Value, self.allocator, "{}", .{}) catch
-            return CaskError.OutOfMemory;
-        defer parsed_empty.deinit();
+        const spec = if (at == .pkg) self.readPkgSpec(token, row.version) catch
+            return CaskError.InstallFailed else null;
+        defer if (spec) |bytes| self.allocator.free(bytes);
+        self.pkg_spec_missing = at == .pkg and spec == null;
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, spec orelse "{}", .{}) catch
+            return CaskError.ParseFailed;
+        defer parsed.deinit();
+        if (parsed.value != .object) return CaskError.ParseFailed;
+        // Without its recorded branch and path, a subtree cask would be
+        // fetched as a plain GET of the repository URL.
+        var git_spec: ?std.json.Parsed(std.json.Value) = null;
+        defer if (git_spec) |*g| g.deinit();
+        if (std.mem.endsWith(u8, row.url, ".git")) {
+            git_spec = (self.readGitSpec(token, row.version) catch return CaskError.InstallFailed) orelse
+                return CaskError.InstallFailed;
+        }
+        if (spec != null) {
+            try validateArtifactPaths(parsed.value.object);
+            _ = pkgChoices(parsed.value.object, null) catch return CaskError.ParseFailed;
+            // The recorded stanzas are this version's own; an upgrade's
+            // stand-in names the version that just failed.
+            self.binary_entries_override = null;
+        }
 
         var synthetic: Cask = .{
             .token = row.token,
@@ -2139,8 +2302,17 @@ pub const CaskInstaller = struct {
             .url = row.url,
             .sha256 = if (row.sha256) |s| s else null,
             .auto_updates = meta.auto_updates,
-            .parsed = parsed_empty,
+            .parsed = parsed,
         };
+        if (git_spec) |g| {
+            if (g.value != .object) return CaskError.ParseFailed;
+            synthetic.git_subtree = (GitSubtree.parse(g.value.object, row.url) catch return CaskError.ParseFailed) orelse
+                return CaskError.InstallFailed;
+            // The branch has moved on since; only the commit is this version.
+            const commit = getStr(g.value.object, "commit") orelse return CaskError.ParseFailed;
+            if (!isCommitId(commit)) return CaskError.ParseFailed;
+            synthetic.git_subtree.?.commit = commit;
+        }
         // The target version's own steps are not on record; the ones the
         // current install stored are the best guide for its later uninstall.
         // Read now, attached only after the install below: they are recorded,
@@ -2159,7 +2331,7 @@ pub const CaskInstaller = struct {
         if (spec_opt) |*s| self.font_entries_override = s.entries;
         defer self.font_entries_override = null;
         // A caller's stand-in stays when the version predates the sidecar.
-        var bin_spec_opt = self.readBinarySpec(row.token, row.version) catch null;
+        var bin_spec_opt = if (at == .pkg) null else self.readBinarySpec(row.token, row.version) catch null;
         defer if (bin_spec_opt) |*s| s.deinit(self.allocator);
         if (bin_spec_opt) |*s| self.binary_entries_override = s.entries;
         defer self.binary_entries_override = null;
@@ -2246,7 +2418,90 @@ pub const CaskInstaller = struct {
         return self.allocator.print("{s}/Cask/{s}-{s}{s}", .{ self.cache_dir, token, version, ext });
     }
 
+    /// A bare partial clone and an archive of one tree avoid a checkout
+    /// and feed the normal cache, digest, extraction and rollback paths.
+    /// The developer tools location and a proxy are all git keeps from the
+    /// caller's environment.
+    const git_env_passthrough = [_][]const u8{ "DEVELOPER_DIR", "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY" };
+
+    fn downloadGitSubtree(self: *CaskInstaller, url: []const u8, spec: GitSubtree, dest: []const u8) !void {
+        if (self.offline) return error.OfflineRequired;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const dir = try self.freshTempDir(&buf, "git", "repo");
+        defer std.Io.Dir.cwd().deleteTree(self.io, dir) catch {};
+        // A tap picks this URL, so git reads none of the user's config, hooks
+        // or GIT_* variables, and never stops to prompt.
+        var env = std.process.Environ.Map.init(self.allocator);
+        defer env.deinit();
+        try env.put("HOME", dir);
+        try env.put("PATH", "/usr/bin:/bin");
+        try env.put("GIT_CONFIG_NOSYSTEM", "1");
+        try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+        try env.put("GIT_TERMINAL_PROMPT", "0");
+        for (git_env_passthrough) |name| {
+            if (std.process.Environ.getPosix(self.environ, name)) |v| try env.put(name, v);
+        }
+        // std has no git client, so the system tool is the interface here.
+        const git = [_][]const u8{ system_tools.git, "-C", dir } ++ [_][]const u8{
+            "-c", "protocol.allow=never",
+            "-c", "protocol.https.allow=always",
+            "-c", "http.followRedirects=false",
+            "-c", "http.sslVerify=true",
+            "-c", "core.hooksPath=/dev/null",
+            "-c", "credential.helper=",
+            "-c", "credential.interactive=false",
+            // Below 1 KiB/s for 30 s ends the transfer instead of hanging.
+            "-c", "http.lowSpeedLimit=1024",
+            "-c", "http.lowSpeedTime=30",
+        };
+        const commit = if (spec.commit) |pinned| commit: {
+            try self.runGit(&(git ++ [_][]const u8{ "init", "--quiet", "--bare" }), &env);
+            try self.runGit(&(git ++ [_][]const u8{ "remote", "add", "origin", url }), &env);
+            // No fallback to the branch: its tip is another version.
+            try self.runGit(&(git ++ [_][]const u8{ "fetch", "--quiet", "--depth=1", "--filter=blob:none", "origin", pinned }), &env);
+            break :commit pinned;
+        } else commit: {
+            try self.runGit(&(git ++ [_][]const u8{
+                "clone", "--quiet", "--bare", "--depth=1", "--filter=blob:none", "--single-branch", "--branch", spec.branch, "--", url, ".",
+            }), &env);
+            const tip = try readBranchCommit(self.io, self.allocator, dir, spec.branch, &self.git_commit_buf);
+            self.git_commit_len = tip.len;
+            break :commit tip;
+        };
+        // The commit, not the branch name, so the archive is what is recorded.
+        const tree = try self.allocator.print("{s}:{s}", .{ commit, spec.path });
+        defer self.allocator.free(tree);
+        // Beside the cache entry, so the final rename never crosses a volume.
+        // git opens its output by path and follows links, so the file goes in
+        // a fresh 0700 dir where nobody else can plant one.
+        var nonce: [16]u8 = undefined;
+        self.io.randomSecure(&nonce) catch return error.InstallFailed;
+        const part_dir = try self.allocator.print("{s}.part-{s}", .{ dest, std.fmt.bytesToHex(nonce, .lower) });
+        defer self.allocator.free(part_dir);
+        try std.Io.Dir.createDirAbsolute(self.io, part_dir, std.Io.File.Permissions.fromMode(0o700));
+        defer std.Io.Dir.cwd().deleteTree(self.io, part_dir) catch {};
+        const part = try self.allocator.print("{s}/payload.tar.gz", .{part_dir});
+        defer self.allocator.free(part);
+        const output = try self.allocator.print("--output={s}", .{part});
+        defer self.allocator.free(output);
+        try self.runGit(&(git ++ [_][]const u8{ "archive", "--format=tar.gz", output, tree }), &env);
+        const size = (try std.Io.Dir.cwd().statFile(self.io, part, .{})).size;
+        if (size > self.git_archive_budget) return error.ArchiveTooLarge;
+        try atomic.atomicRename(self.io, self.allocator, part, dest);
+    }
+
+    /// git shares the terminal's process group, so Ctrl-C ends it first; its
+    /// failed exit is then the interrupt, not a failed fetch.
+    fn runGit(self: *CaskInstaller, argv: []const []const u8, env: *const std.process.Environ.Map) !void {
+        self.git_run(self.io, self.allocator, argv, env) catch |e| {
+            if (signals.isInterrupted()) return error.UserInterrupted;
+            return e;
+        };
+    }
+
     fn downloadToCache(self: *CaskInstaller, cask: *const Cask, cache_dir: []const u8, progress: ?client_mod.ProgressCallback) !CachedArtifact {
+        // One installer runs a whole batch: never record another cask's commit.
+        self.git_commit_len = 0;
         const resolved = self.artifact_type_override orelse cask.artifactType();
         const ext_str = artifactExtension(resolved);
         // Per-version filename so older versions' artefacts survive a
@@ -2265,6 +2520,11 @@ pub const CaskInstaller = struct {
             client_mod.HttpClient.requireSecureOrigin(cask.url, .digest_pinned) catch break :reuse;
             verifyFileSha256(self.io, dest, cask.sha256) catch break :reuse;
             return .{ .path = dest, .verified = true };
+        }
+
+        if (cask.git_subtree) |spec| {
+            try self.downloadGitSubtree(cask.url, spec, dest);
+            return .{ .path = dest, .verified = false };
         }
 
         // Download via HTTP client
@@ -2713,6 +2973,45 @@ pub const CaskInstaller = struct {
         return std.mem.print(buf, "{s}/Cask/{s}-{s}{s}", .{ self.cache_dir, token, version, ext });
     }
 
+    fn writePkgSpec(self: *CaskInstaller, cask: *const Cask) !void {
+        const artifacts = cask.parsed.value.object.get("artifacts") orelse return;
+        const bytes = try std.json.Stringify.valueAlloc(self.allocator, .{ .url = cask.url, .artifacts = artifacts }, .{});
+        defer self.allocator.free(bytes);
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        try atomic.atomicWriteFile(self.io, try self.specPath(cask.token, cask.version, ".pkg-spec", &buf), bytes);
+    }
+
+    fn readPkgSpec(self: *CaskInstaller, token: []const u8, version: []const u8) !?[]u8 {
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try self.specPath(token, version, ".pkg-spec", &buf);
+        return std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => null, // History recorded before PKG sidecars.
+            else => return err,
+        };
+    }
+
+    fn writeGitSpec(self: *CaskInstaller, cask: *const Cask) !void {
+        const url_specs = cask.parsed.value.object.get("url_specs") orelse return;
+        // Served from the cache: no commit is known, so no rollback is offered.
+        if (self.git_commit_len == 0) return;
+        const commit = self.git_commit_buf[0..self.git_commit_len];
+        const bytes = try std.json.Stringify.valueAlloc(self.allocator, .{ .url_specs = url_specs, .commit = commit }, .{});
+        defer self.allocator.free(bytes);
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        try atomic.atomicWriteFile(self.io, try self.specPath(cask.token, cask.version, ".git-spec", &buf), bytes);
+    }
+
+    fn readGitSpec(self: *CaskInstaller, token: []const u8, version: []const u8) !?std.json.Parsed(std.json.Value) {
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try self.specPath(token, version, ".git-spec", &buf);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(64 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer self.allocator.free(bytes);
+        return try std.json.parseFromSlice(std.json.Value, self.allocator, bytes, .{ .allocate = .alloc_always });
+    }
+
     /// Record the stanzas this install linked, so a rollback re-links them
     /// offline. Rollback's own override is recorded back as-is.
     fn writeLinkedBinarySpec(self: *CaskInstaller, cask: *const Cask) !void {
@@ -2950,7 +3249,11 @@ pub const CaskInstaller = struct {
             const root_kind: BinaryRoot = if (in_bundle) .bundle else .caskroom;
             const name = e.target orelse std.Io.Dir.path.basename(e.source);
             if (path_component.isPathComponent(name)) self.noteReplacedLink(&replaced, name);
-            const link = if (e.wrapper) |options|
+            const link = if ((self.artifact_type_override orelse cask.artifactType()) == .pkg) pkg: {
+                if (e.wrapper != null) continue;
+                const dir = pkgBinaryRoot(cask.parsed.value.object, e.source) orelse continue;
+                break :pkg try self.linkPkgBinary(cask.token, caskroom_ver, dir, e.source, name);
+            } else if (e.wrapper) |options|
                 try self.linkCommandWrapper(cask.token, caskroom_ver, root, root_kind, e.source, name, options)
             else
                 try self.linkCaskBinary(cask.token, root, root_kind, e.source, name);
@@ -3074,6 +3377,33 @@ pub const CaskInstaller = struct {
         // chmod may fail on FUSE/NFS mounts; symlink still works if bit was set.
         source.file.setPermissions(self.io, std.Io.File.Permissions.fromMode(0o755)) catch {};
 
+        return self.placeBinLink(cask_token, root, source.path, link_name);
+    }
+
+    /// PKG payloads can be root-owned. Open read-only, never chmod, and
+    /// anchor the link in the version directory for the usual ownership checks.
+    fn linkPkgBinary(self: *CaskInstaller, token: []const u8, room: []const u8, root: []const u8, path: []const u8, name: []const u8) ![]const u8 {
+        if (!path_component.isPathComponent(name) or path_component.hasControlByte(name)) return error.InstallFailed;
+        var source = try confined_source.openFile(self.io, self.allocator, root, path, .read_only);
+        defer source.deinit(self.io);
+        if (!confined_source.pathHasPrefix(source.path, root) or
+            (try source.file.stat(self.io)).permissions.toMode() & 0o111 == 0) return error.InstallFailed;
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const real_room = try std.Io.Dir.realPathFileAbsoluteAlloc(self.io, room, self.allocator);
+        defer self.allocator.free(real_room);
+        const anchor = try std.mem.print(&buf, "{s}/.pkg-{s}", .{ real_room, name });
+        std.Io.Dir.symLinkAbsolute(self.io, source.path, anchor, .{}) catch |err| {
+            if (err != error.PathAlreadyExists) return err;
+            var old_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const n = try std.Io.Dir.readLinkAbsolute(self.io, anchor, &old_buf);
+            if (!std.mem.eql(u8, old_buf[0..n], source.path)) return error.InstallFailed;
+            return self.placeBinLink(token, room, anchor, name);
+        };
+        errdefer std.Io.Dir.deleteFileAbsolute(self.io, anchor) catch {};
+        return self.placeBinLink(token, room, anchor, name);
+    }
+
+    fn placeBinLink(self: *CaskInstaller, cask_token: []const u8, root: []const u8, target: []const u8, link_name: []const u8) ![]const u8 {
         // The link name is one entry in `<prefix>/bin`; a `target` carrying a
         // separator would delete and re-create somewhere else entirely.
         if (!path_component.isPathComponent(link_name)) return error.InstallFailed;
@@ -3090,7 +3420,7 @@ pub const CaskInstaller = struct {
         // entry may have changed hands since.
         if (self.binEntryOwner(cask_token, root, link_path) == .foreign) return self.linkConflict(link_path);
         std.Io.Dir.cwd().deleteFile(self.io, link_path) catch {};
-        std.Io.Dir.symLinkAbsolute(self.io, source.path, link_path, .{}) catch return error.InstallFailed;
+        std.Io.Dir.symLinkAbsolute(self.io, target, link_path, .{}) catch return error.InstallFailed;
         return link_path;
     }
 
@@ -3181,13 +3511,29 @@ pub const CaskInstaller = struct {
         return self.linkResolvedBinary(token, caskroom, path, name);
     }
 
-    fn installPkg(self: *CaskInstaller, pkg_path: []const u8) ![]const u8 {
+    fn installPkg(self: *CaskInstaller, pkg_path: []const u8, cask: *const Cask) ![]const u8 {
         // The CLI gate already refused off a TTY and took the user's
         // confirmation, so sudo here has a terminal to prompt on. Inherit
         // stdio (not the captured `run`) so the password prompt and the
         // installer's progress reach the user live, not as a post-mortem dump.
         const argv = [_][]const u8{ system_tools.sudo, system_tools.installer, "-pkg", pkg_path, "-target", "/" };
-        child_mod.runOrFailInherit(self.io, &argv) catch return error.InstallFailed;
+        var xml: std.Io.Writer.Allocating = .init(self.allocator);
+        defer xml.deinit();
+        if (try pkgChoices(cask.parsed.value.object, &xml.writer)) {
+            var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const dir = try self.freshTempDir(&tmp_buf, "choices", cask.token);
+            defer std.Io.Dir.cwd().deleteTree(self.io, dir) catch {};
+            const path = try self.allocator.print("{s}/choices.plist", .{dir});
+            defer self.allocator.free(path);
+            try cask_font.writeManifest(self.io, path, xml.written());
+            try self.pkg_run(self.io, &(argv ++ [_][]const u8{ "-applyChoiceChangesXML", path }));
+        } else try self.pkg_run(self.io, &argv);
+        try self.recordCaskroom(cask);
+        // The package is on the host now; failing here would leave it with
+        // no record to uninstall or roll back.
+        self.linkPlacedBinaries(cask, pkg_path) catch {
+            self.links_incomplete = true;
+        };
         // PKG installs don't have a single app path — record the pkg location
         return self.allocator.print("{s}", .{pkg_path}) catch return error.OutOfMemory;
     }
@@ -4108,6 +4454,92 @@ test "parseCask accepts the artifact shapes real casks use" {
     for (ok) |json| {
         var cask = try parseCask(a, json);
         cask.deinit();
+    }
+}
+
+var git_ref_seq: std.atomic.Value(u32) = .init(0);
+
+/// A bare repo holding `loose` as refs/heads/main (when set) and `packed_refs`.
+fn gitRefRepo(a: std.mem.Allocator, loose: ?[]const u8, packed_refs: ?[]const u8) ![]const u8 {
+    const io = std.Options.debug_io;
+    const dir = try a.print("/tmp/malt_git_ref_{d}_{d}", .{ std.c.getpid(), git_ref_seq.fetchAdd(1, .monotonic) });
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, try a.print("{s}/refs/heads", .{dir}));
+    if (loose) |l| try atomic.atomicWriteFile(io, try a.print("{s}/refs/heads/main", .{dir}), l);
+    if (packed_refs) |pr| try atomic.atomicWriteFile(io, try a.print("{s}/packed-refs", .{dir}), pr);
+    return dir;
+}
+
+test "readBranchCommit takes the branch line from packed-refs, past comments, peeled tags and look-alike names" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try gitRefRepo(a, null,
+        \\# pack-refs with: peeled fully-peeled sorted
+        \\1111111111111111111111111111111111111111 refs/heads/main-old
+        \\2222222222222222222222222222222222222222 refs/tags/main
+        \\^3333333333333333333333333333333333333333
+        \\4444444444444444444444444444444444444444 refs/remotes/origin/main
+        \\7fd1a60b01f91b314f59955a4e4d4e80d8edf11d refs/heads/main
+        \\
+    );
+    defer std.Io.Dir.cwd().deleteTree(std.Options.debug_io, dir) catch {};
+    var out: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("7fd1a60b01f91b314f59955a4e4d4e80d8edf11d", try readBranchCommit(std.Options.debug_io, a, dir, "main", &out));
+}
+
+test "readBranchCommit prefers a loose ref over packed-refs, as git does" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try gitRefRepo(a, "553c2077f0edc3d5dc5d17262f6aa498e69d6f8e\n", "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d refs/heads/main\n");
+    defer std.Io.Dir.cwd().deleteTree(std.Options.debug_io, dir) catch {};
+    var out: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("553c2077f0edc3d5dc5d17262f6aa498e69d6f8e", try readBranchCommit(std.Options.debug_io, a, dir, "main", &out));
+}
+
+test "readBranchCommit accepts a SHA-256 object name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const dir = try gitRefRepo(a, null, id ++ " refs/heads/main\n");
+    defer std.Io.Dir.cwd().deleteTree(std.Options.debug_io, dir) catch {};
+    var out: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(id, try readBranchCommit(std.Options.debug_io, a, dir, "main", &out));
+}
+
+test "readBranchCommit refuses a missing branch and an id that is not a full object name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Options.debug_io;
+    var out: [64]u8 = undefined;
+    const none = try gitRefRepo(a, null, "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d refs/heads/other\n");
+    defer std.Io.Dir.cwd().deleteTree(io, none) catch {};
+    try std.testing.expectError(error.GitRefMissing, readBranchCommit(io, a, none, "main", &out));
+    const no_file = try gitRefRepo(a, null, null);
+    defer std.Io.Dir.cwd().deleteTree(io, no_file) catch {};
+    try std.testing.expectError(error.FileNotFound, readBranchCommit(io, a, no_file, "main", &out));
+    const bad = [_][]const u8{
+        "7fd1a60b01f91b314f59955a4e4d4e80d8edf11", // 39
+        "7fd1a60b01f91b314f59955a4e4d4e80d8edf11dd", // 41
+        "7FD1A60B01F91B314F59955A4E4D4E80D8EDF11D", // git writes lower case
+        "7fd1a60b01f91b314f59955a4e4d4e80d8edf11g",
+        "ref: refs/heads/other",
+    };
+    for (bad) |id| {
+        const loose = try gitRefRepo(a, try a.print("{s}\n", .{id}), null);
+        defer std.Io.Dir.cwd().deleteTree(io, loose) catch {};
+        _ = readBranchCommit(io, a, loose, "main", &out) catch |e| {
+            std.testing.expectEqual(error.GitRefMalformed, e) catch |e2| {
+                std.debug.print("id: {s}\n", .{id});
+                return e2;
+            };
+            continue;
+        };
+        std.debug.print("id: {s}\n", .{id});
+        return error.TestExpectedError;
     }
 }
 
@@ -6823,4 +7255,242 @@ test "a content wrapper refuses a name that escapes bin" {
     , .{});
     defer parsed.deinit();
     try std.testing.expectError(error.ParseFailed, collectBinaryArtifacts(std.testing.allocator, parsed.value.object));
+}
+
+test "pkg accepts a binary below its declared installation tree" {
+    var cask = try parseCask(std.testing.allocator,
+        \\{"token":"sdk","url":"https://e/sdk.pkg","artifacts":[{"uninstall":[{"delete":"/Applications/SDK/1"}]},
+        \\{"pkg":["sdk.pkg"]},{"binary":["/Applications/SDK/1/bin/cc"],"target":"$HOMEBREW_PREFIX/bin/cc"}]}
+    );
+    defer cask.deinit();
+}
+
+test "pkg rejects absolute sources outside its installation tree" {
+    for ([_][]const u8{ "/Applications/SDK/11/bin/cc", "/Applications/SDK/1/../cc", "/etc/tool", "/Applications/SDK/1/./cc" }) |source| {
+        const bytes = try std.testing.allocator.print(
+            \\{{"token":"sdk","url":"https://e/sdk.pkg","artifacts":[{{"uninstall":[{{"delete":"/Applications/SDK/1"}}]}},{{"pkg":["sdk.pkg"]}},{{"binary":["{s}"]}}]}}
+        , .{source});
+        defer std.testing.allocator.free(bytes);
+        try std.testing.expectError(error.ParseFailed, parseCask(std.testing.allocator, bytes));
+    }
+}
+
+test "pkg accepts its absolute binaries when the URL names no .pkg file" {
+    var cask = try parseCask(std.testing.allocator,
+        \\{"token":"sdk","url":"https://e/download?id=1","artifacts":[{"uninstall":[{"delete":"/Applications/SDK/1"}]},{"pkg":["sdk.pkg"]},{"binary":["/Applications/SDK/1/bin/cc"]}]}
+    );
+    cask.deinit();
+}
+
+test "an absolute binary is refused without the pkg stanza or the uninstall root that confines it" {
+    for ([_][]const u8{
+        \\{"token":"sdk","url":"https://e/sdk.pkg","artifacts":[{"uninstall":[{"delete":"/Applications/SDK/1"}]},{"binary":["/Applications/SDK/1/bin/cc"]}]}
+        ,
+        \\{"token":"sdk","url":"https://e/sdk.pkg","artifacts":[{"pkg":["sdk.pkg"]},{"binary":["/Applications/SDK/1/bin/cc"]}]}
+        ,
+        \\{"token":"sdk","url":"https://e/sdk.pkg","artifacts":[{"uninstall":[{"delete":"/Applications"}]},{"pkg":["sdk.pkg"]},{"binary":["/Applications/SDK/1/bin/cc"]}]}
+    }) |bytes| {
+        var cask = parseCask(std.testing.allocator, bytes) catch |e| {
+            try std.testing.expectEqual(error.ParseFailed, e);
+            continue;
+        };
+        cask.deinit();
+        std.debug.print("accepted: {s}\n", .{bytes});
+        return error.TestExpectedError;
+    }
+}
+
+test "pkg with choices installer cannot apply still parses for info, but is marked uninstallable" {
+    var bad = try parseCask(std.testing.allocator,
+        \\{"token":"demo","url":"https://e/a.pkg","artifacts":[{"pkg":["a.pkg",{"choices":[{"choiceIdentifier":"demo","choiceAttribute":"selected","attributeSetting":2}]}]}]}
+    );
+    defer bad.deinit();
+    try std.testing.expect(!bad.pkg_choices_valid);
+    var good = try parseCask(std.testing.allocator,
+        \\{"token":"demo","url":"https://e/a.pkg","artifacts":[{"pkg":["a.pkg",{"choices":[{"choiceIdentifier":"demo","choiceAttribute":"selected","attributeSetting":1}]}]}]}
+    );
+    defer good.deinit();
+    try std.testing.expect(good.pkg_choices_valid);
+}
+
+test "pkg choices escape identifiers and preserve selection order" {
+    var cask = try parseCask(std.testing.allocator,
+        \\{"token":"demo","url":"https://e/a.pkg","artifacts":[{"pkg":["a.pkg",{"choices":[
+        \\{"choiceIdentifier":"A&B<","choiceAttribute":"selected","attributeSetting":0},
+        \\{"choiceIdentifier":"core","choiceAttribute":"selected","attributeSetting":1}]}]}]}
+    );
+    defer cask.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expect(try pkgChoices(cask.parsed.value.object, &out.writer));
+    try std.testing.expect(std.mem.find(u8, out.written(), "<string>A&amp;B&lt;</string>") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "<integer>0</integer>") != null);
+    try std.testing.expect(std.mem.endsWith(u8, out.written(), "<integer>1</integer></dict></array></plist>"));
+}
+
+test "pkg links preserve executable mode and reject source symlink escapes" {
+    const io = std.Options.debug_io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const prefix = try a.printSentinel("{s}/prefix", .{base}, 0);
+    const room = try a.print("{s}/Caskroom/sdk/1", .{prefix});
+    const root = try a.print("{s}/payload", .{base});
+    const tool = try a.print("{s}/tool", .{root});
+    try std.Io.Dir.cwd().createDirPath(io, room);
+    try std.Io.Dir.cwd().createDirPath(io, root);
+    const file = try std.Io.Dir.createFileAbsolute(io, tool, .{});
+    defer file.close(io);
+    try file.setPermissions(io, std.Io.File.Permissions.fromMode(0o555));
+    var installer = CaskInstaller.init(io, .empty, a, undefined, prefix, unused_cache_dir);
+    const link = try installer.linkPkgBinary("sdk", room, root, tool, "cli");
+    try std.testing.expectEqualStrings(tool, try std.Io.Dir.realPathFileAbsoluteAlloc(io, link, a));
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o555), (try file.stat(io)).permissions.toMode() & 0o777);
+    try std.testing.expect(installer.binEntryOwner("sdk", null, link) == .owned);
+    const escape = try a.print("{s}/escape", .{root});
+    try std.Io.Dir.symLinkAbsolute(io, "/bin/ls", escape, .{});
+    try std.testing.expectError(error.AccessDenied, installer.linkPkgBinary("sdk", room, root, escape, "foreign"));
+}
+
+test "Git subtree casks resolve a branch subdirectory without probing the repository as HTTP" {
+    var cask = try parseCask(std.testing.allocator,
+        \\{"token":"assets","url":"https://example.org/assets.git","url_specs":{"branch":"release/1","only_path":"type/files"}}
+    );
+    defer cask.deinit();
+    try std.testing.expectEqual(ArtifactType.tar_gz, cask.artifactType());
+    try std.testing.expectEqualStrings("type/files", cask.git_subtree.?.path);
+    try std.testing.expectEqualStrings("release/1", cask.git_subtree.?.branch);
+}
+
+test "Git subtree casks refuse unsafe paths, option-like refs and conflicting revisions" {
+    for ([_][]const u8{
+        \\{"branch":"main","only_path":"../outside"}
+        ,
+        \\{"branch":"main","only_path":"/absolute"}
+        ,
+        \\{"branch":"--upload-pack","only_path":"dir"}
+        ,
+        \\{"branch":"main","only_path":"dir","revision":"abc"}
+        ,
+    }) |spec| {
+        const json = try std.testing.allocator.print(
+            \\{{"token":"assets","url":"https://example.org/assets.git","url_specs":{s}}}
+        , .{spec});
+        defer std.testing.allocator.free(json);
+        try std.testing.expectError(error.ParseFailed, parseCask(std.testing.allocator, json));
+    }
+}
+
+test "Git subtree specs refuse each shape git could read as another ref, path or option" {
+    // One row per guard; each url_specs reaches git's argv or the archive tree.
+    for ([_][]const u8{
+        \\{"url":"https://e/a.git","url_specs":{"branch":"main","only_path":"dir/./x"}}
+        ,
+        \\{"url":"https://e/a.git","url_specs":{"branch":"main","only_path":"dir","tag":"v1"}}
+        ,
+        \\{"url":"https://e/a.git","url_specs":{"only_path":"dir"}}
+        ,
+        \\{"url":"https://e/a.git","url_specs":{"branch":"main~1","only_path":"dir"}}
+        ,
+        \\{"url":"https://e/a.git","url_specs":{"branch":"ma in","only_path":"dir"}}
+        ,
+        \\{"url":"https://e/a.git","url_specs":{"branch":"-x","only_path":"dir"}}
+        ,
+        \\{"url":"https://e/a.git","url_specs":{"branch":"main","only_path":"di\u0001r"}}
+        ,
+        \\{"url":"https://e/a\u0001.git","url_specs":{"branch":"main","only_path":"dir"}}
+        ,
+        \\{"url":"http://e/a.git","url_specs":{"branch":"main","only_path":"dir"}}
+        ,
+        \\{"url":"https://e/a.git","url_specs":{"branch":"main","only_path":7}}
+        ,
+    }) |shape| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, shape, .{});
+        defer parsed.deinit();
+        const url = parsed.value.object.get("url").?.string;
+        if (GitSubtree.parse(parsed.value.object, url)) |_| {
+            std.debug.print("accepted: {s}\n", .{shape});
+            return error.TestExpectedError;
+        } else |e| try std.testing.expectEqual(error.ParseFailed, e);
+    }
+}
+
+test "Git subtree specs keep every branch character git allows, and ignore a non-git URL" {
+    const ok = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"url_specs":{"branch":"rel-1.2_rc/x","only_path":"a/b"}}
+    , .{});
+    defer ok.deinit();
+    const g = (try GitSubtree.parse(ok.value.object, "https://e/a.git")).?;
+    try std.testing.expectEqualStrings("rel-1.2_rc/x", g.branch);
+    try std.testing.expectEqualStrings("a/b", g.path);
+    // A plain archive URL with only_path is an ordinary download, not git.
+    try std.testing.expect(try GitSubtree.parse(ok.value.object, "https://e/a.tar.gz") == null);
+    const no_path = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"url_specs":{"branch":"main"}}
+    , .{});
+    defer no_path.deinit();
+    try std.testing.expect(try GitSubtree.parse(no_path.value.object, "https://e/a.git") == null);
+}
+
+test "pkg choices refuse each malformed setting, never falling back to installer defaults" {
+    for ([_][]const u8{
+        \\"x"
+        ,
+        \\["x"]
+        ,
+        \\[{"choiceAttribute":"selected","attributeSetting":1}]
+        ,
+        \\[{"choiceIdentifier":"a","attributeSetting":1}]
+        ,
+        \\[{"choiceIdentifier":"a","choiceAttribute":"selected"}]
+        ,
+        \\[{"choiceIdentifier":"","choiceAttribute":"selected","attributeSetting":1}]
+        ,
+        \\[{"choiceIdentifier":"a\u0001","choiceAttribute":"selected","attributeSetting":1}]
+        ,
+        \\[{"choiceIdentifier":"a","choiceAttribute":"visible","attributeSetting":1}]
+        ,
+        \\[{"choiceIdentifier":"a","choiceAttribute":"selected","attributeSetting":true}]
+        ,
+        \\[{"choiceIdentifier":"a","choiceAttribute":"selected","attributeSetting":-1}]
+        ,
+    }) |choices| {
+        const json = try std.testing.allocator.print(
+            \\{{"artifacts":[{{"pkg":["a.pkg",{{"choices":{s}}}]}}]}}
+        , .{choices});
+        defer std.testing.allocator.free(json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+        defer parsed.deinit();
+        if (pkgChoices(parsed.value.object, null)) |_| {
+            std.debug.print("accepted: {s}\n", .{choices});
+            return error.TestExpectedError;
+        } else |e| try std.testing.expectEqual(error.ParseFailed, e);
+    }
+}
+
+test "pkg with null, empty or no choices runs installer without a choices file" {
+    for ([_][]const u8{
+        \\{"artifacts":[{"pkg":["a.pkg",{"choices":null}]}]}
+        ,
+        \\{"artifacts":[{"pkg":["a.pkg",{"choices":[]}]}]}
+        ,
+        \\{"artifacts":[{"pkg":["a.pkg",{"allow_untrusted":true}]}]}
+        ,
+        \\{"artifacts":[{"pkg":["a.pkg"]}]}
+        ,
+    }) |json| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+        defer parsed.deinit();
+        try std.testing.expect(!try pkgChoices(parsed.value.object, null));
+    }
+}
+
+test "Git subtree casks require HTTPS even with a declared digest" {
+    try std.testing.expectError(error.ParseFailed, parseCask(std.testing.allocator,
+        \\{"token":"test","url":"file:///tmp/assets.git","url_specs":{"branch":"main","only_path":"files"},
+        \\"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+    ));
 }

@@ -91,7 +91,7 @@ pub fn runCapped(
     argv: []const []const u8,
     cap: usize,
 ) ChildError!RunReport {
-    return runCappedInDir(io, allocator, argv, cap, .inherit);
+    return runCappedInDir(io, allocator, argv, cap, .inherit, null);
 }
 
 fn runCappedInDir(
@@ -100,10 +100,12 @@ fn runCappedInDir(
     argv: []const []const u8,
     cap: usize,
     cwd: std.process.Child.Cwd,
+    environ_map: ?*const std.process.Environ.Map,
 ) ChildError!RunReport {
     var child = std.process.spawn(io, .{
         .argv = argv,
         .cwd = cwd,
+        .environ_map = environ_map,
         // The user cannot see a captured prompt, so a child must not wait on one.
         .stdin = .ignore,
         .stdout = .pipe,
@@ -168,6 +170,22 @@ pub fn runOrFail(
     return error.NonZeroExit;
 }
 
+/// `runOrFail` with the child's whole environment given, so nothing from
+/// the parent's reaches it.
+pub fn runOrFailEnv(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+    environ_map: *const std.process.Environ.Map,
+) ChildError!void {
+    const report = try runCappedInDir(io, allocator, argv, default_capture_bytes, .inherit, environ_map);
+    defer report.deinit(allocator);
+    if (report.code == 0) return;
+
+    replay(io, report);
+    return error.NonZeroExit;
+}
+
 /// Copy a failed child's output to stderr, its reason first.
 pub fn replay(io: std.Io, report: RunReport) void {
     const stderr_file = std.Io.File.stderr();
@@ -184,7 +202,7 @@ pub fn runOrFailInDir(
     argv: []const []const u8,
     cwd: std.Io.Dir,
 ) ChildError!void {
-    const report = try runCappedInDir(io, allocator, argv, default_capture_bytes, .{ .dir = cwd });
+    const report = try runCappedInDir(io, allocator, argv, default_capture_bytes, .{ .dir = cwd }, null);
     defer report.deinit(allocator);
     if (report.code == 0) return;
 
@@ -281,6 +299,19 @@ test "runOrFail returns SpawnFailed when program does not exist" {
     defer threaded.deinit();
     const argv = [_][]const u8{"/nonexistent/binary/malt_child_test"};
     try std.testing.expectError(ChildError.SpawnFailed, runOrFail(threaded.io(), std.testing.allocator, &argv));
+}
+
+test "runOrFailEnv gives the child exactly the map, not the parent's environment" {
+    const parent = [_:null]?[*:0]const u8{"HOME=/malt-child-parent"};
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{ .environ = .{ .block = .{ .slice = @constCast(&parent) } } });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var map = std.process.Environ.Map.init(std.testing.allocator);
+    defer map.deinit();
+    // The parent has HOME, so only the map can hide it.
+    try std.testing.expectError(ChildError.NonZeroExit, runOrFailEnv(io, std.testing.allocator, &.{ "/usr/bin/printenv", "HOME" }, &map));
+    try map.put("MALT_ENV_PROBE", "1");
+    try runOrFailEnv(io, std.testing.allocator, &.{ "/usr/bin/printenv", "MALT_ENV_PROBE" }, &map);
 }
 
 test "runOrFailInDir anchors relative writes to the open directory" {

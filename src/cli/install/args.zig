@@ -172,52 +172,33 @@ pub fn isAllowedArchiveUrl(url: []const u8) bool {
     return true;
 }
 
-/// Interpolate both `#{version}` and `#{arch}` inside a URL. The arch
-/// substitution is what cask DSL multi-arch downloads need — without
-/// it, the SHA-verified fetch would 404 because the server never sees
-/// a real per-arch suffix. Empty `arch_token` is valid (intel rows in
-/// real casks routinely set `intel: ""`); the needle is replaced with
-/// nothing rather than skipped. Falls back to the raw URL on any
-/// bufPrint overflow so the caller's SHA check fails fast on truncation.
-pub fn interpolateUrl(
-    buf: []u8,
-    url: []const u8,
-    version: []const u8,
-    arch_token: []const u8,
-) []const u8 {
-    const version_needle = "#" ++ "{version}";
-    const arch_needle = "#" ++ "{arch}";
-    const has_version = std.mem.find(u8, url, version_needle) != null;
-    const has_arch = std.mem.find(u8, url, arch_needle) != null;
-    if (!has_version and !has_arch) return url;
+/// Keep the parser and the expander on the same small set of Ruby expressions.
+pub fn urlField(field: []const u8, version: []const u8, arch: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, field, "#" ++ "{version}")) return version;
+    if (std.mem.eql(u8, field, "#{arch}")) return arch;
+    var csv = std.mem.splitScalar(u8, version, ',');
+    const first = csv.next().?;
+    if (std.mem.eql(u8, field, "#{version.csv.first}")) return first;
+    if (std.mem.eql(u8, field, "#{version.csv.second}")) return csv.next();
+    return null;
+}
 
-    // Walk the URL once and copy verbatim, expanding either needle at
-    // its position. A single pass keeps the API allocation-free and
-    // immune to nested substitutions (e.g. an arch token that happens
-    // to contain `#{version}` literally is left alone).
-    var written: usize = 0;
-    var i: usize = 0;
-    while (i < url.len) {
-        if (has_version and std.mem.startsWith(u8, url[i..], version_needle)) {
-            if (written + version.len > buf.len) return url;
-            @memcpy(buf[written..][0..version.len], version);
-            written += version.len;
-            i += version_needle.len;
-            continue;
-        }
-        if (has_arch and std.mem.startsWith(u8, url[i..], arch_needle)) {
-            if (written + arch_token.len > buf.len) return url;
-            @memcpy(buf[written..][0..arch_token.len], arch_token);
-            written += arch_token.len;
-            i += arch_needle.len;
-            continue;
-        }
-        if (written + 1 > buf.len) return url;
-        buf[written] = url[i];
-        written += 1;
-        i += 1;
+/// Single pass: substituted bytes are opaque. Keep the original on overflow.
+/// An unknown field stays verbatim: a binary source's `#{appdir}` is
+/// rewritten by a later pass.
+pub fn interpolateUrl(buf: []u8, url: []const u8, version: []const u8, arch_token: []const u8) []const u8 {
+    var rest = url;
+    var writer = std.Io.Writer.fixed(buf);
+    while (std.mem.find(u8, rest, "#{")) |i| {
+        const end = (std.mem.findScalarPos(u8, rest, i, '}') orelse break) + 1;
+        const value = urlField(rest[i..end], version, arch_token) orelse rest[i..end];
+        writer.writeAll(rest[0..i]) catch return url;
+        writer.writeAll(value) catch return url;
+        rest = rest[end..];
     }
-    return buf[0..written];
+    if (rest.len == url.len) return url;
+    writer.writeAll(rest) catch return url;
+    return writer.buffered();
 }
 
 /// Expand a leading `~/` to `$HOME/...`. Returns the input unchanged
