@@ -91,8 +91,15 @@ const FakeGit = struct {
     var fetched: []const u8 = "";
     var tree_buf: [128]u8 = undefined;
     var tree: []const u8 = "";
+    /// The dir each archive call wrote into, and the last one's mode.
+    var part_dir_bufs: [2][256]u8 = undefined;
+    var part_dir_lens: [2]usize = .{ 0, 0 };
+    var archives: usize = 0;
+    var part_dir_mode: std.posix.mode_t = 0;
 
     fn reset() void {
+        archives = 0;
+        part_dir_mode = 0;
         tip = commit_a;
         calls = 0;
         fetches = 0;
@@ -154,6 +161,14 @@ const FakeGit = struct {
         const out = if (std.Io.Dir.path.isAbsolute(out_arg)) out_arg else std.Io.Dir.path.join(a, &.{ argv[2], out_arg }) catch return error.OutOfMemory;
         defer if (out.ptr != out_arg.ptr) a.free(out);
         out_beside_cache = std.mem.startsWith(u8, out, cache_dir);
+        const part_dir = std.Io.Dir.path.dirname(out) orelse return error.IoError;
+        if (archives < part_dir_bufs.len) {
+            @memcpy(part_dir_bufs[archives][0..part_dir.len], part_dir);
+            part_dir_lens[archives] = part_dir.len;
+        }
+        archives += 1;
+        const st = std.Io.Dir.cwd().statFile(io, part_dir, .{}) catch return error.IoError;
+        part_dir_mode = st.permissions.toMode() & 0o777;
         const bytes = test_io.readFileAbsoluteAlloc(io, a, payload, 1 << 20) catch return error.IoError;
         defer a.free(bytes);
         const f = test_io.createFileAbsolute(io, out, .{ .truncate = true }) catch return error.IoError;
@@ -280,6 +295,30 @@ test "a link planted where a partial archive could go is never written through" 
     const body = try test_io.readFileAbsoluteAlloc(io, testing.allocator, victim, 64);
     defer testing.allocator.free(body);
     try testing.expectEqualStrings("keep", body);
+}
+
+test "the partial archive dir is open to its owner only, so no other user can plant a link in it" {
+    var r: Run = undefined;
+    try r.init("part_mode");
+    defer r.deinit();
+    const app_path = try r.install();
+    defer testing.allocator.free(app_path);
+    try testing.expectEqual(@as(usize, 1), FakeGit.archives);
+    try testing.expectEqual(@as(std.posix.mode_t, 0o700), FakeGit.part_dir_mode);
+}
+
+test "two fetches of the same archive use different partial dirs, so the name cannot be guessed" {
+    var r: Run = undefined;
+    try r.init("part_nonce");
+    defer r.deinit();
+    try installThenLose(&r);
+    try r.installer.reinstallFromHistory("gtool", "1");
+    // Both fetches target the same cache entry; only the nonce tells them apart.
+    try testing.expectEqual(@as(usize, 2), FakeGit.archives);
+    const first = FakeGit.part_dir_bufs[0][0..FakeGit.part_dir_lens[0]];
+    const second = FakeGit.part_dir_bufs[1][0..FakeGit.part_dir_lens[1]];
+    try testing.expect(std.mem.startsWith(u8, first, FakeGit.cache_dir));
+    try testing.expect(!std.mem.eql(u8, first, second));
 }
 
 test "a git subtree archive one byte over the budget is refused and leaves nothing in the cache" {
