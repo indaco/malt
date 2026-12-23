@@ -361,7 +361,26 @@ fn admitStep(ctx: StepsCtx, obj: std.json.ObjectMap) ?StepTag {
         return null;
     };
     if (unhonouredKey(ctx, tag, obj)) return null;
+    // std asserts no NUL in a file name, and an argv string is cut at one.
+    if (holdsNul(.{ .object = obj })) {
+        logUnsupported(ctx, "step holding a NUL byte");
+        return null;
+    }
     return tag;
+}
+
+fn holdsNul(value: std.json.Value) bool {
+    switch (value) {
+        .string => |s| return std.mem.findScalar(u8, s, 0) != null,
+        .array => |a| for (a.items) |item| {
+            if (holdsNul(item)) return true;
+        },
+        .object => |o| for (o.values()) |item| {
+            if (holdsNul(item)) return true;
+        },
+        else => {},
+    }
+    return false;
 }
 
 /// Only an explicit `false` — the compacted default — is a request malt can
@@ -4772,6 +4791,19 @@ test "a regexp inreplace anchors on the expanded placeholder" {
     );
     try testing.expect(execute(h.ctx(), json));
     try testing.expectEqualStrings("new\nkeep=1\n", try readBack(&h, path));
+}
+
+// std asserts that a file name holds no NUL byte, so one stops malt.
+test "execute refuses a NUL byte in a step path" {
+    try expectStepRefused(
+        \\{"type":"touch","path":{"base":"var","path":"a\u0000b"}}
+    );
+}
+
+test "execute refuses a NUL byte in a guard path" {
+    try expectStepRefused(
+        \\{"type":"mkdir_p","path":{"base":"var","path":"made"},"guards":[{"condition":"if_exists","base":"var","path":"a\u0000b"}]}
+    );
 }
 
 test "execute refuses a remove that carries no target guard" {
