@@ -738,7 +738,8 @@ fn resolveSpec(ctx: StepsCtx, spec: std.json.ObjectMap, key: ?[]const u8) ?[]con
     };
     const path = expandTemplates(ctx, raw) catch return null;
     const base = getString(spec, "base") orelse "absolute";
-    if (std.mem.eql(u8, base, "absolute") or std.mem.eql(u8, base, "relative")) return path;
+    if (std.mem.eql(u8, base, "absolute")) return expandHome(ctx, raw, path);
+    if (std.mem.eql(u8, base, "relative")) return path;
     const root = resolveBase(ctx, base, getString(spec, "formula")) orelse {
         if (key != null) {
             // A cask `home` base only fails for one reason, and "base home"
@@ -752,6 +753,19 @@ fn resolveSpec(ctx: StepsCtx, spec: std.json.ObjectMap, key: ?[]const u8) ?[]con
         return null;
     };
     return std.Io.Dir.path.join(ctx.allocator, &.{ root, path }) catch null;
+}
+
+/// Upstream expands `~/` in an absolute path. Only a cask has a home; with
+/// none the path stays relative, which every consumer refuses. `raw` decides,
+/// so no placeholder value can introduce the tilde.
+fn expandHome(ctx: StepsCtx, raw: []const u8, path: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, raw, "~/")) return path;
+    const home = switch (ctx.subject) {
+        .formula => return path,
+        .cask => |c| c.home,
+    };
+    if (!saneRoot(home)) return path;
+    return std.Io.Dir.path.join(ctx.allocator, &.{ home, path[2..] }) catch null;
 }
 
 // --- confinement -----------------------------------------------------------
@@ -5725,6 +5739,58 @@ test "uninstall mode removes a link in either form" {
         try std.Io.Dir.symLinkAbsolute(h.io, form, link, .{});
         runUninstallSteps(h.ctx(), steps);
         try testing.expectError(error.FileNotFound, linkText(&h, link));
+    }
+}
+
+test "a cask step expands a leading tilde to its home" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+    // The published shapes: a guard on a dotdir and an ownership pass.
+    const declared = try parseSteps(&ch.h,
+        \\[{"type":"mkdir_p","path":{"path":"{{HOMEBREW_PREFIX}}/share/guarded"},
+        \\  "guards":[{"path":"~/.config/gcloud/virtenv","condition":"if_exists"}]},
+        \\ {"type":"set_ownership","paths":[{"path":"~/Library/Parsec"}]}]
+    );
+    const made = try a.print("{s}/share/guarded", .{ch.h.prefix});
+    runSteps(c, declared);
+    try testing.expect(!ch.h.flog.hasErrors());
+    try testing.expect(!pathExists(c.io, made));
+
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/.config/gcloud/virtenv", .{ch.home}));
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/Library/Parsec", .{ch.home}));
+    runSteps(c, declared);
+    try testing.expect(!ch.h.flog.hasErrors());
+    try testing.expect(pathExists(c.io, made));
+}
+
+test "a tilde path stays inside the confinement roots" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/.parsec", .{ch.home}));
+    runSteps(c, try parseSteps(&ch.h,
+        \\[{"type":"set_ownership","paths":[{"path":"~/.parsec"}]}]
+    ));
+    try testing.expectEqual(fallback_log.FallbackReason.sandbox_violation, ch.h.flog.entries()[0].reason);
+}
+
+test "a tilde path is refused without a home, and for a formula" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const steps = try parseSteps(&ch.h,
+        \\[{"type":"mkdir_p","path":{"path":"{{HOMEBREW_PREFIX}}/share/guarded"},
+        \\  "guards":[{"path":"~/Library","condition":"unless_exists"}]},
+        \\ {"type":"set_ownership","paths":[{"path":"~/Library"}]}]
+    );
+    var homeless = ch.ctx();
+    homeless.subject.cask.home = "";
+    for ([_]StepsCtx{ homeless, ch.h.ctx() }, 1..) |c, run| {
+        runSteps(c, steps);
+        try testing.expectEqual(run * 2, ch.h.flog.entries().len);
+        try testing.expect(!pathExists(c.io, try ch.h.arena.allocator().print("{s}/share/guarded", .{ch.h.prefix})));
     }
 }
 
