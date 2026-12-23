@@ -1296,6 +1296,8 @@ fn existsGuard(ctx: StepsCtx, spec: std.json.ObjectMap, want_exists: bool) Guard
     // A guard carries the same `{base, path}` spec as the step it gates, so it
     // must resolve the same way or it tests the wrong location.
     const path = resolveSpec(ctx, spec, null) orelse return .unsupported;
+    // std asserts on a relative path; "missing" would let `unless_exists` run.
+    if (!std.Io.Dir.path.isAbsolute(path)) return .unsupported;
     return if (pathExists(ctx.io, path) == want_exists) .met else .unmet;
 }
 
@@ -1843,6 +1845,10 @@ fn linkDirRecursive(ctx: StepsCtx, src: []const u8, dst: []const u8) bool {
 fn stepMove(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     const source = resolvePathSpec(ctx, obj, "source") orelse return false;
     const target = resolvePathSpec(ctx, obj, "target") orelse return false;
+    if (!std.Io.Dir.path.isAbsolute(source)) {
+        logUnsupported(ctx, "move with a relative source");
+        return false;
+    }
     // Checked before confinement so a bottle that shipped no source reports as
     // the mismatch it is, rather than as a fatal confinement violation.
     if (!pathExists(ctx.io, source)) {
@@ -2190,6 +2196,10 @@ fn stepSetPermissions(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         for (matches) |path| {
             // A path the formula declared but did not ship is a skip upstream
             // too: `existing_step_paths` filters before chmod runs.
+            if (!std.Io.Dir.path.isAbsolute(path)) {
+                logUnsupported(ctx, "set_permissions of a relative path");
+                return false;
+            }
             if (!pathExists(ctx.io, path)) continue;
             if (!confined(ctx, path)) return false;
             const leaf: ChmodLeaf = .{ .mode = mode };
@@ -2287,6 +2297,10 @@ fn stepSetOwnership(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         const spec = resolveSpec(ctx, item.object, "paths") orelse return false;
         const matches = expandGlob(ctx, spec, false) orelse return false;
         for (matches) |path| {
+            if (!std.Io.Dir.path.isAbsolute(path)) {
+                logUnsupported(ctx, "set_ownership of a relative path");
+                return false;
+            }
             if (!pathExists(ctx.io, path)) continue;
             if (!confined(ctx, path)) return false;
             const leaf: ChownLeaf = .{ .uid = uid, .gid = gid };
@@ -2419,6 +2433,10 @@ fn collectMatches(
 fn stepInstallGzippedExecutable(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     const source = resolvePathSpec(ctx, obj, "source") orelse return false;
     const target = resolvePathSpec(ctx, obj, "target") orelse return false;
+    if (!std.Io.Dir.path.isAbsolute(source)) {
+        logUnsupported(ctx, "install_gzipped_executable with a relative source");
+        return false;
+    }
     // A source the bottle did not ship is upstream's silent early return.
     if (!fileExists(ctx.io, source)) return true;
     if (!confinedSource(ctx, source)) return false;
@@ -4662,6 +4680,53 @@ test "execute refuses an inreplace with an empty needle" {
     _ = execute(h.ctx(), json);
     try testing.expectEqualStrings(body, try readBack(&h, path));
     try testing.expectEqual(@as(usize, 0), h.flog.handled_top_level);
+}
+
+/// A relative path trips the absolute-path assert in std, which stops malt.
+fn expectStepRefused(step: []const u8) !void {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    _ = execute(h.ctx(), try testFormulaJson(&h, try a.print("[{s}]", .{step})));
+    try testing.expectEqual(@as(usize, 0), h.flog.handled_top_level);
+    try testing.expect(h.flog.entries().len > 0);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(h.io, try a.print("{s}/var/made", .{h.prefix}), .{}));
+}
+
+test "execute refuses an if_exists guard on a relative path" {
+    try expectStepRefused(
+        \\{"type":"mkdir_p","path":{"base":"var","path":"made"},"guards":[{"condition":"if_exists","path":"nope/x"}]}
+    );
+}
+
+test "execute refuses an unless_exists guard on a relative path" {
+    try expectStepRefused(
+        \\{"type":"mkdir_p","path":{"base":"var","path":"made"},"guards":[{"condition":"unless_exists","path":"nope/x"}]}
+    );
+}
+
+test "execute refuses a move with a relative source" {
+    try expectStepRefused(
+        \\{"type":"move","source":{"path":"nope/x"},"target":{"base":"var","path":"made"}}
+    );
+}
+
+test "execute refuses a set_permissions of a relative path" {
+    try expectStepRefused(
+        \\{"type":"set_permissions","paths":[{"path":"nope/x"}],"permissions":"0755"}
+    );
+}
+
+test "execute refuses a set_ownership of a relative path" {
+    try expectStepRefused(
+        \\{"type":"set_ownership","paths":[{"path":"nope/x"}]}
+    );
+}
+
+test "execute refuses an install_gzipped_executable with a relative source" {
+    try expectStepRefused(
+        \\{"type":"install_gzipped_executable","source":{"path":"nope/x"},"target":{"base":"var","path":"made"}}
+    );
 }
 
 test "execute refuses a remove that carries no target guard" {
