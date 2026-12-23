@@ -317,6 +317,25 @@ pub const Flight = struct {
         return routeFlightOutcome(self.allocator, &self.log, token, phase, out);
     }
 
+    /// The line after an install or upgrade whose postflight failed. A refusal
+    /// is malt's own rule, so a retry would be refused at the same step.
+    pub fn warnPostflightFailed(self: *const Flight, token: []const u8, comptime done: []const u8, out: OutputSink) void {
+        var refused = false;
+        for (self.log.entries()) |e| switch (e.reason) {
+            .sandbox_violation => refused = true,
+            .system_command_failed => {
+                refused = false;
+                break;
+            },
+            else => {},
+        };
+        if (refused) {
+            out.warn("{s} is " ++ done ++ ", but malt refused one of its postflight steps; reinstalling will not run it", .{token});
+        } else {
+            out.warn("{s} is " ++ done ++ " but its postflight steps failed; `mt uninstall {s}` and reinstall to retry them", .{ token, token });
+        }
+    }
+
     /// Drop what the stored install phases placed and asked to remove,
     /// before the artefact itself goes. Reported only when a step acted.
     pub fn runUninstallMode(self: *Flight, installer: *cask_mod.CaskInstaller, token: []const u8, version: []const u8, stored: *const cask_mod.StoredFlight, out: OutputSink) void {
@@ -1035,6 +1054,29 @@ test "renderEntries drops terminal control bytes from a step-authored detail" {
     try std.testing.expect(std.mem.findScalar(u8, buf.items, 0x1b) == null);
     try std.testing.expect(std.mem.findScalar(u8, buf.items, 0x07) == null);
     try std.testing.expect(std.mem.find(u8, buf.items, "could not be terminated") != null);
+}
+
+test "a refused postflight step is not reported as one a reinstall retries" {
+    const cases = [_]struct { reasons: []const dsl.FallbackReason, retry: bool }{
+        .{ .reasons = &.{.sandbox_violation}, .retry = false },
+        .{ .reasons = &.{.system_command_failed}, .retry = true },
+        .{ .reasons = &.{ .sandbox_violation, .system_command_failed }, .retry = true },
+        .{ .reasons = &.{}, .retry = true },
+    };
+    for (cases) |case| {
+        var flight = Flight.init(std.testing.allocator);
+        defer flight.deinit();
+        for (case.reasons) |reason| flight.log.log(.{ .formula = "box", .reason = reason, .detail = "d", .loc = null });
+
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(std.testing.allocator);
+        output.beginStderrCapture(std.testing.allocator, &buf);
+        defer output.endStderrCapture();
+
+        flight.warnPostflightFailed("box", "installed", sink_mod.terminal);
+        try std.testing.expectEqual(case.retry, std.mem.find(u8, buf.items, "to retry them") != null);
+        try std.testing.expectEqual(!case.retry, std.mem.find(u8, buf.items, "will not run it") != null);
+    }
 }
 
 test "renderNotes keeps a codepoint that straddles the scrub buffer intact" {

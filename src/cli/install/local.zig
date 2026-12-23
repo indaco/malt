@@ -1766,7 +1766,7 @@ fn materializeTapCask(
     // `try` is the invariant: success line never fires without a row.
     try finalizeTapCaskInstall(allocator, db, &cask, app_path, resolved.tap_label, resolved.tap_registration, sink);
     if (!flight.runPhase(&installer, cask.token, cask.version, cask.flight_steps.get(.postflight), .postflight, sink)) {
-        sink.warn("{s} is installed but its postflight steps failed; `mt uninstall {s}` and reinstall to retry them", .{ cask.token, cask.token });
+        flight.warnPostflightFailed(cask.token, "installed", sink);
     }
 
     sink.success("{s} {s} installed", .{ cask.token, cask.version });

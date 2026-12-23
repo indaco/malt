@@ -2140,7 +2140,7 @@ fn installCask(
     // After the row: the cask is installed either way, and "already
     // installed" blocks a plain re-run, so say what does retry the steps.
     if (!flight.runPhase(&installer, cask.token, cask.version, cask.flight_steps.get(.postflight), .postflight, sink)) {
-        sink.warn("{s} is installed but its postflight steps failed; `mt uninstall {s}` and reinstall to retry them", .{ cask.token, cask.token });
+        flight.warnPostflightFailed(cask.token, "installed", sink);
     }
 
     sink.success("{s} {s} installed", .{ cask.token, cask.version });
