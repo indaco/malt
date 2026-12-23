@@ -1336,7 +1336,7 @@ fn stepInreplace(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     const path = resolvePathSpec(ctx, obj, "path") orelse return false;
     if (!confined(ctx, path)) return false;
 
-    const before = getString(obj, "before") orelse {
+    const before_raw = getString(obj, "before") orelse {
         logUnsupported(ctx, "inreplace");
         return false;
     };
@@ -1344,10 +1344,11 @@ fn stepInreplace(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         logUnsupported(ctx, "inreplace");
         return false;
     };
-    if (before.len == 0) {
+    if (before_raw.len == 0) {
         logUnsupported(ctx, "inreplace");
         return false;
     }
+    const before = expandTemplates(ctx, before_raw) catch return false;
     const after = expandTemplates(ctx, after_raw) catch return false;
     if (std.mem.find(u8, after, "{{") != null) {
         // Writing a literal `{{user}}` into a config is worse than not running.
@@ -4278,13 +4279,14 @@ test "a formula_name step path resolves to the real directory, not the placehold
     try testing.expect(!pathExists(h.io, try a.print("{s}/share/{{{{formula_name}}}}", .{h.prefix})));
 }
 
-test "path tokens resolve where brew puts them, so no step writes a literal placeholder" {
+test "path tokens resolve where brew puts them" {
     var h = try TestHarness.init();
     defer h.deinit();
     const c = h.ctx();
     const a = h.arena.allocator();
 
-    // Inline tokens are keg-relative, unlike the same names used as a base.
+    // Inline tokens are keg-relative, as in brew. malt differs for a base:
+    // there `lib` names the shared prefix directory.
     const cases = [_][2][]const u8{
         .{ "{{prefix}}", h.keg },
         .{ "{{lib}}", try a.print("{s}/lib", .{h.keg}) },
@@ -4294,6 +4296,41 @@ test "path tokens resolve where brew puts them, so no step writes a literal plac
         .{ "{{HOMEBREW_CELLAR}}", try a.print("{s}/Cellar", .{h.prefix}) },
     };
     for (cases) |case| try testing.expectEqualStrings(case[1], try expandTemplates(c, case[0]));
+}
+
+test "inreplace finds text that a step names through a placeholder" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const conf = try a.print("{s}/etc/glow.conf", .{h.prefix});
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/etc", .{h.prefix}));
+    try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = conf, .data = try a.print("root={s}/Cellar\n", .{h.prefix}) });
+
+    // Left unexpanded, `before` matches nothing and the step still succeeds.
+    try testing.expect(execute(h.ctx(), try testFormulaJson(&h,
+        \\[{"type":"inreplace","path":{"base":"etc","path":"glow.conf"},"before":"{{HOMEBREW_CELLAR}}","after":"{{opt_prefix}}"}]
+    )));
+    try testing.expect(!h.flog.hasErrors());
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        try a.print("root={s}/opt/glow\n", .{h.prefix}),
+        try std.Io.Dir.cwd().readFile(h.io, conf, &buf),
+    );
+}
+
+test "a symlink step follows a keg placeholder in its source" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/plugins", .{h.keg}));
+    try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = try a.print("{s}/plugins/p", .{h.keg}), .data = "x" });
+
+    // Unexpanded, the source reads as a relative path and the step is refused.
+    try testing.expect(execute(h.ctx(), try testFormulaJson(&h,
+        \\[{"type":"symlink","source":{"path":"{{prefix}}/plugins"},"target":{"base":"var","path":"glow/plugins"}}]
+    )));
+    try testing.expect(!h.flog.hasErrors());
+    try testing.expect(pathExists(h.io, try a.print("{s}/var/glow/plugins/p", .{h.prefix})));
 }
 
 test "expandTemplates substitutes known tokens and leaves unknown verbatim" {
