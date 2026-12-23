@@ -315,7 +315,8 @@ fn unlinkDeclaredSymlink(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         error.FileNotFound, error.NotLink, error.NotDir => return true,
         else => return ioFail(ctx, "symlink", target, e),
     };
-    if (!std.mem.eql(u8, buf[0..len], source)) return true;
+    if (!std.mem.eql(u8, buf[0..len], source) and
+        !std.mem.eql(u8, buf[0..len], throughOpt(ctx, source))) return true;
     return clearForLink(ctx, "symlink", target);
 }
 
@@ -1188,7 +1189,37 @@ fn stepSymlink(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     }
     if (!mkParent(ctx, "symlink", target)) return false;
     if (getFlag(obj, "force") and !clearForLink(ctx, "symlink", target)) return false;
-    return placeLink(ctx, "symlink", source, target);
+    if (relativeSource(obj)) return placeLink(ctx, "symlink", source, target);
+    return placeSourceLink(ctx, source, target);
+}
+
+/// A link into this keg goes through opt, which upgrade and rollback repoint.
+fn placeSourceLink(ctx: StepsCtx, source: []const u8, link: []const u8) bool {
+    const content = throughOpt(ctx, source);
+    // A link written before that rule names the keg, and would die with it.
+    if (!std.mem.eql(u8, content, source) and holdsLink(ctx, link, source) and
+        !clearForLink(ctx, "symlink", link)) return false;
+    return placeLink(ctx, "symlink", content, link);
+}
+
+fn holdsLink(ctx: StepsCtx, link: []const u8, source: []const u8) bool {
+    const t = openTarget(ctx, link) catch return false;
+    defer t.close(ctx.io);
+    return linksToAt(ctx, t, source);
+}
+
+/// `path` spelled through `<prefix>/opt/<name>` when it lies in this keg. A
+/// failed opt link only warns at install, so keep the keg path unless opt
+/// really names this keg. Casks have no opt link.
+fn throughOpt(ctx: StepsCtx, path: []const u8) []const u8 {
+    if (ctx.subject == .cask or !std.mem.startsWith(u8, path, ctx.keg_path)) return path;
+    const rest = path[ctx.keg_path.len..];
+    if (rest.len > 0 and rest[0] != '/') return path;
+    const opt = ctx.allocator.print("{s}/opt/{s}", .{ ctx.prefix, ctx.name }) catch return path;
+    const opt_dir = realDir(ctx, opt) orelse return path;
+    const keg_dir = realDir(ctx, ctx.keg_path) orelse return path;
+    if (!std.mem.eql(u8, opt_dir, keg_dir)) return path;
+    return std.mem.concat(ctx.allocator, u8, &.{ opt, rest }) catch path;
 }
 
 /// Already absent is what clearing wants, not a failure.
@@ -1257,7 +1288,7 @@ fn symlinkGlob(ctx: StepsCtx, obj: std.json.ObjectMap, source: []const u8, targe
         // one of them out of the prefix.
         if (!confined(ctx, link_path)) return false;
         if (force and !clearForLink(ctx, "symlink", link_path)) return false;
-        if (!placeLink(ctx, "symlink", child, link_path)) return false;
+        if (!placeSourceLink(ctx, child, link_path)) return false;
     }
     return true;
 }
@@ -5573,6 +5604,128 @@ test "mkdir_p surfaces an IO failure instead of reporting success" {
     try expectIoFailureAborts(&h,
         \\{"type":"mkdir_p","path":{"base":"etc","path":"ro/d/e"}}
     );
+}
+
+/// `<prefix>/opt/glow` pointing at `keg`, as the installer leaves it.
+fn linkOptAt(h: *TestHarness, keg: []const u8) !void {
+    const a = h.arena.allocator();
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/opt", .{h.prefix}));
+    const opt = try a.print("{s}/opt/glow", .{h.prefix});
+    std.Io.Dir.deleteFileAbsolute(h.io, opt) catch {};
+    try std.Io.Dir.symLinkAbsolute(h.io, keg, opt, .{});
+}
+
+fn seedFile(h: *TestHarness, path: []const u8, body: []const u8) !void {
+    try std.Io.Dir.cwd().createDirPath(h.io, std.Io.Dir.path.dirname(path).?);
+    try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = path, .data = body });
+}
+
+fn linkText(h: *TestHarness, path: []const u8) ![]const u8 {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try std.Io.Dir.readLinkAbsolute(h.io, path, &buf);
+    return h.arena.allocator().dupe(u8, buf[0..n]);
+}
+
+const keg_link_steps =
+    \\[{"type":"symlink","source":{"path":"{{prefix}}/plugins/one"},"target":{"path":"{{var}}/plugins/one"}},
+    \\ {"type":"symlink","source":{"path":"{{pkgshare}}/certs"},"target":{"path":"{{var}}/certs"}},
+    \\ {"type":"symlink","source":{"path":"{{lib}}/*.dylib"},"source_glob":true,"target":{"path":"{{var}}/libs"}}]
+;
+
+test "a symlink into the keg still resolves after an upgrade or a rollback" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const next = try a.print("{s}/Cellar/glow/2.0.0", .{h.prefix});
+    for ([_][]const u8{ h.keg, next }) |keg| {
+        try seedFile(&h, try a.print("{s}/plugins/one", .{keg}), "one");
+        try seedFile(&h, try a.print("{s}/share/glow/certs", .{keg}), "certs");
+        try seedFile(&h, try a.print("{s}/lib/a.dylib", .{keg}), "lib");
+    }
+    try linkOptAt(&h, h.keg);
+    const steps = try parseSteps(&h, keg_link_steps);
+    runSteps(h.ctx(), steps);
+    try testing.expect(!h.flog.hasErrors());
+
+    // The swap `mt upgrade` and `mt rollback` make: opt moves, the old keg goes.
+    try linkOptAt(&h, next);
+    try std.Io.Dir.cwd().deleteTree(h.io, h.keg);
+    for ([_][2][]const u8{ .{ "var/plugins/one", "one" }, .{ "var/certs", "certs" }, .{ "var/libs/a.dylib", "lib" } }) |want| {
+        try testing.expectEqualStrings(want[1], try readBack(&h, try a.print("{s}/{s}", .{ h.prefix, want[0] })));
+    }
+
+    // A run for the new keg finds its own links and needs no `force`.
+    var ctx = h.ctx();
+    ctx.keg_path = next;
+    runSteps(ctx, steps);
+    try testing.expect(!h.flog.hasErrors());
+}
+
+test "a rerun moves a link written into this keg over to opt" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const link = try a.print("{s}/var/plugins/one", .{h.prefix});
+    try seedFile(&h, try a.print("{s}/plugins/one", .{h.keg}), "one");
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/var/plugins", .{h.prefix}));
+    try std.Io.Dir.symLinkAbsolute(h.io, try a.print("{s}/plugins/one", .{h.keg}), link, .{});
+    try linkOptAt(&h, h.keg);
+    runSteps(h.ctx(), try parseSteps(&h,
+        \\[{"type":"symlink","source":{"path":"{{prefix}}/plugins/one"},"target":{"path":"{{var}}/plugins/one"}}]
+    ));
+    try testing.expect(!h.flog.hasErrors());
+    try testing.expectEqualStrings(try a.print("{s}/opt/glow/plugins/one", .{h.prefix}), try linkText(&h, link));
+}
+
+test "a link stays on the keg path while opt does not name this keg" {
+    const Opt = enum { absent, other_keg };
+    for ([_]Opt{ .absent, .other_keg }) |state| {
+        var h = try TestHarness.init();
+        defer h.deinit();
+        const a = h.arena.allocator();
+        const other = try a.print("{s}/Cellar/glow/9.9.9", .{h.prefix});
+        try std.Io.Dir.cwd().createDirPath(h.io, other);
+        if (state == .other_keg) try linkOptAt(&h, other);
+        runSteps(h.ctx(), try parseSteps(&h,
+            \\[{"type":"symlink","source":{"path":"{{prefix}}/plugins/one"},"target":{"path":"{{var}}/plugins/one"}}]
+        ));
+        try testing.expect(!h.flog.hasErrors());
+        try testing.expectEqualStrings(
+            try a.print("{s}/plugins/one", .{h.keg}),
+            try linkText(&h, try a.print("{s}/var/plugins/one", .{h.prefix})),
+        );
+    }
+}
+
+test "only a source inside the keg is rewritten through opt" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try linkOptAt(&h, h.keg);
+    const sibling = try a.print("{s}_1/x", .{h.keg});
+    try testing.expectEqualStrings(sibling, throughOpt(h.ctx(), sibling));
+    try testing.expectEqualStrings(try a.print("{s}/opt/glow", .{h.prefix}), throughOpt(h.ctx(), h.keg));
+    // A cask has no opt link of its own.
+    var cask = h.ctx();
+    cask.subject = .{ .cask = undefined };
+    try testing.expectEqualStrings(h.keg, throughOpt(cask, h.keg));
+}
+
+test "uninstall mode removes a link in either form" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const link = try a.print("{s}/var/one", .{h.prefix});
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/var", .{h.prefix}));
+    try linkOptAt(&h, h.keg);
+    const steps = try parseSteps(&h,
+        \\[{"type":"symlink","source":{"path":"{{prefix}}/one"},"target":{"path":"{{var}}/one"},"uninstall":true}]
+    );
+    for ([_][]const u8{ try a.print("{s}/opt/glow/one", .{h.prefix}), try a.print("{s}/one", .{h.keg}) }) |form| {
+        try std.Io.Dir.symLinkAbsolute(h.io, form, link, .{});
+        runUninstallSteps(h.ctx(), steps);
+        try testing.expectError(error.FileNotFound, linkText(&h, link));
+    }
 }
 
 test "symlink surfaces an IO failure instead of reporting success" {
