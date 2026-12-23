@@ -4239,12 +4239,33 @@ fn testFormulaJson(h: *TestHarness, steps_json: []const u8) ![]const u8 {
     );
 }
 
+test "a formula_name step path resolves to the real directory, not the placeholder" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/share", .{h.keg}));
+    try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = try a.print("{s}/share/glow.dat", .{h.keg}), .data = "x" });
+    // An existing cluster: the step is handled only if it looks in var/glow.
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/var/glow", .{h.prefix}));
+    try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = try a.print("{s}/var/glow/PG_VERSION", .{h.prefix}), .data = "1" });
+
+    try testing.expect(execute(h.ctx(), try testFormulaJson(&h,
+        \\[{"type":"link_dir","source":{"base":"prefix","path":"share"},"target":{"base":"homebrew_prefix","path":"share/{{formula_name}}"}},
+        \\ {"type":"init_data_dir","path":{"base":"var","path":"{{formula_name}}"},"using":"postgresql_initdb"}]
+    )));
+    try testing.expect(!h.flog.hasErrors());
+    try testing.expect(pathExists(h.io, try a.print("{s}/share/glow/glow.dat", .{h.prefix})));
+    try testing.expect(!pathExists(h.io, try a.print("{s}/share/{{{{formula_name}}}}", .{h.prefix})));
+}
+
 test "expandTemplates substitutes known tokens and leaves unknown verbatim" {
     var h = try TestHarness.init();
     defer h.deinit();
     const c = h.ctx();
 
     try testing.expectEqualStrings("glow", try expandTemplates(c, "{{name}}"));
+    try testing.expectEqualStrings("var/glow", try expandTemplates(c, "var/{{formula_name}}"));
     try testing.expectEqualStrings("v1.2.3", try expandTemplates(c, "v{{version}}"));
     try testing.expectEqualStrings("1", try expandTemplates(c, "{{version.major}}"));
     try testing.expectEqualStrings("1.2", try expandTemplates(c, "{{version.major_minor}}"));
