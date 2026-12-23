@@ -189,6 +189,11 @@ pub fn atomicReplaceFileAt(io: std.Io, dir: std.Io.Dir, leaf: []const u8, data: 
     return atomicWriteAt(io, dir, leaf, data, default_sync_ops, perms, .umask);
 }
 
+/// `atomicReplaceFileAt` with an exact mode, umask notwithstanding.
+pub fn atomicWriteFileModeAt(io: std.Io, dir: std.Io.Dir, leaf: []const u8, data: []const u8, permissions: std.Io.File.Permissions) !void {
+    return atomicWriteAt(io, dir, leaf, data, default_sync_ops, permissions, .exact);
+}
+
 const ModePolicy = enum { umask, exact };
 
 fn atomicWriteFileImpl(
@@ -512,6 +517,18 @@ test "atomicReplaceFileAt replaces through the open directory and keeps the mode
 }
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "atomicWriteFileModeAt sets the exact mode in the opened directory under a restrictive umask" {
+    const io = std.Options.debug_io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const old = std.c.umask(0o077);
+    defer _ = std.c.umask(old);
+
+    try atomicWriteFileModeAt(io, tmp.dir, "bundle", "x", @fromBackingInt(@intCast(0o644)));
+    const st = try tmp.dir.statFile(io, "bundle", .{});
+    try std.testing.expectEqual(0o644, st.permissions.toMode() & 0o777);
+}
 
 test "atomicReplaceFileAt does not block on a FIFO at the leaf" {
     const io = std.Options.debug_io;
