@@ -569,9 +569,9 @@ fn formulaTemplateValue(ctx: StepsCtx, token: []const u8) ?[]const u8 {
         .keg_bin => a.print("{s}/bin", .{ctx.keg_path}) catch null,
         // Keg-relative, matching Homebrew's `libexec` in a formula body.
         .keg_libexec => a.print("{s}/libexec", .{ctx.keg_path}) catch null,
+        .pkgshare => a.print("{s}/share/{s}", .{ ctx.keg_path, ctx.name }) catch null,
         // Prefix-relative, matching `resolveBase` for the same names.
         .pkgetc => a.print("{s}/etc/{s}", .{ ctx.prefix, ctx.name }) catch null,
-        .pkgshare => a.print("{s}/share/{s}", .{ ctx.prefix, ctx.name }) catch null,
         .opt_pkgshare => a.print("{s}/opt/{s}/share/{s}", .{ ctx.prefix, ctx.name, ctx.name }) catch null,
         .bash_completion => a.print("{s}/etc/bash_completion.d", .{ctx.keg_path}) catch null,
         .zsh_completion => a.print("{s}/share/zsh/site-functions", .{ctx.keg_path}) catch null,
@@ -683,7 +683,7 @@ fn resolveFormulaBase(ctx: StepsCtx, base: []const u8, formula_ref: ?[]const u8)
         .bin => a.print("{s}/bin", .{ctx.prefix}) catch null,
         .libexec => a.print("{s}/libexec", .{ctx.keg_path}) catch null,
         .pkgetc => a.print("{s}/etc/{s}", .{ ctx.prefix, ctx.name }) catch null,
-        .pkgshare => a.print("{s}/share/{s}", .{ ctx.prefix, ctx.name }) catch null,
+        .pkgshare => a.print("{s}/share/{s}", .{ ctx.keg_path, ctx.name }) catch null,
         .opt_pkgshare => a.print("{s}/opt/{s}/share/{s}", .{ ctx.prefix, ctx.name, ctx.name }) catch null,
         .frameworks => a.print("{s}/Frameworks", .{ctx.keg_path}) catch null,
         .formula_pkgetc => {
@@ -4402,7 +4402,7 @@ test "resolveBase maps every observed upstream token into the malt prefix" {
         .{ .base = "lib", .formula = null, .want = try a.print("{s}/lib", .{h.prefix}) },
         .{ .base = "bin", .formula = null, .want = try a.print("{s}/bin", .{h.prefix}) },
         .{ .base = "pkgetc", .formula = null, .want = try a.print("{s}/etc/glow", .{h.prefix}) },
-        .{ .base = "pkgshare", .formula = null, .want = try a.print("{s}/share/glow", .{h.prefix}) },
+        .{ .base = "pkgshare", .formula = null, .want = try a.print("{s}/share/glow", .{h.keg}) },
         .{ .base = "opt_pkgshare", .formula = null, .want = try a.print("{s}/opt/glow/share/glow", .{h.prefix}) },
         .{ .base = "formula_pkgetc", .formula = "ca-certificates", .want = try a.print("{s}/etc/ca-certificates", .{h.prefix}) },
         .{ .base = "formula_opt_prefix", .formula = "ca-certificates", .want = try a.print("{s}/opt/ca-certificates", .{h.prefix}) },
@@ -7907,8 +7907,9 @@ test "expandTemplates resolves the keg/prefix tokens that only existed as bases"
         try h.arena.allocator().print("{s}/etc/glow/cert.pem", .{h.prefix}),
         pkgetc,
     );
+    // Brew's `pkgshare` is in the keg; the prefix copy is missing until linked.
     try testing.expectEqualStrings(
-        try h.arena.allocator().print("{s}/share/glow", .{h.prefix}),
+        try h.arena.allocator().print("{s}/share/glow", .{h.keg}),
         try expandTemplates(c, "{{pkgshare}}"),
     );
     // dbus embeds `{{var}}` in a run argument; it resolved as a base but had
@@ -8444,7 +8445,7 @@ test "set_permissions applies symbolic modes and skips paths that do not exist" 
     defer h.deinit();
     const a = h.arena.allocator();
 
-    const file = try a.print("{s}/share/glow/save", .{h.prefix});
+    const file = try a.print("{s}/share/glow/save", .{h.keg});
     try std.Io.Dir.cwd().createDirPath(h.io, std.Io.Dir.path.dirname(file).?);
     try atomic.atomicWriteFile(h.io, file, "x\n");
     try chmodPath(h.io, file, 0o644);
