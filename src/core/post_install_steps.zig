@@ -362,26 +362,30 @@ fn admitStep(ctx: StepsCtx, obj: std.json.ObjectMap) ?StepTag {
         return null;
     };
     if (unhonouredKey(ctx, tag, obj)) return null;
-    // std asserts no NUL in a file name, and an argv string is cut at one.
-    if (holdsNul(.{ .object = obj })) {
-        logUnsupported(ctx, "step holding a NUL byte");
+    if (valueDefect(.{ .object = obj }, 0)) |defect| {
+        logUnsupported(ctx, defect);
         return null;
     }
     return tag;
 }
 
-fn holdsNul(value: std.json.Value) bool {
+/// Real steps nest a handful of levels; the bound keeps a hostile one off the stack.
+const step_max_depth = 16;
+
+fn valueDefect(value: std.json.Value, depth: usize) ?[]const u8 {
+    if (depth > step_max_depth) return "step nested too deeply";
     switch (value) {
-        .string => |s| return std.mem.findScalar(u8, s, 0) != null,
+        // std asserts no NUL in a file name, and an argv string is cut at one.
+        .string => |s| if (std.mem.findScalar(u8, s, 0) != null) return "step holding a NUL byte",
         .array => |a| for (a.items) |item| {
-            if (holdsNul(item)) return true;
+            if (valueDefect(item, depth + 1)) |defect| return defect;
         },
         .object => |o| for (o.values()) |item| {
-            if (holdsNul(item)) return true;
+            if (valueDefect(item, depth + 1)) |defect| return defect;
         },
         else => {},
     }
-    return false;
+    return null;
 }
 
 /// Only an explicit `false` — the compacted default — is a request malt can
@@ -732,6 +736,13 @@ fn resolvePathSpec(ctx: StepsCtx, obj: std.json.ObjectMap, key: []const u8) ?[]c
 /// A null `key` resolves quietly, for callers that report the failure better
 /// themselves than a second entry for the same spec would.
 fn resolveSpec(ctx: StepsCtx, spec: std.json.ObjectMap, key: ?[]const u8) ?[]const u8 {
+    const path = joinSpec(ctx, spec, key) orelse return null;
+    if (path.len < std.Io.Dir.max_path_bytes) return path;
+    if (key != null) logUnsupported(ctx, "path too long");
+    return null;
+}
+
+fn joinSpec(ctx: StepsCtx, spec: std.json.ObjectMap, key: ?[]const u8) ?[]const u8 {
     const raw = getString(spec, "path") orelse {
         if (key) |k| logUnsupported(ctx, k);
         return null;
@@ -1762,15 +1773,24 @@ fn checkedPath(ctx: StepsCtx, raw: []const u8) ?[]const u8 {
 
 /// Every link resolved. A part that is not there yet is kept as written under
 /// the resolved part that is; a path that is not absolute is kept whole. Null
-/// only when memory runs out.
+/// only when memory runs out. A loop, so a path of any length costs no stack.
 fn realDir(ctx: StepsCtx, path: []const u8) ?[]const u8 {
     if (!std.Io.Dir.path.isAbsolute(path)) return path;
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    if (std.Io.Dir.realPathFileAbsolute(ctx.io, path, &buf)) |n| {
-        return ctx.allocator.dupe(u8, buf[0..n]) catch null;
-    } else |_| {}
-    const parent = std.Io.Dir.path.dirname(path) orelse return path;
-    return std.Io.Dir.path.join(ctx.allocator, &.{ realDir(ctx, parent) orelse return null, std.Io.Dir.path.basename(path) }) catch null;
+    var head = path;
+    while (true) {
+        if (std.Io.Dir.realPathFileAbsolute(ctx.io, head, &buf)) |n| {
+            var out: std.ArrayList(u8) = .empty;
+            out.appendSlice(ctx.allocator, buf[0..n]) catch return null;
+            var parts = std.mem.tokenizeScalar(u8, path[head.len..], '/');
+            while (parts.next()) |part| {
+                if (!std.mem.endsWith(u8, out.items, "/")) out.append(ctx.allocator, '/') catch return null;
+                out.appendSlice(ctx.allocator, part) catch return null;
+            }
+            return out.items;
+        } else |_| {}
+        head = std.Io.Dir.path.dirname(head) orelse return path;
+    }
 }
 
 /// The path with every link resolved except a link at the end: a step that
@@ -4849,6 +4869,60 @@ test "execute refuses a NUL byte in a guard path" {
     try expectStepRefused(
         \\{"type":"mkdir_p","path":{"base":"var","path":"made"},"guards":[{"condition":"if_exists","base":"var","path":"a\u0000b"}]}
     );
+}
+
+/// `[[[ ... ]]]` under a key no step reads, deeper than any stack holds.
+fn deepStep(h: *TestHarness) ![]const std.json.Value {
+    const a = h.arena.allocator();
+    var v: std.json.Value = .{ .string = "x" };
+    for (0..200_000) |_| {
+        var arr: std.json.Array = .init(a);
+        try arr.append(v);
+        v = .{ .array = arr };
+    }
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(a, "type", .{ .string = "mkdir_p" });
+    try obj.put(a, "id", v);
+    const steps = try a.alloc(std.json.Value, 1);
+    steps[0] = .{ .object = obj };
+    return steps;
+}
+
+test "a step nested past the depth limit is refused, not recursed into" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const steps = try deepStep(&h);
+    runSteps(h.ctx(), steps);
+    checkSteps(h.ctx(), steps);
+    try testing.expectEqual(@as(usize, 2), h.flog.entries().len);
+    for (h.flog.entries()) |e| try testing.expect(std.mem.find(u8, e.detail, "nested too deeply") != null);
+}
+
+test "a path longer than the OS limit is refused, not walked" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const long = try a.alloc(u8, 200_000);
+    for (long, 0..) |*c, i| c.* = if (i % 2 == 0) 'a' else '/';
+    // Short as written, over the limit once the base is joined.
+    const edge = long[0 .. std.Io.Dir.max_path_bytes - 2];
+    for ([_][]const u8{ long, edge }) |path| {
+        const json = try a.print("[{{\"type\":\"touch\",\"path\":{{\"base\":\"var\",\"path\":\"{s}\"}}}}]", .{path});
+        const before = h.flog.entries().len;
+        runSteps(h.ctx(), try parseSteps(&h, json));
+        try testing.expect(h.flog.entries().len > before);
+        try testing.expect(std.mem.find(u8, h.flog.entries()[before].detail, "path too long") != null);
+    }
+}
+
+// Glob results and link names are built past `resolveSpec`.
+test "resolving a path longer than the OS limit does not recurse per part" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const long = try a.alloc(u8, 200_000);
+    for (long, 0..) |*c, i| c.* = if (i % 2 == 0) '/' else 'a';
+    try testing.expectEqualStrings(long, realDir(h.ctx(), long).?);
 }
 
 test "execute refuses a remove that carries no target guard" {
