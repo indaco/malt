@@ -2260,12 +2260,12 @@ fn stepSetPermissions(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         const spec = resolveSpec(ctx, item.object, "paths") orelse return false;
         const matches = expandGlob(ctx, spec, true) orelse return false;
         for (matches) |path| {
-            // A path the formula declared but did not ship is a skip upstream
-            // too: `existing_step_paths` filters before chmod runs.
             if (!std.Io.Dir.path.isAbsolute(path)) {
                 logUnsupported(ctx, "set_permissions of a relative path");
                 return false;
             }
+            // A path the formula declared but did not ship is a skip upstream
+            // too: `existing_step_paths` filters before chmod runs.
             if (!pathExists(ctx.io, path)) continue;
             if (!confined(ctx, path)) return false;
             const leaf: ChmodLeaf = .{ .mode = mode };
@@ -3584,9 +3584,9 @@ fn buildCaBundle(ctx: StepsCtx, argv: []const []const u8) !void {
     try validatePath(ctx, argv[2]);
 
     // A lexical prefix check would let a link planted inside the keg read
-    // whatever it points at, but refusing links outright is wrong too: malt's
-    // own linker points `{prefix}/share/<name>` entries into the keg, and the
-    // real source is one of them. Resolve first, then confine where it landed.
+    // whatever it points at, but refusing links outright is wrong too: a keg
+    // may ship the file as a link, as malt's own prefix entries are. Resolve
+    // first, then confine where it landed.
     try validatePath(ctx, argv[1]);
     var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     // Read the resolved path, not the one handed in: opening the link again
