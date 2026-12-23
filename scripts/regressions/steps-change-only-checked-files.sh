@@ -19,8 +19,10 @@ steps=(
   placeLink symlinkGlob stepRemove removeTrees stepInreplace stepLinkChildren
   linkDirRecursive chmodConfined chownConfined stepCopy stepMove
   stepMoveContents stepInstallGzippedExecutable gunzipConfined
+  writeClangConfigs setModeIfPresent linkPeclDir mergePearTree repairPearConf
+  enableOpcache stepConfigurePhp stepInitDataDir buildCaBundle
 )
-calls='cwd\(\)\.(createDirPath|deleteTree|deleteFile|symLink|rename)|deleteFileAbsolute|createDirAbsolute|symLinkAbsolute|renameAbsolute|createFileAbsolute|openTargetNoFollow\(|atomicReplaceFile\(|atomicRename\(|cloneTree\('
+calls='cwd\(\)\.(createDirPath|deleteTree|deleteFile|symLink|rename)|deleteFileAbsolute|createDirAbsolute|symLinkAbsolute|renameAbsolute|createFileAbsolute|openTargetNoFollow\(|atomicReplaceFile\(|atomicRename\(|cloneTree\(|atomicWriteFile\(|atomicWriteFileMode\('
 bad=0
 for fn in "${steps[@]}"; do
   body=$(awk -v f="fn $fn(" '
@@ -67,7 +69,8 @@ if ! out=$(cd "$ROOT" && zig test -lc -framework Security -framework CoreFoundat
   -Mroot="$HARNESS" \
   -Mc_clonefile="$STUBS/c_clonefile.zig" \
   -Mc_mount="$STUBS/c_mount.zig" \
-  --test-filter "planted after the open" 2>&1); then
+  --test-filter "planted after the open" \
+  --test-filter "linked out of bounds" 2>&1); then
   echo "$out" | tail -20 >&2
   echo "FAIL: a step did not keep to the directory it opened" >&2
   exit 1

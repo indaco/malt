@@ -950,6 +950,12 @@ fn madeDir(ctx: StepsCtx, step: []const u8, path: []const u8) bool {
     return true;
 }
 
+/// For a step that only needs `path` to be there: what exists is left as it
+/// is, a user's own link included.
+fn madeDirIfAbsent(ctx: StepsCtx, step: []const u8, path: []const u8) bool {
+    return dirExists(ctx.io, path) or madeDir(ctx, step, path);
+}
+
 /// `mkdir`: one level only, like upstream's `Dir.mkdir`. A missing parent
 /// raises there, so it is fatal here rather than quietly created.
 fn stepMkdir(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
@@ -2710,12 +2716,20 @@ fn writeClangConfigs(ctx: StepsCtx, macos_major: u32, kernel_major: u32) bool {
 
     const content = a.print("-isysroot {s}/SDKs/MacOSX{d}.sdk\n", .{ command_line_tools, macos_major }) catch return false;
     if (!confined(ctx, config_dir)) return false;
-    std.Io.Dir.cwd().createDirPath(ctx.io, config_dir) catch {};
+    // Held open: a link at the directory, or planted later, cannot take the writes out.
+    const dir = openDirMaking(ctx, config_dir) catch |e| switch (e) {
+        error.PathSandboxViolation => {
+            logViolation(ctx, config_dir);
+            return false;
+        },
+        else => return ioFail(ctx, "configure_clang_system", config_dir, e),
+    };
+    defer dir.close(ctx.io);
     for (paths) |path| {
         // Atomic, like upstream: the only completeness check on the next run
         // is that all six files exist, so a torn write would be mistaken for
         // a finished one and leave clang without an SDK for good.
-        atomic.atomicWriteFile(ctx.io, path, content) catch {
+        atomic.atomicReplaceFileAt(ctx.io, dir, std.Io.Dir.path.basename(path), content) catch {
             logCmdFail(ctx, ctx.allocator.print("could not write {s}", .{path}) catch path);
             return false;
         };
@@ -2818,7 +2832,7 @@ fn stepConfigurePhp(ctx: StepsCtx) bool {
     for (pear_dir_keys) |k| {
         const dir = a.print("{s}{s}", .{ pear_path, k.suffix }) catch return false;
         if (!confined(ctx, dir)) return false;
-        std.Io.Dir.cwd().createDirPath(ctx.io, dir) catch |e| return ioFail(ctx, "configure_php", dir, e);
+        if (!madeDirIfAbsent(ctx, "configure_php", dir)) return false;
         ok = pearConfigSet(ctx, k.key, dir) and ok;
     }
     const settings = [_][2][]const u8{
@@ -2884,7 +2898,12 @@ fn setPearModes(ctx: StepsCtx, pear: []const u8) bool {
 
 /// A missing path is fine: the keg may not ship it. Any other failure is fatal.
 fn setModeIfPresent(ctx: StepsCtx, path: []const u8, mode: u32) bool {
-    const f = openTargetNoFollow(ctx, path, .{ .write = false }) catch |e| switch (e) {
+    const t = openTarget(ctx, path) catch |e| switch (e) {
+        error.Missing => return true,
+        error.Refused => return refusedOrMissing(ctx, "configure_php", path, e),
+    };
+    defer t.close(ctx.io);
+    const f = openLeafNoFollow(t, .{ .write = false }) catch |e| switch (e) {
         error.FileNotFound => return true,
         error.PathSandboxViolation => {
             logViolation(ctx, path);
@@ -2901,7 +2920,7 @@ fn setModeIfPresent(ctx: StepsCtx, path: []const u8, mode: u32) bool {
 /// real `pecl` entry in the keg is the user's and stays.
 fn linkPeclDir(ctx: StepsCtx, pecl_root: []const u8, ext_dir: []const u8) bool {
     if (!confined(ctx, ext_dir)) return false;
-    std.Io.Dir.cwd().createDirPath(ctx.io, ext_dir) catch |e| return ioFail(ctx, "configure_php", ext_dir, e);
+    if (!madeDirIfAbsent(ctx, "configure_php", ext_dir)) return false;
     const link = ctx.allocator.print("{s}/pecl", .{ctx.keg_path}) catch return false;
     if (!confined(ctx, link)) return false;
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -2930,23 +2949,26 @@ fn pearSourceInKeg(ctx: StepsCtx, src: []const u8) bool {
 /// only `dst` holds stay: PEAR's registry holds packages the user installed later.
 fn mergePearTree(ctx: StepsCtx, src: []const u8, dst: []const u8) bool {
     if (!confined(ctx, dst)) return false;
-    std.Io.Dir.cwd().createDirPath(ctx.io, dst) catch |e| return ioFail(ctx, "configure_php", dst, e);
+    if (!madeDirIfAbsent(ctx, "configure_php", dst)) return false;
     var src_dir = std.Io.Dir.openDirAbsolute(ctx.io, src, .{ .iterate = true }) catch |e| switch (e) {
         error.FileNotFound => return true,
         else => return ioFail(ctx, "configure_php", src, e),
     };
     defer src_dir.close(ctx.io);
     if (!pearSourceInKeg(ctx, src)) return false;
-    var dst_dir = std.Io.Dir.openDirAbsolute(ctx.io, dst, .{}) catch |e| return ioFail(ctx, "configure_php", dst, e);
-    defer dst_dir.close(ctx.io);
     var walker = src_dir.walk(ctx.allocator) catch return false;
     defer walker.deinit();
     while (walker.next(ctx.io) catch |e| return ioFail(ctx, "configure_php", src, e)) |entry| {
         const target = ctx.allocator.print("{s}/{s}", .{ dst, entry.path }) catch return false;
         if (!confined(ctx, target)) return false;
         switch (entry.kind) {
-            .directory => dst_dir.createDirPath(ctx.io, entry.path) catch |e| return ioFail(ctx, "configure_php", target, e),
-            .file => std.Io.Dir.copyFile(entry.dir, entry.basename, dst_dir, entry.path, ctx.io, .{}) catch |e| return ioFail(ctx, "configure_php", target, e),
+            .directory => if (!madeDirIfAbsent(ctx, "configure_php", target)) return false,
+            // Each file goes through its own checked directory, not a path below `dst`.
+            .file => {
+                const t = openTarget(ctx, target) catch |e| return refusedOrMissing(ctx, "configure_php", target, e);
+                defer t.close(ctx.io);
+                std.Io.Dir.copyFile(entry.dir, entry.basename, t.dir, t.leaf, ctx.io, .{}) catch |e| return ioFail(ctx, "configure_php", target, e);
+            },
             // The PEAR tree ships none; a link here would point out of it.
             else => {},
         }
@@ -2988,9 +3010,12 @@ fn repairPearConf(ctx: StepsCtx, etc_php: []const u8) bool {
         error.Reported => return false,
         else => return ioFail(ctx, "configure_php", live, e),
     };
+    // The backup is a sibling of `live`, so one handle serves both writes.
+    const t = openTarget(ctx, live) catch |e| return refusedOrMissing(ctx, "configure_php", live, e);
+    defer t.close(ctx.io);
     // Write the copy first: a failed write then never leaves `live` missing.
-    if (!backup.holds_copy) atomic.atomicWriteFileMode(ctx.io, backup.name, broken, perms) catch |e| return ioFail(ctx, "configure_php", backup.name, e);
-    atomic.atomicWriteFileMode(ctx.io, live, body, perms) catch |e| return ioFail(ctx, "configure_php", live, e);
+    if (!backup.holds_copy) atomic.atomicWriteFileModeAt(ctx.io, t.dir, std.Io.Dir.path.basename(backup.name), broken, perms) catch |e| return ioFail(ctx, "configure_php", backup.name, e);
+    atomic.atomicWriteFileModeAt(ctx.io, t.dir, t.leaf, body, perms) catch |e| return ioFail(ctx, "configure_php", live, e);
     return true;
 }
 
@@ -3035,7 +3060,7 @@ fn enableOpcache(ctx: StepsCtx, etc_php: []const u8, ext_name: []const u8) bool 
     const a = ctx.allocator;
     const conf_d = a.print("{s}/conf.d", .{etc_php}) catch return false;
     if (!confined(ctx, conf_d)) return false;
-    std.Io.Dir.cwd().createDirPath(ctx.io, conf_d) catch |e| return ioFail(ctx, "configure_php", conf_d, e);
+    if (!madeDirIfAbsent(ctx, "configure_php", conf_d)) return false;
     const so = a.print("{s}/opt/{s}/lib/php/{s}/opcache.so", .{ ctx.prefix, ctx.name, ext_name }) catch return false;
     if (!fileExists(ctx.io, so)) return true;
     const ini = a.print("{s}/ext-opcache.ini", .{conf_d}) catch return false;
@@ -3054,7 +3079,9 @@ fn enableOpcache(ctx: StepsCtx, etc_php: []const u8, ext_name: []const u8) bool 
     };
     const body = opcacheIni(a, existing, so) catch return false;
     if (existing) |old| if (std.mem.eql(u8, old, body)) return true;
-    atomic.atomicReplaceFile(ctx.io, ini, body) catch |e| return ioFail(ctx, "configure_php", ini, e);
+    const t = openTarget(ctx, ini) catch |e| return refusedOrMissing(ctx, "configure_php", ini, e);
+    defer t.close(ctx.io);
+    atomic.atomicReplaceFileAt(ctx.io, t.dir, t.leaf, body) catch |e| return ioFail(ctx, "configure_php", ini, e);
     return true;
 }
 
@@ -3482,10 +3509,14 @@ fn buildCaBundle(ctx: StepsCtx, argv: []const []const u8) !void {
     // the nearest ancestor that already exists, so it sees the link.
     try validateWriteDir(ctx, argv[2]);
     if (!notProtected(ctx, argv[2], checkedPath(ctx, argv[2]))) return error.PathSandboxViolation;
-    try std.Io.Dir.cwd().createDirPath(ctx.io, dir);
+    // Made and written through one handle, so a link planted now is not followed.
+    const d = try openDirMaking(ctx, dir);
+    defer d.close(ctx.io);
+    const leaf = std.Io.Dir.path.basename(argv[2]);
+    if (!heldNotProtected(ctx, d, argv[2], leaf)) return error.PathSandboxViolation;
     // 0644 explicitly: the script chmods it, and a restrictive umask would
     // otherwise leave the trust store unreadable to every other user.
-    try atomic.atomicWriteFileMode(ctx.io, argv[2], bundle, @fromBackingInt(@intCast(0o644)));
+    try atomic.atomicWriteFileModeAt(ctx.io, d, leaf, bundle, @fromBackingInt(@intCast(0o644)));
 }
 
 // --- data-dir initialisers ---------------------------------------------------
@@ -3569,11 +3600,11 @@ fn stepInitDataDir(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         logCmdFail(ctx, ctx.allocator.print("{s} initialiser not found in the keg", .{using}) catch using);
         return false;
     }
-    std.Io.Dir.cwd().createDirPath(ctx.io, datadir) catch {};
+    if (!madeDirIfAbsent(ctx, "init_data_dir", datadir)) return false;
     // Never pre-create the marker's parent: the initialisers refuse a
     // non-empty data dir, and they create their own subtrees.
     const tmpdir = ctx.allocator.print("{s}/var/tmp", .{ctx.prefix}) catch return false;
-    std.Io.Dir.cwd().createDirPath(ctx.io, tmpdir) catch {};
+    if (!madeDirIfAbsent(ctx, "init_data_dir", tmpdir)) return false;
     // initdb takes no --tmpdir, so TMPDIR is the only way to keep its scratch
     // space inside the prefix, where the fence grants file creation.
     if (spawnFenced(ctx, plan.argv, &.{.{ .key = "TMPDIR", .value = tmpdir }}, using, .{ .allow_ipc = true })) return true;
@@ -3581,7 +3612,12 @@ fn stepInitDataDir(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     // then refuse the non-empty dir on every retry. Remove what this run
     // created so the next install/upgrade starts clean. postgres already
     // self-cleans, so this is a no-op there.
-    if (!preexisted) std.Io.Dir.cwd().deleteTree(ctx.io, datadir) catch {};
+    // The initialiser ran in between, so the parent is opened and checked again.
+    if (!preexisted) {
+        const t = openTarget(ctx, datadir) catch return false;
+        defer t.close(ctx.io);
+        t.dir.deleteTree(ctx.io, t.leaf) catch {};
+    }
     return false;
 }
 
@@ -3840,7 +3876,7 @@ const path_changing_calls = [_][]const u8{
     "cwd().createDirPath", "cwd().deleteTree",    "cwd().deleteFile",   "cwd().symLink",
     "deleteFileAbsolute",  "createDirAbsolute",   "symLinkAbsolute",    "renameAbsolute",
     "createFileAbsolute",  "openTargetNoFollow(", "atomicReplaceFile(", "atomicRename(",
-    "cloneTree(",          "cwd().rename",
+    "cloneTree(",          "cwd().rename",        "atomicWriteFile(",   "atomicWriteFileMode(",
 };
 
 // `stepChangeDylibId` is a known exception: it hands a path to install_name_tool
@@ -3848,12 +3884,14 @@ const path_changing_calls = [_][]const u8{
 /// Steps that change files only through a directory they opened, so the fence
 /// below fails when one of them goes back to a path it resolves again.
 const handle_steps = [_][]const u8{
-    "fn mkParent(",         "fn stepMkdirP(",       "fn stepMkdir(",        "fn stepTouch(",
-    "fn stepWrite(",        "fn stepSymlink(",      "fn clearForLink(",     "fn placeLink(",
-    "fn symlinkGlob(",      "fn stepRemove(",       "fn removeTrees(",      "fn stepInreplace(",
-    "fn stepLinkChildren(", "fn linkDirRecursive(", "fn chmodConfined(",    "fn chownConfined(",
-    "fn stepCopy(",         "fn stepMove(",         "fn stepMoveContents(", "fn stepInstallGzippedExecutable(",
-    "fn gunzipConfined(",
+    "fn mkParent(",         "fn stepMkdirP(",        "fn stepMkdir(",        "fn stepTouch(",
+    "fn stepWrite(",        "fn stepSymlink(",       "fn clearForLink(",     "fn placeLink(",
+    "fn symlinkGlob(",      "fn stepRemove(",        "fn removeTrees(",      "fn stepInreplace(",
+    "fn stepLinkChildren(", "fn linkDirRecursive(",  "fn chmodConfined(",    "fn chownConfined(",
+    "fn stepCopy(",         "fn stepMove(",          "fn stepMoveContents(", "fn stepInstallGzippedExecutable(",
+    "fn gunzipConfined(",   "fn writeClangConfigs(", "fn setModeIfPresent(", "fn linkPeclDir(",
+    "fn mergePearTree(",    "fn repairPearConf(",    "fn enableOpcache(",    "fn stepConfigurePhp(",
+    "fn stepInitDataDir(",  "fn buildCaBundle(",
 };
 
 test "steps that change files do so through an open directory, not a path" {
@@ -8004,6 +8042,43 @@ test "configure_clang_system writes nothing when every config file already exist
     // A second run must leave a complete set exactly as the user has it.
     try testing.expect(writeClangConfigs(h.ctx(), 26, 25));
     try testing.expectEqualStrings("user edit\n", try fs_read.readFileAllAbsolute(h.io, a, probe, 4096));
+}
+
+test "configure_clang_system writes nothing through a config directory linked out of bounds" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+
+    // Only the parent was checked, so the leaf link led the writes outside.
+    const outside = try uniquePrefix(h.io);
+    defer testing.allocator.free(outside);
+    defer std.Io.Dir.cwd().deleteTree(h.io, outside) catch {};
+    const etc = try a.print("{s}/etc", .{h.prefix});
+    try std.Io.Dir.cwd().createDirPath(h.io, etc);
+    try std.Io.Dir.symLinkAbsolute(h.io, outside, try a.print("{s}/clang", .{etc}), .{});
+
+    try testing.expect(!writeClangConfigs(h.ctx(), 26, 25));
+    var dir = try std.Io.Dir.openDirAbsolute(h.io, outside, .{ .iterate = true });
+    defer dir.close(h.io);
+    var it = dir.iterate();
+    try testing.expectEqual(null, try it.next(h.io));
+}
+
+test "a directory the user linked elsewhere still counts as present" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+
+    // A data dir moved to another disk must not turn into a refusal.
+    const outside = try uniquePrefix(h.io);
+    defer testing.allocator.free(outside);
+    defer std.Io.Dir.cwd().deleteTree(h.io, outside) catch {};
+    try std.Io.Dir.cwd().createDirPath(h.io, outside);
+    const link = try a.print("{s}/data", .{h.prefix});
+    try std.Io.Dir.symLinkAbsolute(h.io, outside, link, .{});
+
+    try testing.expect(madeDirIfAbsent(h.ctx(), "init_data_dir", link));
+    try testing.expect(!h.flog.hasErrors());
 }
 
 test "configure_clang_system keeps both targets when the version majors match" {
