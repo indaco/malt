@@ -1317,7 +1317,7 @@ fn replaceAnchoredLines(ctx: StepsCtx, content: []const u8, literal: []const u8,
 }
 
 /// The literal prefix of a `^<literal>.*` pattern — the one regexp shape
-/// upstream uses — or null for anything else. There is no regex engine here,
+/// malt handles — or null for anything else. There is no regex engine here,
 /// so a pattern this cannot fully account for must reach the fallback rather
 /// than be approximated against a live config.
 fn anchoredLineLiteral(pattern: []const u8) ?[]const u8 {
@@ -1346,13 +1346,15 @@ fn stepInreplace(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         logUnsupported(ctx, "inreplace");
         return false;
     };
-    if (before_raw.len == 0) {
+    const before = expandTemplates(ctx, before_raw) catch return false;
+    const after = expandTemplates(ctx, after_raw) catch return false;
+    // Checked after expansion: an empty `USER` empties a needle.
+    if (before.len == 0) {
         logUnsupported(ctx, "inreplace");
         return false;
     }
-    const before = expandTemplates(ctx, before_raw) catch return false;
-    const after = expandTemplates(ctx, after_raw) catch return false;
-    if (std.mem.find(u8, after, "{{") != null) {
+    // An unresolved needle would match nothing and still report success.
+    if (std.mem.find(u8, before, "{{") != null or std.mem.find(u8, after, "{{") != null) {
         // Writing a literal `{{user}}` into a config is worse than not running.
         logUnsupported(ctx, "inreplace with an unresolved template");
         return false;
@@ -4010,6 +4012,7 @@ fn uniquePrefix(io: std.Io) ![]u8 {
 
 /// Environment carrying a known `USER`, for steps that template it.
 const test_user_environ: std.process.Environ = .{ .block = .{ .slice = &[_:null]?[*:0]const u8{"USER=ada"} } };
+const test_empty_user_environ: std.process.Environ = .{ .block = .{ .slice = &[_:null]?[*:0]const u8{"USER="} } };
 
 const TestHarness = struct {
     arena: std.heap.ArenaAllocator,
@@ -4727,6 +4730,48 @@ test "execute refuses an install_gzipped_executable with a relative source" {
     try expectStepRefused(
         \\{"type":"install_gzipped_executable","source":{"path":"nope/x"},"target":{"base":"var","path":"made"}}
     );
+}
+
+/// The file is unchanged with or without the refusal, so the step's own
+/// outcome is what tells "declined" from "matched nothing".
+fn expectInreplaceRefused(before: []const u8, environ: ?std.process.Environ) !void {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    if (environ) |e| h.environ = e;
+    const body = "keep=1\n";
+    const path = try seedEtc(&h, "keep.conf", body);
+    const json = try testFormulaJson(&h, try h.arena.allocator().print(
+        \\[{{"type":"inreplace","path":{{"base":"etc","path":"keep.conf"}},"before":"{s}","after":"x"}}]
+    , .{before}));
+    _ = execute(h.ctx(), json);
+    try testing.expectEqualStrings(body, try readBack(&h, path));
+    try testing.expectEqual(@as(usize, 0), h.flog.handled_top_level);
+    try testing.expect(h.flog.entries().len > 0);
+}
+
+test "execute refuses an inreplace whose needle holds an unknown token" {
+    try expectInreplaceRefused("{{nope}}", null);
+}
+
+test "execute refuses an inreplace whose needle names a user that cannot be resolved" {
+    try expectInreplaceRefused("{{user}}", null);
+}
+
+test "execute refuses an inreplace whose needle expands to nothing" {
+    try expectInreplaceRefused("{{user}}", test_empty_user_environ);
+}
+
+test "a regexp inreplace anchors on the expanded placeholder" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const path = try seedEtc(&h, "glow.conf", try a.print("{s}/Cellar/old\nkeep=1\n", .{h.prefix}));
+    const json = try testFormulaJson(&h,
+        \\[{"type":"inreplace","path":{"base":"etc","path":"glow.conf"},"regexp":true,
+        \\  "before":"^{{HOMEBREW_CELLAR}}.*","after":"new"}]
+    );
+    try testing.expect(execute(h.ctx(), json));
+    try testing.expectEqualStrings("new\nkeep=1\n", try readBack(&h, path));
 }
 
 test "execute refuses a remove that carries no target guard" {
