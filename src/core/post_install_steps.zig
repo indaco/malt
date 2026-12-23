@@ -25,7 +25,6 @@ const codesign = @import("../macho/codesign.zig");
 const system_tools = @import("../system_tools.zig");
 const confined_source = @import("../fs/confined_source.zig");
 const child_mod = @import("child.zig");
-const Linker = @import("linker.zig").Linker;
 
 pub const FallbackLog = fallback_log.FallbackLog;
 
@@ -1228,6 +1227,10 @@ fn placeSourceLink(ctx: StepsCtx, source: []const u8, link: []const u8) bool {
     return placeLink(ctx, "symlink", content, link);
 }
 
+/// A copy of `Linker.linkable_dirs`: importing the linker would pull SQLite
+/// into this leaf. `tests/linker_core_test.zig` pins the two together.
+pub const linked_dirs = [_][]const u8{ "bin", "sbin", "lib", "include", "share", "etc" };
+
 /// `mt link` and `unlink` expect keg paths in the linked directories. In opt
 /// the link could point at itself, and in a keg it dies with that keg.
 fn keepsKegPath(ctx: StepsCtx, link: []const u8) bool {
@@ -1237,7 +1240,7 @@ fn keepsKegPath(ctx: StepsCtx, link: []const u8) bool {
         checkedPath(ctx, link) orelse return true,
     };
     const prefixes = [_][]const u8{ ctx.prefix, realDir(ctx, ctx.prefix) orelse return true };
-    for (prefixes) |prefix| for (Linker.linkable_dirs ++ [_][]const u8{ "opt", "Cellar" }) |dir| {
+    for (prefixes) |prefix| for (linked_dirs ++ [_][]const u8{ "opt", "Cellar" }) |dir| {
         const tree = std.Io.Dir.path.join(ctx.allocator, &.{ prefix, dir }) catch return true;
         for (forms) |form| if (hasPrefixFold(form, tree)) return true;
     };

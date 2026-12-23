@@ -1215,3 +1215,12 @@ test "linkHeld leaves every slot alone when one is held by another keg" {
     try testing.expect(linker_mod.isKegLinked(&db, 2));
     try testing.expect(!linker_mod.isKegLinked(&db, 1));
 }
+
+// Post-install steps keep keg paths in these directories, so `mt link` still
+// reads them as the package's own. The executor cannot import the linker.
+test "the executor's linked directories are the linker's" {
+    try std.testing.expectEqualDeep(
+        @as([]const []const u8, &malt.linker.Linker.linkable_dirs),
+        @as([]const []const u8, &malt.post_install_steps.linked_dirs),
+    );
+}
