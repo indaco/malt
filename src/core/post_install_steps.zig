@@ -453,6 +453,12 @@ const template_map = std.StaticStringMap(enum {
     version_major,
     version_major_minor,
     homebrew_prefix,
+    homebrew_cellar,
+    keg_prefix,
+    opt_prefix,
+    keg_lib,
+    keg_sbin,
+    keg_share,
     prefix_etc,
     prefix_var,
     user,
@@ -472,6 +478,12 @@ const template_map = std.StaticStringMap(enum {
     .{ "version.major", .version_major },
     .{ "version.major_minor", .version_major_minor },
     .{ "HOMEBREW_PREFIX", .homebrew_prefix },
+    .{ "HOMEBREW_CELLAR", .homebrew_cellar },
+    .{ "prefix", .keg_prefix },
+    .{ "opt_prefix", .opt_prefix },
+    .{ "lib", .keg_lib },
+    .{ "sbin", .keg_sbin },
+    .{ "share", .keg_share },
     .{ "etc", .prefix_etc },
     .{ "var", .prefix_var },
     .{ "user", .user },
@@ -542,6 +554,12 @@ fn formulaTemplateValue(ctx: StepsCtx, token: []const u8) ?[]const u8 {
         .version_major => versionComponents(ctx.version, 1),
         .version_major_minor => versionComponents(ctx.version, 2),
         .homebrew_prefix => ctx.prefix,
+        .homebrew_cellar => a.print("{s}/Cellar", .{ctx.prefix}) catch null,
+        .keg_prefix => ctx.keg_path,
+        .opt_prefix => a.print("{s}/opt/{s}", .{ ctx.prefix, ctx.name }) catch null,
+        .keg_lib => a.print("{s}/lib", .{ctx.keg_path}) catch null,
+        .keg_sbin => a.print("{s}/sbin", .{ctx.keg_path}) catch null,
+        .keg_share => a.print("{s}/share", .{ctx.keg_path}) catch null,
         .prefix_etc => a.print("{s}/etc", .{ctx.prefix}) catch null,
         .prefix_var => a.print("{s}/var", .{ctx.prefix}) catch null,
         // Null when the environment has no USER: the caller must refuse
@@ -4258,6 +4276,24 @@ test "a formula_name step path resolves to the real directory, not the placehold
     try testing.expect(!h.flog.hasErrors());
     try testing.expect(pathExists(h.io, try a.print("{s}/share/glow/glow.dat", .{h.prefix})));
     try testing.expect(!pathExists(h.io, try a.print("{s}/share/{{{{formula_name}}}}", .{h.prefix})));
+}
+
+test "path tokens resolve where brew puts them, so no step writes a literal placeholder" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const c = h.ctx();
+    const a = h.arena.allocator();
+
+    // Inline tokens are keg-relative, unlike the same names used as a base.
+    const cases = [_][2][]const u8{
+        .{ "{{prefix}}", h.keg },
+        .{ "{{lib}}", try a.print("{s}/lib", .{h.keg}) },
+        .{ "{{sbin}}", try a.print("{s}/sbin", .{h.keg}) },
+        .{ "{{share}}", try a.print("{s}/share", .{h.keg}) },
+        .{ "{{opt_prefix}}", try a.print("{s}/opt/glow", .{h.prefix}) },
+        .{ "{{HOMEBREW_CELLAR}}", try a.print("{s}/Cellar", .{h.prefix}) },
+    };
+    for (cases) |case| try testing.expectEqualStrings(case[1], try expandTemplates(c, case[0]));
 }
 
 test "expandTemplates substitutes known tokens and leaves unknown verbatim" {
