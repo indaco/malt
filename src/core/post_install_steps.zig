@@ -467,6 +467,7 @@ const template_map = std.StaticStringMap(enum {
     pwsh_completion,
 }).initComptime(.{
     .{ "name", .name },
+    .{ "formula_name", .name },
     .{ "version", .version },
     .{ "version.major", .version_major },
     .{ "version.major_minor", .version_major_minor },
