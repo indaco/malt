@@ -233,8 +233,8 @@ pub fn parseCask(allocator: std.mem.Allocator, json_bytes: []const u8) !Cask {
 /// on the host. Null (unreadable sysctl) keeps the top-level fields and
 /// gates nothing, as brew does on an OS it does not know.
 pub fn parseCaskWithMajor(allocator: std.mem.Allocator, json_bytes: []const u8, macos_major: ?u32) !Cask {
-    // Before the parse: the parser and the sidecar writers both recurse, and
-    // the writers abort past 256 levels, after the app is already placed.
+    // Before the parse: the sidecar writers abort past 256 levels, after the
+    // app is already placed.
     if (!jsonDepthWithin(json_bytes, max_json_depth)) return CaskError.ParseFailed;
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch
         return CaskError.ParseFailed;
