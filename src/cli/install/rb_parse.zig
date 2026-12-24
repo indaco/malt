@@ -81,8 +81,10 @@ fn isArchBranchBody(line: []const u8) bool {
 /// casks that interpolate `#{arch}` into the URL, the per-platform arch
 /// suffix captured from the `arch arm: "...", intel: "..."` directive.
 pub fn parseRubyFormula(rb_content: []const u8) ?RubyFormulaInfo {
-    const is_arm = @import("../../macho/codesign.zig").isArm64();
+    return parseForArch(rb_content, @import("../../macho/codesign.zig").isArm64());
+}
 
+fn parseForArch(rb_content: []const u8, is_arm: bool) ?RubyFormulaInfo {
     var version: ?[]const u8 = null;
     var version_latest = false;
     var revision: i64 = 0;
@@ -90,7 +92,8 @@ pub fn parseRubyFormula(rb_content: []const u8) ?RubyFormulaInfo {
     var sum: ?Checksum = null;
     var arch_token: []const u8 = "";
 
-    // The state machine recognises two layouts:
+    // The state machine recognises three layouts:
+    //   * Formula url and sha256 using on_arch_conditional(arm: ..., intel: ...).
     //   * Classic: each platform has its own `Hardware::CPU.*` /
     //     `on_arm` / `on_intel` block carrying url + sha256 lines.
     //   * Cask DSL multi-arch: keyword-arg directives at top level or
@@ -108,7 +111,8 @@ pub fn parseRubyFormula(rb_content: []const u8) ?RubyFormulaInfo {
     var arch_if_open = false;
 
     var it = std.mem.splitScalar(u8, rb_content, '\n');
-    while (it.next()) |raw| {
+    while (it.index) |offset| {
+        const raw = it.next().?;
         const line = std.mem.trim(u8, raw, " \t\r");
         // Uniform skip; the sha256 kwarg continuation below thus tolerates a blank
         // line between its arm:/intel: halves rather than treating it as a reset.
@@ -168,6 +172,19 @@ pub fn parseRubyFormula(rb_content: []const u8) ?RubyFormulaInfo {
             // refusal; guessing wrong installs the other arch's binary behind
             // a checksum that matches it.
             arch_if_open = false;
+        }
+
+        // Match the call in the original buffer so arguments may span lines.
+        if (!scope.inside() and (!saw_arch_marker or in_correct_section)) {
+            const directive = std.mem.trimStart(u8, rb_content[offset..], " \t\r");
+            const url_call = "url on_arch_conditional(";
+            const sha_call = "sha256 on_arch_conditional(";
+            if (url == null and std.mem.startsWith(u8, line, url_call)) {
+                url = archLiteral(directive[url_call.len..], is_arm) orelse return null;
+            }
+            if (sum == null and std.mem.startsWith(u8, line, sha_call)) {
+                sum = .{ .pinned = archLiteral(directive[sha_call.len..], is_arm) orelse return null };
+            }
         }
 
         // arch directive — top level or on_macos only.
@@ -440,6 +457,33 @@ fn lineStartsWithKwArg(body: []const u8) bool {
     if (std.mem.startsWith(u8, body, "arm:")) return true;
     if (std.mem.startsWith(u8, body, "intel:")) return true;
     return false;
+}
+
+/// Accept only arm: and intel: string literals, in either order. A missing
+/// branch must never fall through to another architecture's checksum.
+fn archLiteral(args: []const u8, is_arm: bool) ?[]const u8 {
+    const ws = " \t\r\n";
+    var rest = std.mem.trimStart(u8, args, ws);
+    var values: [2]?[]const u8 = .{ null, null };
+    while (!std.mem.startsWith(u8, rest, ")")) {
+        const key, const tail = std.mem.cut(u8, rest, ":") orelse return null;
+        const arm = std.mem.eql(u8, key, "arm");
+        if (!arm and !std.mem.eql(u8, key, "intel")) return null;
+        rest = std.mem.trimStart(u8, tail, ws);
+        if (rest.len == 0 or rest[0] != '"') return null;
+        const value, const after = std.mem.cut(u8, rest[1..], "\"") orelse return null;
+        if (value.len == 0 or std.mem.findAny(u8, value, "\\\r\n") != null) return null;
+        const slot = &values[@intFromBool(arm)];
+        if (slot.* != null) return null;
+        slot.* = value;
+        rest = std.mem.trimStart(u8, after, ws);
+        if (std.mem.startsWith(u8, rest, ")")) break;
+        if (rest.len == 0 or rest[0] != ',') return null;
+        rest = std.mem.trimStart(u8, rest[1..], ws);
+    }
+    const end = std.mem.trimStart(u8, rest[1..], " \t\r");
+    if (end.len != 0 and end[0] != '\n' and end[0] != '#') return null;
+    return values[@intFromBool(is_arm)];
 }
 
 /// Pick the per-platform value out of a cask DSL keyword-arg body.
@@ -876,6 +920,40 @@ fn indexOfTopLevel(s: []const u8, needle: u8) ?usize {
         }
     }
     return null;
+}
+
+test "on_arch_conditional pairs each URL with its own digest in either key order" {
+    const rb =
+        \\url on_arch_conditional(
+        \\  arm:   "https://example.invalid/releases/download/v2.0/a.tar.gz",
+        \\  intel: "https://example.invalid/releases/download/v2.0/x.tar.gz",
+        \\)
+        \\sha256 on_arch_conditional(intel: "xx", arm: "aa")
+    ;
+    const arm = parseForArch(rb, true).?;
+    const intel = parseForArch(rb, false).?;
+    try std.testing.expectEqualStrings("2.0", arm.version);
+    try std.testing.expectEqualStrings("https://example.invalid/releases/download/v2.0/a.tar.gz", arm.url);
+    try std.testing.expectEqualStrings("aa", arm.sha256);
+    try std.testing.expectEqualStrings("https://example.invalid/releases/download/v2.0/x.tar.gz", intel.url);
+    try std.testing.expectEqualStrings("xx", intel.sha256);
+}
+
+test "a missing architecture cannot borrow a checksum from the fallback" {
+    const rb =
+        \\version "1"
+        \\url "https://example.invalid/a.tar.gz"
+        \\sha256 on_arch_conditional(intel: "xx")
+        \\sha256 "another"
+    ;
+    try std.testing.expect(parseForArch(rb, true) == null);
+    try std.testing.expectEqualStrings("xx", parseForArch(rb, false).?.sha256);
+}
+
+test "an architecture selection refuses duplicate keys, expressions and unclosed calls" {
+    try std.testing.expect(archLiteral("arm: \"a\", arm: \"b\")", true) == null);
+    try std.testing.expect(archLiteral("arm: \"a\" + suffix)", true) == null);
+    try std.testing.expect(archLiteral("arm: \"a\"", true) == null);
 }
 
 test "parseRubyFormula: extracts version/url/sha256 from a flat formula" {
