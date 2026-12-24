@@ -1639,7 +1639,9 @@ pub const RawFetch = union(enum) {
     /// No layout answered 200; carries the last layout's status (usually
     /// 404). A transport failure surfaces as the error union instead, so the
     /// caller can tell "no such file" from "couldn't reach the forge".
-    not_found: u16,
+    /// Only a 404 from every layout proves a move is possible. A later
+    /// 404 cannot turn a failed or forbidden request into a missing recipe.
+    not_found: struct { status: u16, all_missing: bool = false },
 };
 
 /// Where a tap keg's `.rb` may live, in the order the install resolver
@@ -1747,13 +1749,17 @@ pub fn fetchRawFile(
 ) !RawFetch {
     if (tripped) |t| if (t.find(http.io, raw_base)) |trip| return switch (trip) {
         .err => |e| e,
-        .status => |s| .{ .not_found = s },
+        .status => |s| .{ .not_found = .{ .status = s } },
     };
     var last_status: u16 = 0;
+    var all_missing = subtrees.len != 0;
     var host_answered = false;
     for (subtrees) |subtree| {
         var rb_url_buf: [512]u8 = undefined;
-        const rb_url = forge.rawFileUrl(&rb_url_buf, forge_kind, raw_base, sha, subtree, name) catch continue;
+        const rb_url = forge.rawFileUrl(&rb_url_buf, forge_kind, raw_base, sha, subtree, name) catch {
+            all_missing = false;
+            continue;
+        };
 
         var rb_resp = getRawFile(http, environ, forge_kind, rb_url) catch |e| {
             // Cancel and offline are the caller's choice, not the host's fault.
@@ -1762,6 +1768,7 @@ pub fn fetchRawFile(
         };
         if (rb_resp.status == 200) return .{ .found = rb_resp };
         last_status = rb_resp.status;
+        if (last_status != 404) all_missing = false;
         // A 4xx is a real answer: the host is up, this layout just lacks the file.
         const transient = if (client_mod.classifyStatus(rb_resp.status)) |c| client_mod.isTransientError(c) else false;
         if (!transient) host_answered = true;
@@ -1770,7 +1777,7 @@ pub fn fetchRawFile(
     // Every layout exhausted a 5xx / 429 budget: the host is sick, not the
     // recipe missing, and the next keg would pay the same again.
     if (tripped) |t| if (last_status != 0 and !host_answered) t.record(http.io, raw_base, .{ .status = last_status });
-    return .{ .not_found = last_status };
+    return .{ .not_found = .{ .status = last_status, .all_missing = all_missing } };
 }
 
 // Connects to a test listener and hangs up without a request, so a serve loop
@@ -1890,7 +1897,7 @@ test "fetchRawFile reports not_found when no layout hits" {
     thread.join();
     listener.deinit(io);
 
-    try std.testing.expectEqual(@as(u16, 404), fetch.not_found);
+    try std.testing.expectEqual(@as(u16, 404), fetch.not_found.status);
 }
 
 test "fetchRawFile surfaces a transport failure as an error, not not_found" {
@@ -2007,8 +2014,8 @@ test "fetchRawFile trips a raw host after an exhausted transient status" {
         listener.deinit(io);
 
         // The replay keeps naming the status so the caller's message is unchanged.
-        try std.testing.expectEqual(@as(u16, @backingInt(status)), first.not_found);
-        try std.testing.expectEqual(@as(u16, @backingInt(status)), second.not_found);
+        try std.testing.expectEqual(@as(u16, @backingInt(status)), first.not_found.status);
+        try std.testing.expectEqual(@as(u16, @backingInt(status)), second.not_found.status);
         try std.testing.expectEqual(keg_rb_subtrees.len * (http.retry_backoff_ms.len + 1), srv.seen.load(.monotonic));
     }
 }
@@ -2042,10 +2049,12 @@ test "fetchRawFile does not trip when a later layout answers 404: the host is up
     thread.join();
     listener.deinit(io);
 
-    try std.testing.expectEqual(@as(u16, 404), first.not_found);
+    try std.testing.expectEqual(@as(u16, 404), first.not_found.status);
     try std.testing.expectEqual(@as(usize, 0), tripped.len);
+    try std.testing.expect(!first.not_found.all_missing);
     // The second keg reached the server for both layouts (404, 404).
-    try std.testing.expectEqual(@as(u16, 404), second.not_found);
+    try std.testing.expect(second.not_found.all_missing);
+    try std.testing.expectEqual(@as(u16, 404), second.not_found.status);
     try std.testing.expectEqual(seq.len + subtrees.len, srv.seen.load(.monotonic));
 }
 
@@ -2075,8 +2084,8 @@ test "fetchRawFile does not trip on 404: the next keg may exist" {
     thread.join();
     listener.deinit(io);
 
-    try std.testing.expectEqual(@as(u16, 404), first.not_found);
-    try std.testing.expectEqual(@as(u16, 404), second.not_found);
+    try std.testing.expectEqual(@as(u16, 404), first.not_found.status);
+    try std.testing.expectEqual(@as(u16, 404), second.not_found.status);
     // Both kegs reached the server for every layout.
     try std.testing.expectEqual(2 * subtrees.len, srv.seen.load(.monotonic));
 }

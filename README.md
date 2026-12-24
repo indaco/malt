@@ -390,6 +390,7 @@ mt upgrade --force <name>                # bypass a pin for one upgrade
 mt upgrade --allow-unpinned <name>       # upgrade a sha256 :no_check tap package
 ```
 
+- **Moved formulas.** If a formula disappears and its tap lists a new tap in `tap_migrations.json`, `mt upgrade` follows a same-name move to a tap you already registered. Otherwise, review the destination and add it with `mt tap user/repo` before retrying.
 - **Unverified tap packages.** Without `--allow-unpinned`, a bulk `mt upgrade` skips a tap package with `sha256 :no_check`. If you name the package, the upgrade fails.
 - **`mt outdated`** reads a cached snapshot and filters it through the live DB. Thus, a removed keg or a keg that you upgraded manually never shows. The snapshot TTL is 5 min. To change it, set `MALT_OUTDATED_MAX_AGE=<minutes>`. With `0`, malt always calculates a new snapshot.
 - **`mt upgrade`** installs and verifies the new version, then changes the symlinks atomically. It removes the old version only after a successful upgrade. If the upgrade fails, malt restores the old version.

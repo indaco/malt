@@ -976,7 +976,8 @@ fn tapVersionFromSubtrees(
         return null;
     };
     switch (fetch) {
-        .not_found => |status| {
+        .not_found => |miss| {
+            const status = miss.status;
             var status_buf: [64]u8 = undefined;
             const reason = std.mem.print(&status_buf, "GitHub returned status {d} for the .rb", .{status}) catch "GitHub returned a non-200 status for the .rb";
             warnTapCaskFetchFailed(tap_label, name, reason);

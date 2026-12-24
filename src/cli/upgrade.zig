@@ -13,6 +13,7 @@ const formula_mod = @import("../core/formula.zig");
 const linker_mod = @import("../core/linker.zig");
 const store_mod = @import("../core/store.zig");
 const tap_mod = @import("../core/tap.zig");
+const tap_cli = @import("tap.zig");
 const forge = @import("../core/forge.zig");
 const lock_mod = @import("../db/lock.zig");
 const schema = @import("../db/schema.zig");
@@ -1103,7 +1104,7 @@ fn tapFormulaUpstreamVersion(
     side: tap_mod.KegRbSide,
     tripped: ?*tap_mod.TrippedHosts,
 ) ?[]u8 {
-    const r = fetchTapRecipe(ctx, allocator, forge_kind, raw_base, sha, name, side, tripped) orelse return null;
+    const r = (fetchTapRecipe(ctx, allocator, forge_kind, raw_base, sha, name, side, tripped) catch return null) orelse return null;
     return r.version;
 }
 
@@ -1122,12 +1123,13 @@ fn fetchTapRecipe(
     name: []const u8,
     side: tap_mod.KegRbSide,
     tripped: ?*tap_mod.TrippedHosts,
-) ?TapRecipe {
+) error{RecipeMissing}!?TapRecipe {
     var http = client_mod.HttpClient.init(ctx.io, ctx.environ, allocator);
     defer http.deinit();
+    http.offline = ctx.offline;
     var fetch = tap_mod.fetchRawFile(&http, ctx.environ, forge_kind, raw_base, sha, name, tap_mod.kegRbSubtrees(side), tripped) catch return null;
     switch (fetch) {
-        .not_found => return null,
+        .not_found => |miss| return if (miss.all_missing) error.RecipeMissing else null,
         .found => |*resp| {
             defer resp.deinit();
             return tapRecipe(allocator, resp.body);
@@ -1218,6 +1220,48 @@ test "skipUnpinned skips in a bulk run, fails a named one, and names the flag ei
     try std.testing.expectEqual(Outcome.unsupported, try skipUnpinned("nightly", true));
     try std.testing.expect(std.mem.find(u8, buf.items, "nightly") != null);
     try std.testing.expect(std.mem.find(u8, buf.items, "--allow-unpinned") != null);
+}
+
+/// A tap may move a formula to another tap. Only follow same-name moves,
+/// and never let the response select an arbitrary URL or a renamed package.
+fn migrationTarget(allocator: std.mem.Allocator, buf: []u8, json: []const u8, name: []const u8) ?[]const u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const target = parsed.value.object.get(name) orelse return null;
+    if (target != .string) return null;
+    tap_cli.validateTapName(target.string) catch return null;
+    const slug = tap_mod.canonicalTapSlug(buf, target.string) orelse return null;
+    if (!std.ascii.eqlIgnoreCase(slug, target.string)) return null;
+    return slug;
+}
+
+test "tap migration selects only the named formula and refuses redirects to paths" {
+    var buf: [tap_mod.max_slug_len]u8 = undefined;
+    const a = std.testing.allocator;
+    try std.testing.expectEqualStrings("new/tap", migrationTarget(a, &buf, "{\"tool\":\"New/Tap\"}", "tool").?);
+    for ([_][]const u8{ "{}", "[]", "{\"tool\":123}", "{\"tool\":\"new/tap/other\"}", "{\"tool\":\"../tap\"}", "{\"tool\":\"https://other\"}" }) |body| {
+        try std.testing.expect(migrationTarget(a, &buf, body, "tool") == null);
+    }
+}
+
+fn movedFormulaTap(
+    ctx: *const AppCtx,
+    allocator: std.mem.Allocator,
+    buf: []u8,
+    urls: forge.TapBaseUrls,
+    sha: []const u8,
+    name: []const u8,
+) ?[]const u8 {
+    var http = client_mod.HttpClient.init(ctx.io, ctx.environ, allocator);
+    defer http.deinit();
+    http.offline = ctx.offline;
+    var path: [1024]u8 = undefined;
+    const url = std.mem.print(&path, "{s}/{s}/tap_migrations.json", .{ urls.raw_base, sha }) catch return null;
+    var resp = tap_mod.getRawFile(&http, ctx.environ, urls.forge, url) catch return null;
+    defer resp.deinit();
+    if (resp.status != 200) return null;
+    return migrationTarget(allocator, buf, resp.body, name);
 }
 
 /// Upgrade a tap-installed formula. The reported `tap_label` is
@@ -1318,11 +1362,43 @@ fn upgradeTapFormula(
         return .up_to_date;
     }
 
-    // Before the pin moves: the install behind it would refuse anyway.
-    if (!ctx.allow_unpinned) {
-        if (fetchTapRecipe(ctx, allocator, urls.forge, urls.raw_base, fresh_sha, name, side, null)) |r| {
+    // Check the old tap at the same commit as its migration table. The
+    // destination uses its own pin, and only a successful install changes
+    // the keg's owner. A moved cask or a rename needs a different plan.
+    if (!ctx.allow_unpinned or side == .formula) {
+        var buf: [tap_mod.max_slug_len]u8 = undefined;
+        var destination: ?[]const u8 = null;
+        const recipe = fetchTapRecipe(ctx, allocator, urls.forge, urls.raw_base, fresh_sha, name, side, null) catch blk: {
+            if (side == .formula) destination = movedFormulaTap(ctx, allocator, &buf, urls, fresh_sha, name);
+            break :blk null;
+        };
+        if (recipe) |r| {
             allocator.free(r.version);
-            if (r.opted_out) return skipUnpinned(name, bulk);
+            if (!ctx.allow_unpinned and r.opted_out) return skipUnpinned(name, bulk);
+        }
+        if (destination) |dest| {
+            if (std.mem.eql(u8, dest, tap_label)) {
+                output.err("{s} refers back to its own tap {s}", .{ name, dest });
+                return error.Aborted;
+            }
+            if (!try tap_mod.isRegistered(db, dest)) {
+                output.err("{s} moved to {s}. Review it and run 'malt tap {s}' before upgrading.", .{ name, dest, dest });
+                return error.Aborted;
+            }
+            output.info("{s} moved from {s} to {s}", .{ name, tap_label, dest });
+            const full = try allocator.print("{s}/{s}", .{ dest, name });
+            defer allocator.free(full);
+            var linker = linker_mod.Linker.init(ctx.io, allocator, db, prefix);
+            install_local_mod.installTapFormulaOnly(ctx, allocator, full, db, &linker, prefix, dry_run, true, false, install_sink_mod.terminal) catch |e| {
+                if (e != error.UserInterrupted) output.err("Failed to install {s}: {s}", .{ full, @errorName(e) });
+                return e;
+            };
+            if (dry_run) {
+                if (sink) |s| s.tainted = true;
+                output.emitNdjsonEvent(.would_install, name, null);
+                return .would_upgrade;
+            }
+            return .upgraded;
         }
     }
 
