@@ -2232,7 +2232,7 @@ fn upgradeCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []const 
 
     // After the commit, as on install: the new version is recorded either way.
     if (!flight.runPhase(&installer, token, parsed_cask.version, parsed_cask.flight_steps.get(.postflight), .postflight, install_sink_mod.terminal)) {
-        output.warn("{s} is upgraded but its postflight steps failed; `mt uninstall {s}` and reinstall to retry them", .{ token, token });
+        flight.warnPostflightFailed(token, "upgraded", install_sink_mod.terminal);
     }
 
     output.success("{s} upgraded to {s}", .{ token, parsed_cask.version });
