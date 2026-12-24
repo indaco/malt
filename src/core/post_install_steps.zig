@@ -1212,19 +1212,29 @@ fn stepSymlink(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         return symlinkGlob(ctx, obj, source, target);
     }
     if (!mkParent(ctx, "symlink", target)) return false;
-    if (getFlag(obj, "force") and !clearForLink(ctx, "symlink", target)) return false;
-    if (relativeSource(obj)) return placeLink(ctx, "symlink", source, target);
-    return placeSourceLink(ctx, source, target);
+    const force = getFlag(obj, "force");
+    if (relativeSource(obj)) return placeOver(ctx, source, target, force);
+    return placeSourceLink(ctx, source, target, force);
+}
+
+/// With `force`, a link in the way is swapped in one rename, so a failed create
+/// leaves it in place. Any other occupant is removed first, as before.
+fn placeOver(ctx: StepsCtx, content: []const u8, link: []const u8, force: bool) bool {
+    if (force) {
+        if (holdsAnyLink(ctx, link)) return rewriteLink(ctx, content, link);
+        if (!clearForLink(ctx, "symlink", link)) return false;
+    }
+    return placeLink(ctx, "symlink", content, link);
 }
 
 /// A link into this keg goes through opt, which upgrade and rollback repoint,
 /// unless the link sits where that would break a reader.
-fn placeSourceLink(ctx: StepsCtx, source: []const u8, link: []const u8) bool {
+fn placeSourceLink(ctx: StepsCtx, source: []const u8, link: []const u8, force: bool) bool {
     const content = if (keepsKegPath(ctx, link)) source else throughOpt(ctx, source);
     // A link written before that rule names the keg, and would die with it.
     if (!std.mem.eql(u8, content, source) and holdsLink(ctx, link, source))
         return rewriteLink(ctx, content, link);
-    return placeLink(ctx, "symlink", content, link);
+    return placeOver(ctx, content, link, force);
 }
 
 /// A copy of `Linker.linkable_dirs`: importing the linker would pull SQLite
@@ -1261,6 +1271,14 @@ fn rewriteLink(ctx: StepsCtx, content: []const u8, link: []const u8) bool {
         t.dir.deleteFile(ctx.io, &tmp) catch {};
         return ioFail(ctx, "symlink", link, e);
     };
+    return true;
+}
+
+fn holdsAnyLink(ctx: StepsCtx, link: []const u8) bool {
+    const t = openTarget(ctx, link) catch return false;
+    defer t.close(ctx.io);
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    _ = t.dir.readLink(ctx.io, t.leaf, &buf) catch return false;
     return true;
 }
 
@@ -1349,8 +1367,7 @@ fn symlinkGlob(ctx: StepsCtx, obj: std.json.ObjectMap, source: []const u8, targe
         // Each match is its own write: a planted symlink must not redirect
         // one of them out of the prefix.
         if (!confined(ctx, link_path)) return false;
-        if (force and !clearForLink(ctx, "symlink", link_path)) return false;
-        if (!placeSourceLink(ctx, child, link_path)) return false;
+        if (!placeSourceLink(ctx, child, link_path, force)) return false;
     }
     return true;
 }
@@ -4052,7 +4069,7 @@ const handle_steps = [_][]const u8{
     "fn stepCopy(",         "fn stepMove(",          "fn stepMoveContents(", "fn stepInstallGzippedExecutable(",
     "fn gunzipConfined(",   "fn writeClangConfigs(", "fn setModeIfPresent(", "fn linkPeclDir(",
     "fn mergePearTree(",    "fn repairPearConf(",    "fn enableOpcache(",    "fn stepConfigurePhp(",
-    "fn stepInitDataDir(",  "fn buildCaBundle(",
+    "fn stepInitDataDir(",  "fn buildCaBundle(",     "fn rewriteLink(",      "fn placeOver(",
 };
 
 test "steps that change files do so through an open directory, not a path" {
@@ -6035,6 +6052,63 @@ test "symlink force surfaces a target it cannot clear" {
     );
     // The report names why the clear failed, not the collision it caused.
     try testing.expect(std.mem.find(u8, h.flog.entries()[0].detail, "PathAlreadyExists") == null);
+}
+
+// Link content past what a link can hold: the create fails, and the old link must survive.
+test "a forced link keeps the old link when the new one cannot be created" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const link = try a.print("{s}/etc/l", .{h.prefix});
+    try std.Io.Dir.cwd().createDirPath(h.io, std.Io.Dir.path.dirname(link).?);
+    try std.Io.Dir.cwd().symLink(h.io, "old-content", link, .{});
+
+    const long = try a.alloc(u8, 1100);
+    @memset(long, 'a');
+    try testing.expect(!placeOver(h.ctx(), long, link, true));
+    try testing.expect(h.flog.hasFatal());
+    try testing.expectEqualStrings("old-content", try linkText(&h, link));
+}
+
+test "symlink source_glob force keeps the old link when the new one cannot be created" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    // A directory path that still opens, and a match whose full path does not fit a link.
+    const part = try a.alloc(u8, 240);
+    @memset(part, 'd');
+    const name = try a.alloc(u8, 100);
+    @memset(name, 'f');
+    const src_dir = try a.print("{s}/{s}/{s}/{s}/{s}", .{ h.prefix, part, part, part, part });
+    try std.Io.Dir.cwd().createDirPath(h.io, src_dir);
+    var src = try std.Io.Dir.openDirAbsolute(h.io, src_dir, .{});
+    defer src.close(h.io);
+    try src.writeFile(h.io, .{ .sub_path = name, .data = "x" });
+    const link = try a.print("{s}/etc/g/{s}", .{ h.prefix, name });
+    try std.Io.Dir.cwd().createDirPath(h.io, std.Io.Dir.path.dirname(link).?);
+    try std.Io.Dir.cwd().symLink(h.io, "old-content", link, .{});
+
+    try expectIoFailureAborts(&h, try a.print(
+        \\{{"type":"symlink","force":true,"source_glob":true,"source":{{"base":"absolute","path":"{s}/f*"}},"target":{{"base":"etc","path":"g"}}}}
+    , .{src_dir}));
+    try testing.expectEqualStrings("old-content", try linkText(&h, link));
+}
+
+test "a rename that fails leaves the old entry and no temporary link" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    // A directory cannot be replaced by a link: the temporary link is made, then the rename fails.
+    const dir = try a.print("{s}/etc/occupied", .{h.prefix});
+    try std.Io.Dir.cwd().createDirPath(h.io, dir);
+    try testing.expect(!rewriteLink(h.ctx(), "/usr/bin/true", dir));
+    try testing.expect(h.flog.hasFatal());
+    try testing.expect(dirExists(h.io, dir));
+
+    var parent = try std.Io.Dir.openDirAbsolute(h.io, std.Io.Dir.path.dirname(dir).?, .{ .iterate = true });
+    defer parent.close(h.io);
+    var it = parent.iterate();
+    while (try it.next(h.io)) |entry| try testing.expect(!std.mem.startsWith(u8, entry.name, ".mt-link-"));
 }
 
 test "link_children surfaces a source that is not a directory" {
