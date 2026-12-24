@@ -5835,6 +5835,35 @@ test "a link in a linked directory, in opt or in a keg keeps the keg path" {
     }
 }
 
+test "a source_glob into a linked directory keeps the keg path" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const source = try a.print("{s}/lib/a.dylib", .{h.keg});
+    try seedFile(&h, source, "lib");
+    try linkOptAt(&h, h.keg);
+    runSteps(h.ctx(), try parseSteps(&h,
+        \\[{"type":"symlink","source":{"path":"{{lib}}/*.dylib"},"source_glob":true,"target":{"path":"{{HOMEBREW_PREFIX}}/lib"}}]
+    ));
+    try testing.expect(!h.flog.hasErrors());
+    try testing.expectEqualStrings(source, try linkText(&h, try a.print("{s}/lib/a.dylib", .{h.prefix})));
+}
+
+// `..` never reaches the opt rule: confinement refuses it first.
+test "a link spelled with dot-dot is refused" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try seedFile(&h, try a.print("{s}/plugins/one", .{h.keg}), "one");
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/var", .{h.prefix}));
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/share", .{h.prefix}));
+    runSteps(h.ctx(), try parseSteps(&h,
+        \\[{"type":"symlink","source":{"path":"{{prefix}}/plugins/one"},"target":{"path":"{{var}}/../share/d"}}]
+    ));
+    try testing.expectEqual(fallback_log.FallbackReason.sandbox_violation, h.flog.entries()[0].reason);
+    try testing.expectError(error.FileNotFound, linkText(&h, try a.print("{s}/share/d", .{h.prefix})));
+}
+
 // Through opt this would delete `opt/<name>` and point it at itself.
 test "a step linking the keg to opt_prefix leaves the opt link alone" {
     var h = try TestHarness.init();
