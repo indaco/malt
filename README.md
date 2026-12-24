@@ -339,6 +339,7 @@ mt migrate --dry-run                     # preview importing an existing Homebre
 For local installs, malt reads these fields:
 
 - The bottle-style `version` + `url` + `sha256` triple. It can be under `on_macos`, `on_arm`, or `on_intel`.
+- A formula can use `on_arch_conditional(arm: "...", intel: "...")` for its `url` and `sha256`. malt reads the quoted values for the running architecture.
 - The per-arch `arch` and `sha256 arm:, intel:` of a cask, at top level or under `on_macos`.
 - The runtime `depends_on` names.
 - A `service do` block. Its `run` uses keg-relative paths (`opt_bin/"x"`, `var/"..."`, `Formula["dep"].opt_bin/"x"`) or plain strings. A string can interpolate these values of the same formula: `opt_bin`, `opt_sbin`, `opt_libexec`, `opt_prefix`, `bin`, `sbin`, `libexec`, `prefix`, `var`, `etc`, or `HOMEBREW_PREFIX`. Thus, `"--config=#{etc}/x.conf"` is correct, but `#{Formula["dep"].opt_bin}` is not. If malt cannot translate a block, it skips the block and shows a warning.
