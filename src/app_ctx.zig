@@ -37,6 +37,8 @@ pub const AppCtx = struct {
     /// `--allow-unpinned` on install/upgrade. Lives here, like `offline`,
     /// because the tap/local materialise sits many calls below the parser.
     allow_unpinned: bool = false,
+    /// Test seam: one raw host for every tap the install hint probes.
+    tap_hint_raw_base: ?[]const u8 = null,
 };
 
 /// Parent `environ` as `std.process.Environ`. Production `main` builds an
