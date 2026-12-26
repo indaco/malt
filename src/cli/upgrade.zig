@@ -992,15 +992,6 @@ fn upgradeFormula(
     cellar_mod.remove(ctx.io, prefix, name, old_pkg_version) catch {
         output.warn("Could not remove old cellar entry for {s} {s}", .{ name, old_pkg_version });
     };
-    // Also remove parent if empty
-    {
-        var parent_buf: [512]u8 = undefined;
-        const parent_path = std.mem.print(&parent_buf, "{s}/Cellar/{s}", .{ prefix, name }) catch "";
-        if (parent_path.len > 0) {
-            // rmdir fails if other versions still live here — that is the intended guard.
-            std.Io.Dir.cwd().deleteDir(ctx.io, parent_path) catch {};
-        }
-    }
 
     // The claim is advisory; upgrade is already complete on disk.
     store.claim(fetch.sha256) catch {};

@@ -325,9 +325,8 @@ pub fn pruneOtherCellarVersionsForReinstall(
     }
 }
 
-/// Probe of `<prefix>/Cellar/<name>`. uninstall tears
-/// down the parent when the last version goes; an orphan empty dir is
-/// `mt doctor --fix` territory rather than something to paper over.
+/// Is a keg version present under `<prefix>/Cellar/<name>`? An empty package
+/// dir, left by a failed install, is not an install.
 fn kegPresent(ctx: *const AppCtx, prefix: []const u8, name: []const u8) bool {
     // The gate runs before the pipeline validates anything, so a dot-entry
     // like `.` or `..` would otherwise resolve to a directory that always
@@ -340,8 +339,13 @@ fn kegPresent(ctx: *const AppCtx, prefix: []const u8, name: []const u8) bool {
     // report a keg malt never materialized and skip the install silently.
     // Answering "absent" lets the pipeline run and refuse with a message.
     if (symlink.isSymlinkOrUnreadable(ctx.io, cellar_path)) return false;
-    std.Io.Dir.accessAbsolute(ctx.io, cellar_path, .{}) catch return false;
-    return true;
+    var dir = std.Io.Dir.openDirAbsolute(ctx.io, cellar_path, .{ .iterate = true }) catch return false;
+    defer dir.close(ctx.io);
+    var it = dir.iterate();
+    while (it.next(ctx.io) catch return false) |entry| {
+        if (entry.kind != .file) return true;
+    }
+    return false;
 }
 
 /// Open `<prefix>/db/malt.db` only when it is already there. `Database.open`
@@ -2483,7 +2487,7 @@ test "formatMaterializeFailure: a name that overflows the buffer still reports a
     try std.testing.expectEqualStrings("Failed to materialize <truncated>", msg);
 }
 
-test "kegPresent returns true only when <prefix>/Cellar/<name> exists" {
+test "kegPresent returns true only when <prefix>/Cellar/<name> holds a version" {
     const testing = std.testing;
 
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
@@ -2497,9 +2501,14 @@ test "kegPresent returns true only when <prefix>/Cellar/<name> exists" {
 
     try testing.expect(!kegPresent(&ctx, prefix, "ghost"));
 
-    const keg = s.p("/Cellar/ghost");
-    try std.Io.Dir.cwd().createDirPath(ctx.io, keg);
+    // A failed install can leave the package dir with no keg in it.
+    try std.Io.Dir.cwd().createDirPath(ctx.io, s.p("/Cellar/ghost"));
+    try testing.expect(!kegPresent(&ctx, prefix, "ghost"));
+    // A Finder file such as .DS_Store is not a keg.
+    (try std.Io.Dir.createFileAbsolute(ctx.io, s.p("/Cellar/ghost/.DS_Store"), .{})).close(ctx.io);
+    try testing.expect(!kegPresent(&ctx, prefix, "ghost"));
 
+    try std.Io.Dir.cwd().createDirPath(ctx.io, s.p("/Cellar/ghost/1.0"));
     try testing.expect(kegPresent(&ctx, prefix, "ghost"));
     try testing.expect(!kegPresent(&ctx, prefix, "other"));
 

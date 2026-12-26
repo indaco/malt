@@ -47,7 +47,7 @@ fail() {
 }
 
 P="$tmp/prefix"
-mkdir -p "$P/db" "$P/Cellar"/{foo,bar,lx,wget}
+mkdir -p "$P/db" "$P/Cellar"/{foo/1.0,bar/2.0,lx/1.0,wget/1.24}
 export MALT_PREFIX="$P"
 # A first backup materialises the schema so the seed rows have tables.
 "$BIN" backup -o - >/dev/null 2>&1
