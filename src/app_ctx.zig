@@ -12,6 +12,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const mirror = @import("net/mirror.zig");
 
+pub const InstallChain = struct { full_name: []const u8, parent: ?*const InstallChain };
+
 pub const AppCtx = struct {
     io: std.Io,
     environ: std.process.Environ,
@@ -30,6 +32,8 @@ pub const AppCtx = struct {
     /// on a miss rather than waiting for a connect timeout. Resolved
     /// once at boot so per-call sites read a single bool.
     offline: bool = false,
+    /// The recipes whose dependencies install now, innermost first.
+    installing: ?*const InstallChain = null,
     /// `--allow-unpinned` on install/upgrade. Lives here, like `offline`,
     /// because the tap/local materialise sits many calls below the parser.
     allow_unpinned: bool = false,

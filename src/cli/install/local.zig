@@ -6,7 +6,8 @@
 
 const std = @import("std");
 
-const AppCtx = @import("../../app_ctx.zig").AppCtx;
+const app_ctx = @import("../../app_ctx.zig");
+const AppCtx = app_ctx.AppCtx;
 const cask_mod = @import("../../core/cask.zig");
 const artefact_cache = @import("../../core/artefact_cache.zig");
 const cellar_mod = @import("../../core/cellar.zig");
@@ -1029,7 +1030,10 @@ fn installDeclaredDeps(
 
     const dep_word: []const u8 = if (resolved.dependencies.len == 1) "dependency" else "dependencies";
     sink.info("Installing {d} {s} for {s}...", .{ resolved.dependencies.len, dep_word, resolved.name });
-    install_mod.installAll(ctx, allocator, resolved.dependencies, .{
+    const link: app_ctx.InstallChain = .{ .full_name = resolved.full_name, .parent = ctx.installing };
+    var dep_ctx = ctx.*;
+    dep_ctx.installing = &link;
+    install_mod.installAll(&dep_ctx, allocator, resolved.dependencies, .{
         .skip_lock = true,
         .sink = sink,
         // Only a real tap owns siblings; a `--local` .rb has none to search.
@@ -1041,6 +1045,17 @@ fn installDeclaredDeps(
     };
     // A Ctrl-C stops installAll with success; the formula must not go on without its deps.
     if (signals.isInterrupted()) return InstallError.UserInterrupted;
+}
+
+/// How many recipes wait on this one. Null when it already waits on itself.
+fn chainDepth(ctx: *const AppCtx, full_name: []const u8) ?usize {
+    var depth: usize = 0;
+    var link = ctx.installing;
+    while (link) |l| : (link = l.parent) {
+        if (std.mem.eql(u8, l.full_name, full_name)) return null;
+        depth += 1;
+    }
+    return depth;
 }
 
 /// Does the staged file open with Mach-O magic? The only signal available
@@ -1099,6 +1114,10 @@ pub fn materializeRubyFormula(
     sink: OutputSink,
 ) InstallError!void {
     sink.info("Found {s} {s}", .{ resolved.name, resolved.version });
+    const depth = chainDepth(ctx, resolved.full_name) orelse {
+        sink.err("Dependency cycle: {s} depends on itself", .{resolved.full_name});
+        return InstallError.DependencyFailed;
+    };
     artefact_cache.adoptLegacy(ctx.io, prefix, cache_dir);
 
     // Refuse any scheme other than `https://`. A `.rb` that smuggled
@@ -1158,11 +1177,6 @@ pub fn materializeRubyFormula(
         sink.info("{s} is already installed", .{resolved.name});
         return;
     }
-
-    // A tap formula names its deps in the `.rb`, not the API, so nothing else
-    // would install them. Ahead of the fetch, like `brew`, so a missing one
-    // costs nothing to discover. `--download-only` warms a cache, so it opts out.
-    if (!download_only) try installDeclaredDeps(ctx, allocator, resolved, sink);
 
     // Pick the archive kind early so the cache-or-fetch step below
     // can compose `<cache>/Tap/<sha>.<ext>` before any HTTP
@@ -1300,12 +1314,18 @@ pub fn materializeRubyFormula(
     var parent_buf: [512]u8 = undefined;
     const parent = std.mem.print(&parent_buf, "{s}/Cellar/{s}", .{ prefix, resolved.name }) catch
         return InstallError.CellarFailed;
-    // Extracting through a symlinked package dir writes the keg wherever the
-    // link points, so refuse instead of following it.
-    if (symlink.isSymlinkOrUnreadable(ctx.io, parent)) {
-        sink.err("Cellar entry for {s}: {s}", .{ resolved.name, cellar_mod.describeError(cellar_mod.CellarError.UnsafeCellarLink) });
+    // The new tree waits in `tmp` while the dependencies install. When it cannot
+    // get there, they install first, before the old keg can be lost.
+    const has_deps = resolved.dependencies.len > 0;
+    var label_buf: [300]u8 = undefined;
+    const stage_label = std.mem.print(&label_buf, "staged{d}.{s}", .{ depth, resolved.name }) catch {
+        sink.err("Package name is too long: {s}", .{resolved.name});
         return InstallError.CellarFailed;
-    }
+    };
+    const stage = has_deps and canPark(ctx.io, prefix, stage_label);
+    if (has_deps and !stage) try installDeclaredDeps(ctx, allocator, resolved, sink);
+    // After the early dependency install: a post_install there can link this path.
+    try refuseLinkedKegDir(ctx.io, sink, resolved.name, parent);
     std.Io.Dir.createDirAbsolute(ctx.io, parent, .default_dir) catch |e| switch (e) {
         error.PathAlreadyExists => {},
         else => return InstallError.CellarFailed,
@@ -1317,9 +1337,22 @@ pub fn materializeRubyFormula(
     var swept_prior_links = false;
     errdefer if (swept_prior_links) install_mod.relinkKegs(db, linker, resolved.name);
     var aside_buf: [512]u8 = undefined;
-    const aside: ?[]const u8 = if (force) parkKeg(ctx.io, &aside_buf, prefix, resolved.name, cellar_path) else null;
-    errdefer if (aside) |a| unparkKeg(ctx.io, a, cellar_path);
-    errdefer if (aside == null) install_mod.dropUnrecordedKeg(ctx.io, db, prefix, resolved.name, pkg_version, cellar_path);
+    var aside: ?[]const u8 = if (force) parkKeg(ctx.io, &aside_buf, prefix, resolved.name, cellar_path) else null;
+    errdefer if (aside) |a| {
+        if (!unparkKeg(ctx.io, a, cellar_path))
+            sink.err("The previous {s} keg is kept at {s}", .{ resolved.name, a });
+    };
+    // Without the aside copy, the prune removes the old keg before its
+    // dependencies are in.
+    if (force and stage and aside == null) {
+        if (std.Io.Dir.accessAbsolute(ctx.io, cellar_path, .{})) |_| {
+            sink.err("Failed to move {s} out of the Cellar", .{resolved.name});
+            return InstallError.CellarFailed;
+        } else |_| {}
+    }
+    // False while the new tree is staged: `cellar_path` is not ours then.
+    var keg_in_place = true;
+    errdefer if (keg_in_place and aside == null) install_mod.dropUnrecordedKeg(ctx.io, db, prefix, resolved.name, pkg_version, cellar_path);
     if (force and aside == null) install_mod.pruneCellarForReinstall(ctx, prefix, resolved.name, pkg_version);
     std.Io.Dir.createDirAbsolute(ctx.io, cellar_path, .default_dir) catch |e| switch (e) {
         error.PathAlreadyExists => {},
@@ -1440,6 +1473,46 @@ pub fn materializeRubyFormula(
             std.Io.Dir.cwd().deleteTree(ctx.io, cellar_path) catch {};
             return InstallError.BuildFromSourceUnsupported;
         }
+    }
+
+    // A tap formula names its deps in the `.rb`, not the API, so nothing else
+    // would install them. Do it after the source-build refusal, because a
+    // refusal must not change the prefix. Stay outside the transaction: they
+    // write to the same db.
+    if (stage) {
+        // A kill during this step must not leave a keg that reads as installed,
+        // so the new tree waits outside the Cellar. An old keg stays in use.
+        var staged_buf: [512]u8 = undefined;
+        const staged = parkKeg(ctx.io, &staged_buf, prefix, stage_label, cellar_path) orelse {
+            sink.err("Failed to move {s} out of the Cellar", .{resolved.name});
+            return InstallError.CellarFailed;
+        };
+        errdefer std.Io.Dir.cwd().deleteTree(ctx.io, staged) catch {};
+        keg_in_place = false;
+        // A failed unpark keeps `aside`: it is then the only way back to the old keg.
+        if (aside) |a| {
+            if (unparkKeg(ctx.io, a, cellar_path)) aside = null;
+        }
+        // Fails, as it must, while the parent still holds a keg.
+        if (aside == null) std.Io.Dir.deleteDirAbsolute(ctx.io, parent) catch {};
+
+        try installDeclaredDeps(ctx, allocator, resolved, sink);
+        // A dependency's post_install can link this path while it runs.
+        try refuseLinkedKegDir(ctx.io, sink, resolved.name, parent);
+
+        std.Io.Dir.createDirAbsolute(ctx.io, parent, .default_dir) catch |e| switch (e) {
+            error.PathAlreadyExists => {},
+            else => {
+                sink.err("Failed to recreate the Cellar entry for {s}", .{resolved.name});
+                return InstallError.CellarFailed;
+            },
+        };
+        if (force and aside == null) aside = parkKeg(ctx.io, &aside_buf, prefix, resolved.name, cellar_path);
+        std.Io.Dir.renameAbsolute(staged, cellar_path, ctx.io) catch {
+            sink.err("Failed to move {s} into the Cellar", .{resolved.name});
+            return InstallError.CellarFailed;
+        };
+        keg_in_place = true;
     }
 
     sink.info("Linking {s}...", .{resolved.name});
@@ -1569,6 +1642,14 @@ pub fn commitAndSweep(
     }
 }
 
+/// Extracting or moving a keg through a linked package dir writes it wherever
+/// the link points, so refuse instead of following it.
+fn refuseLinkedKegDir(io: std.Io, sink: OutputSink, name: []const u8, parent: []const u8) InstallError!void {
+    if (!symlink.isSymlinkOrUnreadable(io, parent)) return;
+    sink.err("Cellar entry for {s}: {s}", .{ name, cellar_mod.describeError(cellar_mod.CellarError.UnsafeCellarLink) });
+    return InstallError.CellarFailed;
+}
+
 /// Move an installed keg out of the Cellar - pruning there would take it -
 /// into `{prefix}/tmp`. Null when there is nothing to park or it will not move.
 fn parkKeg(io: std.Io, buf: []u8, prefix: []const u8, name: []const u8, cellar_path: []const u8) ?[]const u8 {
@@ -1585,9 +1666,29 @@ fn parkKeg(io: std.Io, buf: []u8, prefix: []const u8, name: []const u8, cellar_p
     return aside;
 }
 
-fn unparkKeg(io: std.Io, aside: []const u8, cellar_path: []const u8) void {
+/// Whether a tree can move from the Cellar to `<prefix>/tmp`. A rename cannot
+/// cross volumes, so only a real one gives the answer.
+fn canPark(io: std.Io, prefix: []const u8, label: []const u8) bool {
+    var probe_buf: [512]u8 = undefined;
+    // A dot name in the Cellar root, so a kill here makes no package read as installed.
+    const probe = std.mem.print(&probe_buf, "{s}/Cellar/.park-probe.{d}", .{ prefix, std.c.getpid() }) catch return false;
+    std.Io.Dir.createDirAbsolute(io, probe, .default_dir) catch |e| switch (e) {
+        error.PathAlreadyExists => {},
+        else => return false,
+    };
+    var aside_buf: [512]u8 = undefined;
+    const moved = parkKeg(io, &aside_buf, prefix, label, probe);
+    std.Io.Dir.deleteDirAbsolute(io, moved orelse probe) catch {};
+    return moved != null;
+}
+
+fn unparkKeg(io: std.Io, aside: []const u8, cellar_path: []const u8) bool {
+    // A linked package dir would send the delete and the rename outside the Cellar.
+    const parent = std.Io.Dir.path.dirname(cellar_path) orelse return false;
+    if (symlink.isSymlinkOrUnreadable(io, parent)) return false;
     std.Io.Dir.cwd().deleteTree(io, cellar_path) catch {};
-    std.Io.Dir.renameAbsolute(aside, cellar_path, io) catch {};
+    std.Io.Dir.renameAbsolute(aside, cellar_path, io) catch return false;
+    return true;
 }
 
 /// Whether a PKG cask's sudo confirmation is owed on this pass.
