@@ -1861,6 +1861,15 @@ test "parseRubyFormula: staging a resource opens no scope" {
     ++ own_pair ++ "end\n");
 }
 
+test "parseRubyFormula: text after a conditional call refuses the formula" {
+    // The call's value is not the URL then, so neither literal may be used.
+    try std.testing.expect(parseRubyFormula(own_head ++
+        \\  url on_arch_conditional(arm: "https://example.com/a", intel: "https://example.com/i") + "z.tar.gz"
+        \\  sha256 "aaaaaaaa"
+        \\end
+    ) == null);
+}
+
 test "parseRubyFormula: a formula carrying a def install block still parses" {
     // A `def install` block is no refusal signal — a prebuilt formula
     // also carries one (`bin.install "<file-in-archive>"`). The parser
