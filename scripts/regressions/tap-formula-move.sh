@@ -75,17 +75,84 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="mt.") as tmp, ThreadingHTTP
     db.execute("""INSERT INTO taps(name,url,github_owner,github_repo,host,forge,commit_sha)
                   VALUES ('new/tap',?,'new','tap',?,'gitea',?)""", (host + "/new/tap", host, pin))
     db.commit()
+    keg_old = [("old/tap", "1.0", None)]
+
+    def refused(*needles):
+        out = run(*upgrade, ok=False)
+        for needle in needles:
+            assert needle in out, (needle, out, seen)
+        assert installed() == keg_old and (old / "bin/tool").read_text() == "old", (out, installed())
+        return out
+
+    routes[manifest] = (200, '{"tool":"old/tap"}')
+    refused("refers back")
+    for core, hint in (("homebrew/core", "malt install tool"), ("homebrew/cask", "malt install --cask tool")):
+        routes[manifest] = (200, json.dumps({"tool": core}))
+        assert "malt tap" not in refused("malt uninstall tool", hint)
+    # Only a 404 means the tap declares no move.
+    for status in (403, 503):
+        routes[manifest] = (status, "")
+        refused("tap_migrations.json")
+    routes[manifest] = (200, "<html>")
+    refused("tap_migrations.json")
+    routes[manifest] = (404, "")
+    assert "tap_migrations.json" not in refused()
+    routes[manifest] = (200, '{"tool":"new/tap"}')
+
+    # A cask-side keg never moves. A row with no recorded side does, but only
+    # once every layout has answered 404.
+    db.execute("UPDATE kegs SET tap_rb_subtree='cask' WHERE name='tool'")
+    db.commit()
+    run(*upgrade, ok=False)
+    assert manifest not in seen, seen
+    db.execute("UPDATE kegs SET tap_rb_subtree=NULL WHERE name='tool'")
+    db.commit()
+    routes[source + "/Casks/tool.rb"] = (403, "")
+    run(*upgrade, ok=False)
+    assert manifest not in seen, seen
+    del routes[source + "/Casks/tool.rb"]
+    run(*upgrade, ok=False)
+    assert target in seen, seen
+    run(*upgrade, "--allow-unpinned", ok=False)
+    assert target in seen, seen
+
+    db.execute("UPDATE taps SET commit_sha=NULL WHERE name='new/tap'")
+    db.commit()
+    refused("malt tap --refresh new/tap")
+    db.execute("UPDATE taps SET commit_sha=? WHERE name='new/tap'", (pin,))
+    db.commit()
+
     for status in (403, 200):
         routes[source + "/Formula/tool.rb"] = (status, "unreadable")
         run(*upgrade, ok=False)
         assert manifest not in seen and target not in seen, seen
     del routes[source + "/Formula/tool.rb"]
-    run(*upgrade, ok=False)
-    assert target in seen and (old / "bin/tool").read_text() == "old", seen
+    refused("malt tap --refresh new/tap")
+    assert target in seen, seen
+    routes[target] = (403, "")
+    assert "--refresh" not in refused("Could not read")
+    cask_target = f"/new/tap/raw/{pin}/Casks/tool.rb"
+    del routes[target]
+    routes[cask_target] = (200, "cask")
+    refused("is a cask")
+    del routes[cask_target]
 
     routes[target] = (200, 'version "2.0"\nurl "https://example.invalid/tool.tar.gz"\nsha256 :no_check\n')
-    assert "--allow-unpinned" in run(*upgrade, ok=False)
-    assert installed() == [("old/tap", "1.0", None)]
+    refused("--allow-unpinned")
+    # A bulk run skips an opted-out destination, and only that.
+    out = run("upgrade", "--formula", "--output-format=ndjson")
+    assert '"unsupported"' in out and installed() == keg_old, out
+    routes[target] = (200, 'version "2.0"\nurl "https://example.invalid/tool.tar.gz"\nsha256 "junk"\n')
+    run("upgrade", "--formula", ok=False)
+    assert installed() == keg_old
+
+    pinned_rb = lambda version, url, sha: (200, f'version "{version}"\nurl "{url}"\nsha256 "{sha}"\n')
+    archive = "https://example.invalid/tool.tar.gz"
+    routes[target] = pinned_rb("0.9", archive, "a" * 64)
+    refused("older", "0.9")
+    routes[target] = pinned_rb("2.0", "https://example.invalid/tool.dmg", "a" * 64)
+    refused("cask-type download")
+    assert db.execute("SELECT count(*) FROM casks").fetchone() == (0,)
 
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w:gz") as tar:
@@ -94,7 +161,21 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="mt.") as tmp, ThreadingHTTP
         tar.addfile(info, io.BytesIO(b"new"))
     digest = hashlib.sha256(data.getvalue()).hexdigest()
     (cache / (digest + ".tar.gz")).write_bytes(data.getvalue())
-    routes[target] = (200, f'version "2.0"\nurl "https://example.invalid/tool.tar.gz"\nsha256 "{digest}"\n')
+    # A download that fails, then a verified archive that cannot be extracted.
+    routes[target] = pinned_rb("2.0", archive, "b" * 64)
+    refused("Failed to install new/tap/tool")
+    junk = b"not an archive"
+    junk_sha = hashlib.sha256(junk).hexdigest()
+    (cache / (junk_sha + ".tar.gz")).write_bytes(junk)
+    routes[target] = pinned_rb("2.0", archive, junk_sha)
+    refused("Failed to install new/tap/tool")
+
+    routes[target] = pinned_rb("2.0", archive, digest)
+    # A move cannot warm the outdated snapshot, so the whole run must not.
+    snapshot = base / "cache/outdated.json"
+    snapshot.unlink(missing_ok=True)
+    out = run("upgrade", "--dry-run", "--output-format=ndjson")
+    assert '"would_install"' in out and not snapshot.exists(), out
     out = run(*upgrade, "--dry-run")
     assert "new/tap" in out and "2.0" in out, out
     assert installed() == [("old/tap", "1.0", None)]

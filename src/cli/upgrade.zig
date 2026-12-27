@@ -1095,13 +1095,13 @@ fn tapFormulaUpstreamVersion(
     side: tap_mod.KegRbSide,
     tripped: ?*tap_mod.TrippedHosts,
 ) ?[]u8 {
-    const r = (fetchTapRecipe(ctx, allocator, forge_kind, raw_base, sha, name, side, tripped) catch return null) orelse return null;
+    const r = (fetchTapRecipe(ctx, allocator, forge_kind, raw_base, sha, name, tap_mod.kegRbSubtrees(side), tripped) catch return null) orelse return null;
     return r.version;
 }
 
 /// What the upgrade gates read from a tap `.rb`. `version` is revision-qualified
 /// and caller-owned.
-const TapRecipe = struct { version: []u8, opted_out: bool };
+const TapRecipe = struct { version: []u8, opted_out: bool, cask_download: bool };
 
 /// Fetch and read the tap `.rb` at `sha`. Reuses the shared `tap.fetchRawFile`
 /// leaf; the parse is local because each caller owns its failure policy.
@@ -1112,13 +1112,13 @@ fn fetchTapRecipe(
     raw_base: []const u8,
     sha: []const u8,
     name: []const u8,
-    side: tap_mod.KegRbSide,
+    subtrees: []const forge.RawKind,
     tripped: ?*tap_mod.TrippedHosts,
 ) error{RecipeMissing}!?TapRecipe {
     var http = client_mod.HttpClient.init(ctx.io, ctx.environ, allocator);
     defer http.deinit();
     http.offline = ctx.offline;
-    var fetch = tap_mod.fetchRawFile(&http, ctx.environ, forge_kind, raw_base, sha, name, tap_mod.kegRbSubtrees(side), tripped) catch return null;
+    var fetch = tap_mod.fetchRawFile(&http, ctx.environ, forge_kind, raw_base, sha, name, subtrees, tripped) catch return null;
     switch (fetch) {
         .not_found => |miss| return if (miss.all_missing) error.RecipeMissing else null,
         .found => |*resp| {
@@ -1132,9 +1132,14 @@ fn tapRecipe(allocator: std.mem.Allocator, body: []const u8) ?TapRecipe {
     const rb_info = install_rb_parse_mod.parseRubyFormula(body) orelse return null;
     var ver_buf: [256]u8 = undefined;
     const qualified = formula_mod.pkgVersion(&ver_buf, rb_info.version, rb_info.revision) catch rb_info.version;
+    // The same routing the install applies to the interpolated URL.
+    var url_buf: [512]u8 = undefined;
+    const url = install_args_mod.interpolateUrl(&url_buf, rb_info.url, rb_info.version, rb_info.arch_token);
+    const has_app = install_rb_parse_mod.parseCaskApp(body) != null;
     return .{
         .version = allocator.dupe(u8, qualified) catch return null,
         .opted_out = rb_info.checksum_opted_out,
+        .cask_download = install_rb_parse_mod.tapCaskArtifactKind(url, has_app) != null,
     };
 }
 
@@ -1236,6 +1241,9 @@ test "tap migration selects only the named formula and refuses redirects to path
     }
 }
 
+/// `unreadable` is not `none`: only a 404 proves the tap declares no move.
+const Move = union(enum) { none, to: []const u8, unreadable };
+
 fn movedFormulaTap(
     ctx: *const AppCtx,
     allocator: std.mem.Allocator,
@@ -1243,16 +1251,139 @@ fn movedFormulaTap(
     urls: forge.TapBaseUrls,
     sha: []const u8,
     name: []const u8,
-) ?[]const u8 {
+) error{UserInterrupted}!Move {
     var http = client_mod.HttpClient.init(ctx.io, ctx.environ, allocator);
     defer http.deinit();
     http.offline = ctx.offline;
     var path: [1024]u8 = undefined;
-    const url = std.mem.print(&path, "{s}/{s}/tap_migrations.json", .{ urls.raw_base, sha }) catch return null;
-    var resp = tap_mod.getRawFile(&http, ctx.environ, urls.forge, url) catch return null;
+    const url = std.mem.print(&path, "{s}/{s}/tap_migrations.json", .{ urls.raw_base, sha }) catch return .unreadable;
+    var resp = tap_mod.getRawFile(&http, ctx.environ, urls.forge, url) catch |e|
+        return if (e == error.Canceled) error.UserInterrupted else .unreadable;
     defer resp.deinit();
-    if (resp.status != 200) return null;
-    return migrationTarget(allocator, buf, resp.body, name);
+    if (resp.status == 404) return .none;
+    if (resp.status != 200) return .unreadable;
+    if (!(std.json.validate(allocator, resp.body) catch false)) return .unreadable;
+    return if (migrationTarget(allocator, buf, resp.body, name)) |to| .{ .to = to } else .none;
+}
+
+/// Whether `a` sorts below `b` for certain. Numeric segments decide; anything
+/// that would need pre-release or letter rules counts as "not older".
+fn isClearlyOlder(a: []const u8, b: []const u8) bool {
+    const left = splitRevision(a);
+    const right = splitRevision(b);
+    var x = std.mem.tokenizeAny(u8, std.mem.trimStart(u8, left.base, "v"), ".-+_");
+    var y = std.mem.tokenizeAny(u8, std.mem.trimStart(u8, right.base, "v"), ".-+_");
+    while (true) {
+        const s = x.next() orelse {
+            // Longer wins only by a non-zero number: `1.0.1`, not `1.0.0` or `rc1`.
+            var extra = false;
+            while (y.next()) |t| extra = (std.fmt.parseInt(u64, t, 10) catch return false) != 0 or extra;
+            return extra or (std.mem.eql(u8, left.base, right.base) and left.revision < right.revision);
+        };
+        const t = y.next() orelse return false;
+        if (std.mem.eql(u8, s, t)) continue;
+        const m = std.fmt.parseInt(u64, s, 10) catch return false;
+        const n = std.fmt.parseInt(u64, t, 10) catch return false;
+        if (m != n) return m < n;
+    }
+}
+
+fn splitRevision(v: []const u8) struct { base: []const u8, revision: u64 } {
+    if (std.mem.cutScalarLast(u8, v, '_')) |halves| {
+        if (std.fmt.parseInt(u64, halves[1], 10)) |n| return .{ .base = halves[0], .revision = n } else |_| {}
+    }
+    return .{ .base = v, .revision = 0 };
+}
+
+test "isClearlyOlder refuses only a version that is lower for certain" {
+    const older = [_][2][]const u8{
+        .{ "0.9", "1.0" },     .{ "1.9", "1.10" },              .{ "1.0", "1.0.1" },
+        .{ "1.0", "1.0_1" },   .{ "1.0_1", "1.0_2" },           .{ "v1.2", "1.3" },
+        .{ "1.0_5", "1.0.1" }, .{ "2025-01-02", "2025-02-01" },
+    };
+    for (older) |p| try std.testing.expect(isClearlyOlder(p[0], p[1]));
+    const not_older = [_][2][]const u8{
+        .{ "1.0", "1.0" },     .{ "1.10", "1.9" },      .{ "1.0.0", "1.0" },
+        .{ "1.0", "1.0.0" },   .{ "1.0_1", "1.0" },     .{ "2.0", "2.0-rc1" },
+        .{ "2.0-rc1", "2.0" }, .{ "1.0a", "1.0b" },     .{ "latest", "1.0" },
+        .{ "1.0", "latest" },  .{ "abc123", "def456" }, .{ "", "" },
+    };
+    for (not_older) |p| try std.testing.expect(!isClearlyOlder(p[0], p[1]));
+}
+
+/// Install `name` from the tap its old tap names. Each refusal returns before
+/// a change; only a successful install moves the keg to its new owner.
+fn upgradeMovedFormula(
+    ctx: *const AppCtx,
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    tap_label: []const u8,
+    dest: []const u8,
+    installed: []const u8,
+    db: *sqlite.Database,
+    prefix: [:0]const u8,
+    dry_run: bool,
+    bulk: bool,
+    sink: ?*EntrySink,
+) !Outcome {
+    if (std.mem.eql(u8, dest, tap_label)) {
+        output.err("{s} refers back to its own tap {s}", .{ name, dest });
+        return error.Aborted;
+    }
+    // Before the registration check: tapping a core repository cannot work.
+    if (install_args_mod.isCoreTap(dest)) {
+        // Leading space: a bare flag literal would read as a flag this command parses.
+        const flag = if (std.mem.eql(u8, dest, "homebrew/cask")) " --cask" else "";
+        output.err("{s} moved to {s}. Run 'malt uninstall {s}', then 'malt install{s} {s}'.", .{ name, dest, name, flag, name });
+        return error.Aborted;
+    }
+    if (!try tap_mod.isRegistered(db, dest)) {
+        output.err("{s} moved to {s}. Review it and run 'malt tap {s}' before upgrading.", .{ name, dest, dest });
+        return error.Aborted;
+    }
+    output.info("{s} moved from {s} to {s}", .{ name, tap_label, dest });
+
+    // Read the recipe at the pin the install will use, so it is judged first.
+    const pin = (tap_mod.getCommitSha(allocator, db, dest) catch null) orelse {
+        output.err("{s} has no pinned commit. Run 'malt tap --refresh {s}', then upgrade again.", .{ dest, dest });
+        return error.Aborted;
+    };
+    defer allocator.free(pin);
+    const urls = try tap_mod.resolveTapBaseUrls(allocator, db, dest);
+    defer urls.deinit(allocator);
+    const formula_layouts: []const forge.RawKind = &.{ .formula, .formula_lower, .formula_root };
+    const recipe = (fetchTapRecipe(ctx, allocator, urls.forge, urls.raw_base, pin, name, formula_layouts, null) catch {
+        output.err("{s} has no formula {s} at its pinned commit. Run 'malt tap --refresh {s}', then upgrade again. If it is a cask there, run 'malt uninstall {s}', then 'malt install --cask {s}/{s}'.", .{ dest, name, dest, name, dest, name });
+        return error.Aborted;
+    }) orelse {
+        output.err("Could not read {s}/{s} at its pinned commit", .{ dest, name });
+        return error.Aborted;
+    };
+    defer allocator.free(recipe.version);
+    if (isClearlyOlder(recipe.version, installed)) {
+        output.err("{s}/{s} is {s} at its pinned commit, older than the installed {s}. If the tap has moved on, run 'malt tap --refresh {s}'.", .{ dest, name, recipe.version, installed, dest });
+        return error.Aborted;
+    }
+    // A cask install would leave this keg in place and report an upgrade.
+    if (recipe.cask_download) {
+        output.err("{s}/{s} is a cask-type download. Run 'malt uninstall {s}', then 'malt install {s}/{s}'.", .{ dest, name, name, dest, name });
+        return error.Aborted;
+    }
+    if (!ctx.allow_unpinned and recipe.opted_out) return skipUnpinned(name, bulk);
+
+    const full = try allocator.print("{s}/{s}", .{ dest, name });
+    defer allocator.free(full);
+    var linker = linker_mod.Linker.init(ctx.io, allocator, db, prefix);
+    install_local_mod.installTapFormulaOnly(ctx, allocator, full, db, &linker, prefix, dry_run, true, false, install_sink_mod.terminal) catch |e| {
+        if (e != error.UserInterrupted) output.err("Failed to install {s}: {s}", .{ full, @errorName(e) });
+        return e;
+    };
+    if (dry_run) {
+        if (sink) |s| s.tainted = true;
+        output.emitNdjsonEvent(.would_install, name, null);
+        return .would_upgrade;
+    }
+    return .upgraded;
 }
 
 /// Upgrade a tap-installed formula. The reported `tap_label` is
@@ -1353,43 +1484,28 @@ fn upgradeTapFormula(
         return .up_to_date;
     }
 
-    // Check the old tap at the same commit as its migration table. The
-    // destination uses its own pin, and only a successful install changes
-    // the keg's owner. A moved cask or a rename needs a different plan.
-    if (!ctx.allow_unpinned or side == .formula) {
+    // Check the old tap at the same commit as its migration table. A moved
+    // cask or a rename needs a different plan. A keg with no recorded side
+    // reaches the table only after every layout, casks included, answers 404.
+    if (!ctx.allow_unpinned or side != .cask) {
         var buf: [tap_mod.max_slug_len]u8 = undefined;
-        var destination: ?[]const u8 = null;
-        const recipe = fetchTapRecipe(ctx, allocator, urls.forge, urls.raw_base, fresh_sha, name, side, null) catch blk: {
-            if (side == .formula) destination = movedFormulaTap(ctx, allocator, &buf, urls, fresh_sha, name);
+        var move: Move = .none;
+        const recipe = fetchTapRecipe(ctx, allocator, urls.forge, urls.raw_base, fresh_sha, name, tap_mod.kegRbSubtrees(side), null) catch blk: {
+            if (side != .cask) move = try movedFormulaTap(ctx, allocator, &buf, urls, fresh_sha, name);
             break :blk null;
         };
         if (recipe) |r| {
             allocator.free(r.version);
             if (!ctx.allow_unpinned and r.opted_out) return skipUnpinned(name, bulk);
         }
-        if (destination) |dest| {
-            if (std.mem.eql(u8, dest, tap_label)) {
-                output.err("{s} refers back to its own tap {s}", .{ name, dest });
-                return error.Aborted;
-            }
-            if (!try tap_mod.isRegistered(db, dest)) {
-                output.err("{s} moved to {s}. Review it and run 'malt tap {s}' before upgrading.", .{ name, dest, dest });
-                return error.Aborted;
-            }
-            output.info("{s} moved from {s} to {s}", .{ name, tap_label, dest });
-            const full = try allocator.print("{s}/{s}", .{ dest, name });
-            defer allocator.free(full);
-            var linker = linker_mod.Linker.init(ctx.io, allocator, db, prefix);
-            install_local_mod.installTapFormulaOnly(ctx, allocator, full, db, &linker, prefix, dry_run, true, false, install_sink_mod.terminal) catch |e| {
-                if (e != error.UserInterrupted) output.err("Failed to install {s}: {s}", .{ full, @errorName(e) });
-                return e;
-            };
-            if (dry_run) {
-                if (sink) |s| s.tainted = true;
-                output.emitNdjsonEvent(.would_install, name, null);
-                return .would_upgrade;
-            }
-            return .upgraded;
+        switch (move) {
+            .none => {},
+            .unreadable => output.warn("Could not read {s}'s tap_migrations.json, so cannot check whether {s} moved", .{ tap_label, name }),
+            .to => |dest| {
+                var qbuf: [256]u8 = undefined;
+                const installed = formula_mod.pkgVersion(&qbuf, installed_version, installed_revision) catch installed_version;
+                return upgradeMovedFormula(ctx, allocator, name, tap_label, dest, installed, db, prefix, dry_run, bulk, sink);
+            },
         }
     }
 
