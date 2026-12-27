@@ -124,6 +124,7 @@ pub fn build(b: *std.Build) void {
     const test_modules = .{
         "tests/http_bodiless_status_test.zig",
         "tests/tap_fresh_prefix_test.zig",
+        "tests/install_tap_hint_test.zig",
         "tests/aggregate_drift_test.zig",
         "tests/formula_test.zig",
         "tests/deps_test.zig",

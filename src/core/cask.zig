@@ -221,6 +221,9 @@ fn copyCommit(id: []const u8, out: *[64]u8) ![]const u8 {
     return out[0..id.len];
 }
 
+/// Deepest `[]`/`{}` nesting a cask may carry; the root object is level 1.
+pub const max_json_depth: usize = 64;
+
 /// Parse cask JSON from Homebrew API, resolved for the running macOS.
 pub fn parseCask(allocator: std.mem.Allocator, json_bytes: []const u8) !Cask {
     return parseCaskWithMajor(allocator, json_bytes, cask_variation.runningMacosMajor());
@@ -230,6 +233,9 @@ pub fn parseCask(allocator: std.mem.Allocator, json_bytes: []const u8) !Cask {
 /// on the host. Null (unreadable sysctl) keeps the top-level fields and
 /// gates nothing, as brew does on an OS it does not know.
 pub fn parseCaskWithMajor(allocator: std.mem.Allocator, json_bytes: []const u8, macos_major: ?u32) !Cask {
+    // Before the parse: the sidecar writers abort past 256 levels, after the
+    // app is already placed.
+    if (!jsonDepthWithin(json_bytes, max_json_depth)) return CaskError.ParseFailed;
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch
         return CaskError.ParseFailed;
     errdefer parsed.deinit();
@@ -299,6 +305,30 @@ pub fn parseCaskWithMajor(allocator: std.mem.Allocator, json_bytes: []const u8, 
         .caveats = caveats_mod.blankToNull(getStr(obj.*, "caveats")),
         .parsed = parsed,
     };
+}
+
+/// True when `[]`/`{}` nest at most `limit` deep. A flat scan with a counter,
+/// so hostile input costs no stack; brackets inside strings do not count.
+fn jsonDepthWithin(bytes: []const u8, limit: usize) bool {
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    for (bytes) |c| {
+        if (in_string) {
+            if (escaped) escaped = false else if (c == '\\') escaped = true else if (c == '"') in_string = false;
+            continue;
+        }
+        switch (c) {
+            '"' => in_string = true,
+            '[', '{' => {
+                depth += 1;
+                if (depth > limit) return false;
+            },
+            ']', '}' => depth -|= 1,
+            else => {},
+        }
+    }
+    return true;
 }
 
 /// Replace the path placeholders in cask caveat text with real paths.
@@ -4052,6 +4082,79 @@ test "isAppRunning ignores a PATH-resident pgrep shim" {
     defer threaded.deinit();
 
     try std.testing.expect(!isAppRunning(threaded.io(), "/nonexistent/Malt-test-never-running.app"));
+}
+
+/// A cask whose one `slot` value nests `levels` arrays deep, so a test can
+/// place the same hostile value in any field.
+fn deepCaskJson(a: std.mem.Allocator, comptime shape: []const u8, levels: usize) ![]u8 {
+    const open = try a.alloc(u8, levels);
+    defer a.free(open);
+    @memset(open, '[');
+    const close = try a.alloc(u8, levels);
+    defer a.free(close);
+    @memset(close, ']');
+    return std.mem.replaceOwned(u8, a, shape, "SLOT", try std.mem.concat(a, u8, &.{ open, close }));
+}
+
+const deep_step_shape =
+    \\{"token":"deep","version":"1","url":"https://e.test/x.zip",
+    \\ "artifacts":[{"postflight_steps":[{"steps":[SLOT]}]}]}
+;
+const deep_artifact_shape =
+    \\{"token":"deep","version":"1","url":"https://e.test/x.zip",
+    \\ "artifacts":[{"zap":[SLOT]}]}
+;
+const deep_url_specs_shape =
+    \\{"token":"deep","version":"1","url":"https://e.test/x.zip",
+    \\ "url_specs":{"verified":SLOT}}
+;
+
+test "parseCask refuses a nesting depth the writers cannot emit" {
+    // Stringify aborts past 256 levels in a safe build, and recordInstall runs
+    // after the app is placed: a deep value must be refused before any placement.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    inline for (.{ deep_step_shape, deep_artifact_shape, deep_url_specs_shape }) |shape| {
+        try std.testing.expectError(error.ParseFailed, parseCask(a, try deepCaskJson(a, shape, 300)));
+        try std.testing.expectError(error.ParseFailed, parseCask(a, try deepCaskJson(a, shape, max_json_depth)));
+    }
+}
+
+test "parseCask accepts the deepest value the limit allows and every writer can emit it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `levels` counts the slot's own arrays; the root object and the wrapping
+    // artifact containers use the rest of the budget.
+    const step_levels = max_json_depth - 6;
+    var cask = try parseCask(a, try deepCaskJson(a, deep_step_shape, step_levels));
+    const json = (try flightStepsJson(a, cask.flight_steps)).?;
+    try std.testing.expect(json.len > step_levels);
+    // The sidecar writers wrap the value in one more object.
+    const art = cask.parsed.value.object.get("artifacts").?;
+    _ = try std.json.Stringify.valueAlloc(a, .{ .url = cask.url, .artifacts = art }, .{});
+    var specs = try parseCask(a, try deepCaskJson(a, deep_url_specs_shape, max_json_depth - 2));
+    const url_specs = specs.parsed.value.object.get("url_specs").?;
+    _ = try std.json.Stringify.valueAlloc(a, .{ .url_specs = url_specs, .commit = "c" }, .{});
+}
+
+test "parseCask counts structure, not brackets inside strings or after escapes" {
+    // The depth scan must count structure, not text: a string full of brackets
+    // is flat, and an escaped quote does not end the string early.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const brackets = try a.alloc(u8, 500);
+    @memset(brackets, '[');
+    const flat = try std.mem.concat(a, u8, &.{
+        \\{"token":"t","version":"1","url":"https://e.test/x.zip","desc":"\"
+        ,
+        brackets,
+        "\"}",
+    });
+    var ok = try parseCask(a, flat);
+    ok.deinit();
 }
 
 test "parseCask rejects a JSON root that is not an object" {

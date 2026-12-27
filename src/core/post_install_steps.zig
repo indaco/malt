@@ -361,7 +361,30 @@ fn admitStep(ctx: StepsCtx, obj: std.json.ObjectMap) ?StepTag {
         return null;
     };
     if (unhonouredKey(ctx, tag, obj)) return null;
+    if (valueDefect(.{ .object = obj }, 0)) |defect| {
+        logUnsupported(ctx, defect);
+        return null;
+    }
     return tag;
+}
+
+/// Real steps nest a handful of levels; the bound keeps a hostile one off the stack.
+const step_max_depth = 16;
+
+fn valueDefect(value: std.json.Value, depth: usize) ?[]const u8 {
+    if (depth > step_max_depth) return "step nested too deeply";
+    switch (value) {
+        // std asserts no NUL in a file name, and an argv string is cut at one.
+        .string => |s| if (std.mem.findScalar(u8, s, 0) != null) return "step holding a NUL byte",
+        .array => |a| for (a.items) |item| {
+            if (valueDefect(item, depth + 1)) |defect| return defect;
+        },
+        .object => |o| for (o.values()) |item| {
+            if (valueDefect(item, depth + 1)) |defect| return defect;
+        },
+        else => {},
+    }
+    return null;
 }
 
 /// Only an explicit `false` — the compacted default — is a request malt can
@@ -453,6 +476,12 @@ const template_map = std.StaticStringMap(enum {
     version_major,
     version_major_minor,
     homebrew_prefix,
+    homebrew_cellar,
+    keg_prefix,
+    opt_prefix,
+    keg_lib,
+    keg_sbin,
+    keg_share,
     prefix_etc,
     prefix_var,
     user,
@@ -467,10 +496,17 @@ const template_map = std.StaticStringMap(enum {
     pwsh_completion,
 }).initComptime(.{
     .{ "name", .name },
+    .{ "formula_name", .name },
     .{ "version", .version },
     .{ "version.major", .version_major },
     .{ "version.major_minor", .version_major_minor },
     .{ "HOMEBREW_PREFIX", .homebrew_prefix },
+    .{ "HOMEBREW_CELLAR", .homebrew_cellar },
+    .{ "prefix", .keg_prefix },
+    .{ "opt_prefix", .opt_prefix },
+    .{ "lib", .keg_lib },
+    .{ "sbin", .keg_sbin },
+    .{ "share", .keg_share },
     .{ "etc", .prefix_etc },
     .{ "var", .prefix_var },
     .{ "user", .user },
@@ -541,6 +577,12 @@ fn formulaTemplateValue(ctx: StepsCtx, token: []const u8) ?[]const u8 {
         .version_major => versionComponents(ctx.version, 1),
         .version_major_minor => versionComponents(ctx.version, 2),
         .homebrew_prefix => ctx.prefix,
+        .homebrew_cellar => a.print("{s}/Cellar", .{ctx.prefix}) catch null,
+        .keg_prefix => ctx.keg_path,
+        .opt_prefix => a.print("{s}/opt/{s}", .{ ctx.prefix, ctx.name }) catch null,
+        .keg_lib => a.print("{s}/lib", .{ctx.keg_path}) catch null,
+        .keg_sbin => a.print("{s}/sbin", .{ctx.keg_path}) catch null,
+        .keg_share => a.print("{s}/share", .{ctx.keg_path}) catch null,
         .prefix_etc => a.print("{s}/etc", .{ctx.prefix}) catch null,
         .prefix_var => a.print("{s}/var", .{ctx.prefix}) catch null,
         // Null when the environment has no USER: the caller must refuse
@@ -550,9 +592,9 @@ fn formulaTemplateValue(ctx: StepsCtx, token: []const u8) ?[]const u8 {
         .keg_bin => a.print("{s}/bin", .{ctx.keg_path}) catch null,
         // Keg-relative, matching Homebrew's `libexec` in a formula body.
         .keg_libexec => a.print("{s}/libexec", .{ctx.keg_path}) catch null,
+        .pkgshare => a.print("{s}/share/{s}", .{ ctx.keg_path, ctx.name }) catch null,
         // Prefix-relative, matching `resolveBase` for the same names.
         .pkgetc => a.print("{s}/etc/{s}", .{ ctx.prefix, ctx.name }) catch null,
-        .pkgshare => a.print("{s}/share/{s}", .{ ctx.prefix, ctx.name }) catch null,
         .opt_pkgshare => a.print("{s}/opt/{s}/share/{s}", .{ ctx.prefix, ctx.name, ctx.name }) catch null,
         .bash_completion => a.print("{s}/etc/bash_completion.d", .{ctx.keg_path}) catch null,
         .zsh_completion => a.print("{s}/share/zsh/site-functions", .{ctx.keg_path}) catch null,
@@ -664,7 +706,7 @@ fn resolveFormulaBase(ctx: StepsCtx, base: []const u8, formula_ref: ?[]const u8)
         .bin => a.print("{s}/bin", .{ctx.prefix}) catch null,
         .libexec => a.print("{s}/libexec", .{ctx.keg_path}) catch null,
         .pkgetc => a.print("{s}/etc/{s}", .{ ctx.prefix, ctx.name }) catch null,
-        .pkgshare => a.print("{s}/share/{s}", .{ ctx.prefix, ctx.name }) catch null,
+        .pkgshare => a.print("{s}/share/{s}", .{ ctx.keg_path, ctx.name }) catch null,
         .opt_pkgshare => a.print("{s}/opt/{s}/share/{s}", .{ ctx.prefix, ctx.name, ctx.name }) catch null,
         .frameworks => a.print("{s}/Frameworks", .{ctx.keg_path}) catch null,
         .formula_pkgetc => {
@@ -693,13 +735,21 @@ fn resolvePathSpec(ctx: StepsCtx, obj: std.json.ObjectMap, key: []const u8) ?[]c
 /// A null `key` resolves quietly, for callers that report the failure better
 /// themselves than a second entry for the same spec would.
 fn resolveSpec(ctx: StepsCtx, spec: std.json.ObjectMap, key: ?[]const u8) ?[]const u8 {
+    const path = joinSpec(ctx, spec, key) orelse return null;
+    if (path.len < std.Io.Dir.max_path_bytes) return path;
+    if (key != null) logUnsupported(ctx, "path too long");
+    return null;
+}
+
+fn joinSpec(ctx: StepsCtx, spec: std.json.ObjectMap, key: ?[]const u8) ?[]const u8 {
     const raw = getString(spec, "path") orelse {
         if (key) |k| logUnsupported(ctx, k);
         return null;
     };
     const path = expandTemplates(ctx, raw) catch return null;
     const base = getString(spec, "base") orelse "absolute";
-    if (std.mem.eql(u8, base, "absolute") or std.mem.eql(u8, base, "relative")) return path;
+    if (std.mem.eql(u8, base, "absolute")) return expandHome(ctx, raw, path);
+    if (std.mem.eql(u8, base, "relative")) return path;
     const root = resolveBase(ctx, base, getString(spec, "formula")) orelse {
         if (key != null) {
             // A cask `home` base only fails for one reason, and "base home"
@@ -713,6 +763,19 @@ fn resolveSpec(ctx: StepsCtx, spec: std.json.ObjectMap, key: ?[]const u8) ?[]con
         return null;
     };
     return std.Io.Dir.path.join(ctx.allocator, &.{ root, path }) catch null;
+}
+
+/// Upstream expands `~/` in an absolute path. Only a cask has a home; with
+/// none the path stays relative, which every consumer refuses. `raw` decides,
+/// so no placeholder value can introduce the tilde.
+fn expandHome(ctx: StepsCtx, raw: []const u8, path: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, raw, "~/")) return path;
+    const home = switch (ctx.subject) {
+        .formula => return path,
+        .cask => |c| c.home,
+    };
+    if (!saneRoot(home)) return path;
+    return std.Io.Dir.path.join(ctx.allocator, &.{ home, path[2..] }) catch null;
 }
 
 // --- confinement -----------------------------------------------------------
@@ -1149,8 +1212,94 @@ fn stepSymlink(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         return symlinkGlob(ctx, obj, source, target);
     }
     if (!mkParent(ctx, "symlink", target)) return false;
-    if (getFlag(obj, "force") and !clearForLink(ctx, "symlink", target)) return false;
-    return placeLink(ctx, "symlink", source, target);
+    const force = getFlag(obj, "force");
+    if (relativeSource(obj)) return placeOver(ctx, source, target, force);
+    return placeSourceLink(ctx, source, target, force);
+}
+
+/// With `force`, a link in the way is swapped in one rename, so a failed create
+/// leaves it in place. Any other occupant is removed first, as before.
+fn placeOver(ctx: StepsCtx, content: []const u8, link: []const u8, force: bool) bool {
+    if (force) {
+        if (holdsAnyLink(ctx, link)) return rewriteLink(ctx, content, link);
+        if (!clearForLink(ctx, "symlink", link)) return false;
+    }
+    return placeLink(ctx, "symlink", content, link);
+}
+
+/// A link into this keg goes through opt, which upgrade and rollback repoint,
+/// unless the link sits where that would break a reader.
+fn placeSourceLink(ctx: StepsCtx, source: []const u8, link: []const u8, force: bool) bool {
+    const content = if (keepsKegPath(ctx, link)) source else throughOpt(ctx, source);
+    // A link written before that rule names the keg, and would die with it.
+    if (!std.mem.eql(u8, content, source) and holdsLink(ctx, link, source))
+        return rewriteLink(ctx, content, link);
+    return placeOver(ctx, content, link, force);
+}
+
+/// A copy of `Linker.linkable_dirs`: importing the linker would pull SQLite
+/// into this leaf. `tests/linker_core_test.zig` pins the two together.
+pub const linked_dirs = [_][]const u8{ "bin", "sbin", "lib", "include", "share", "etc" };
+
+/// `mt link` and `unlink` expect keg paths in the linked directories. In opt
+/// the link could point at itself, and in a keg it dies with that keg.
+fn keepsKegPath(ctx: StepsCtx, link: []const u8) bool {
+    // Both the written path and the one the kernel reaches, in any letter case.
+    const forms = [_][]const u8{
+        std.Io.Dir.path.resolveAllocPosix(ctx.allocator, &.{link}) catch return true,
+        checkedPath(ctx, link) orelse return true,
+    };
+    const prefixes = [_][]const u8{ ctx.prefix, realDir(ctx, ctx.prefix) orelse return true };
+    for (prefixes) |prefix| for (linked_dirs ++ [_][]const u8{ "opt", "Cellar" }) |dir| {
+        const tree = std.Io.Dir.path.join(ctx.allocator, &.{ prefix, dir }) catch return true;
+        for (forms) |form| if (hasPrefixFold(form, tree)) return true;
+    };
+    return false;
+}
+
+/// Renamed over the old link, so a failure leaves that one in place.
+fn rewriteLink(ctx: StepsCtx, content: []const u8, link: []const u8) bool {
+    if (!notProtected(ctx, link, checkedPath(ctx, link))) return false;
+    const t = openTarget(ctx, link) catch |e| return refusedOrMissing(ctx, "symlink", link, e);
+    defer t.close(ctx.io);
+    var rand: [8]u8 = undefined;
+    ctx.io.random(&rand);
+    // Not derived from the leaf, which may already be as long as a name can be.
+    const tmp = ".mt-link-".* ++ std.fmt.bytesToHex(rand, .lower);
+    t.dir.symLink(ctx.io, content, &tmp, .{}) catch |e| return ioFail(ctx, "symlink", link, e);
+    t.dir.rename(&tmp, t.dir, t.leaf, ctx.io) catch |e| {
+        t.dir.deleteFile(ctx.io, &tmp) catch {};
+        return ioFail(ctx, "symlink", link, e);
+    };
+    return true;
+}
+
+fn holdsAnyLink(ctx: StepsCtx, link: []const u8) bool {
+    const t = openTarget(ctx, link) catch return false;
+    defer t.close(ctx.io);
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    _ = t.dir.readLink(ctx.io, t.leaf, &buf) catch return false;
+    return true;
+}
+
+fn holdsLink(ctx: StepsCtx, link: []const u8, source: []const u8) bool {
+    const t = openTarget(ctx, link) catch return false;
+    defer t.close(ctx.io);
+    return linksToAt(ctx, t, source);
+}
+
+/// `path` spelled through `<prefix>/opt/<name>` when it lies in this keg. A
+/// failed opt link only warns at install, so keep the keg path unless opt
+/// really names this keg. Casks have no opt link.
+fn throughOpt(ctx: StepsCtx, path: []const u8) []const u8 {
+    if (ctx.subject == .cask or !std.mem.startsWith(u8, path, ctx.keg_path)) return path;
+    const rest = path[ctx.keg_path.len..];
+    if (rest.len > 0 and rest[0] != '/') return path;
+    const opt = ctx.allocator.print("{s}/opt/{s}", .{ ctx.prefix, ctx.name }) catch return path;
+    const opt_dir = realDir(ctx, opt) orelse return path;
+    const keg_dir = realDir(ctx, ctx.keg_path) orelse return path;
+    if (!std.mem.eql(u8, opt_dir, keg_dir)) return path;
+    return std.mem.concat(ctx.allocator, u8, &.{ opt, rest }) catch path;
 }
 
 /// Already absent is what clearing wants, not a failure.
@@ -1218,8 +1367,7 @@ fn symlinkGlob(ctx: StepsCtx, obj: std.json.ObjectMap, source: []const u8, targe
         // Each match is its own write: a planted symlink must not redirect
         // one of them out of the prefix.
         if (!confined(ctx, link_path)) return false;
-        if (force and !clearForLink(ctx, "symlink", link_path)) return false;
-        if (!placeLink(ctx, "symlink", child, link_path)) return false;
+        if (!placeSourceLink(ctx, child, link_path, force)) return false;
     }
     return true;
 }
@@ -1277,6 +1425,8 @@ fn existsGuard(ctx: StepsCtx, spec: std.json.ObjectMap, want_exists: bool) Guard
     // A guard carries the same `{base, path}` spec as the step it gates, so it
     // must resolve the same way or it tests the wrong location.
     const path = resolveSpec(ctx, spec, null) orelse return .unsupported;
+    // std asserts on a relative path; "missing" would let `unless_exists` run.
+    if (!std.Io.Dir.path.isAbsolute(path)) return .unsupported;
     return if (pathExists(ctx.io, path) == want_exists) .met else .unmet;
 }
 
@@ -1296,7 +1446,7 @@ fn replaceAnchoredLines(ctx: StepsCtx, content: []const u8, literal: []const u8,
 }
 
 /// The literal prefix of a `^<literal>.*` pattern — the one regexp shape
-/// upstream uses — or null for anything else. There is no regex engine here,
+/// malt handles — or null for anything else. There is no regex engine here,
 /// so a pattern this cannot fully account for must reach the fallback rather
 /// than be approximated against a live config.
 fn anchoredLineLiteral(pattern: []const u8) ?[]const u8 {
@@ -1317,7 +1467,7 @@ fn stepInreplace(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     const path = resolvePathSpec(ctx, obj, "path") orelse return false;
     if (!confined(ctx, path)) return false;
 
-    const before = getString(obj, "before") orelse {
+    const before_raw = getString(obj, "before") orelse {
         logUnsupported(ctx, "inreplace");
         return false;
     };
@@ -1325,12 +1475,15 @@ fn stepInreplace(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         logUnsupported(ctx, "inreplace");
         return false;
     };
+    const before = expandTemplates(ctx, before_raw) catch return false;
+    const after = expandTemplates(ctx, after_raw) catch return false;
+    // Checked after expansion: an empty `USER` empties a needle.
     if (before.len == 0) {
         logUnsupported(ctx, "inreplace");
         return false;
     }
-    const after = expandTemplates(ctx, after_raw) catch return false;
-    if (std.mem.find(u8, after, "{{") != null) {
+    // An unresolved needle would match nothing and still report success.
+    if (std.mem.find(u8, before, "{{") != null or std.mem.find(u8, after, "{{") != null) {
         // Writing a literal `{{user}}` into a config is worse than not running.
         logUnsupported(ctx, "inreplace with an unresolved template");
         return false;
@@ -1674,15 +1827,24 @@ fn checkedPath(ctx: StepsCtx, raw: []const u8) ?[]const u8 {
 
 /// Every link resolved. A part that is not there yet is kept as written under
 /// the resolved part that is; a path that is not absolute is kept whole. Null
-/// only when memory runs out.
+/// only when memory runs out. A loop, so a path of any length costs no stack.
 fn realDir(ctx: StepsCtx, path: []const u8) ?[]const u8 {
     if (!std.Io.Dir.path.isAbsolute(path)) return path;
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    if (std.Io.Dir.realPathFileAbsolute(ctx.io, path, &buf)) |n| {
-        return ctx.allocator.dupe(u8, buf[0..n]) catch null;
-    } else |_| {}
-    const parent = std.Io.Dir.path.dirname(path) orelse return path;
-    return std.Io.Dir.path.join(ctx.allocator, &.{ realDir(ctx, parent) orelse return null, std.Io.Dir.path.basename(path) }) catch null;
+    var head = path;
+    while (true) {
+        if (std.Io.Dir.realPathFileAbsolute(ctx.io, head, &buf)) |n| {
+            var out: std.ArrayList(u8) = .empty;
+            out.appendSlice(ctx.allocator, buf[0..n]) catch return null;
+            var parts = std.mem.tokenizeScalar(u8, path[head.len..], '/');
+            while (parts.next()) |part| {
+                if (!std.mem.endsWith(u8, out.items, "/")) out.append(ctx.allocator, '/') catch return null;
+                out.appendSlice(ctx.allocator, part) catch return null;
+            }
+            return out.items;
+        } else |_| {}
+        head = std.Io.Dir.path.dirname(head) orelse return path;
+    }
 }
 
 /// The path with every link resolved except a link at the end: a step that
@@ -1823,6 +1985,10 @@ fn linkDirRecursive(ctx: StepsCtx, src: []const u8, dst: []const u8) bool {
 fn stepMove(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     const source = resolvePathSpec(ctx, obj, "source") orelse return false;
     const target = resolvePathSpec(ctx, obj, "target") orelse return false;
+    if (!std.Io.Dir.path.isAbsolute(source)) {
+        logUnsupported(ctx, "move with a relative source");
+        return false;
+    }
     // Checked before confinement so a bottle that shipped no source reports as
     // the mismatch it is, rather than as a fatal confinement violation.
     if (!pathExists(ctx.io, source)) {
@@ -2168,6 +2334,10 @@ fn stepSetPermissions(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         const spec = resolveSpec(ctx, item.object, "paths") orelse return false;
         const matches = expandGlob(ctx, spec, true) orelse return false;
         for (matches) |path| {
+            if (!std.Io.Dir.path.isAbsolute(path)) {
+                logUnsupported(ctx, "set_permissions of a relative path");
+                return false;
+            }
             // A path the formula declared but did not ship is a skip upstream
             // too: `existing_step_paths` filters before chmod runs.
             if (!pathExists(ctx.io, path)) continue;
@@ -2267,6 +2437,10 @@ fn stepSetOwnership(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
         const spec = resolveSpec(ctx, item.object, "paths") orelse return false;
         const matches = expandGlob(ctx, spec, false) orelse return false;
         for (matches) |path| {
+            if (!std.Io.Dir.path.isAbsolute(path)) {
+                logUnsupported(ctx, "set_ownership of a relative path");
+                return false;
+            }
             if (!pathExists(ctx.io, path)) continue;
             if (!confined(ctx, path)) return false;
             const leaf: ChownLeaf = .{ .uid = uid, .gid = gid };
@@ -2399,6 +2573,10 @@ fn collectMatches(
 fn stepInstallGzippedExecutable(ctx: StepsCtx, obj: std.json.ObjectMap) bool {
     const source = resolvePathSpec(ctx, obj, "source") orelse return false;
     const target = resolvePathSpec(ctx, obj, "target") orelse return false;
+    if (!std.Io.Dir.path.isAbsolute(source)) {
+        logUnsupported(ctx, "install_gzipped_executable with a relative source");
+        return false;
+    }
     // A source the bottle did not ship is upstream's silent early return.
     if (!fileExists(ctx.io, source)) return true;
     if (!confinedSource(ctx, source)) return false;
@@ -3480,9 +3658,9 @@ fn buildCaBundle(ctx: StepsCtx, argv: []const []const u8) !void {
     try validatePath(ctx, argv[2]);
 
     // A lexical prefix check would let a link planted inside the keg read
-    // whatever it points at, but refusing links outright is wrong too: malt's
-    // own linker points `{prefix}/share/<name>` entries into the keg, and the
-    // real source is one of them. Resolve first, then confine where it landed.
+    // whatever it points at, but refusing links outright is wrong too: a keg
+    // may ship the file as a link, as malt's own prefix entries are. Resolve
+    // first, then confine where it landed.
     try validatePath(ctx, argv[1]);
     var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     // Read the resolved path, not the one handed in: opening the link again
@@ -3891,7 +4069,7 @@ const handle_steps = [_][]const u8{
     "fn stepCopy(",         "fn stepMove(",          "fn stepMoveContents(", "fn stepInstallGzippedExecutable(",
     "fn gunzipConfined(",   "fn writeClangConfigs(", "fn setModeIfPresent(", "fn linkPeclDir(",
     "fn mergePearTree(",    "fn repairPearConf(",    "fn enableOpcache(",    "fn stepConfigurePhp(",
-    "fn stepInitDataDir(",  "fn buildCaBundle(",
+    "fn stepInitDataDir(",  "fn buildCaBundle(",     "fn rewriteLink(",      "fn placeOver(",
 };
 
 test "steps that change files do so through an open directory, not a path" {
@@ -3972,6 +4150,7 @@ fn uniquePrefix(io: std.Io) ![]u8 {
 
 /// Environment carrying a known `USER`, for steps that template it.
 const test_user_environ: std.process.Environ = .{ .block = .{ .slice = &[_:null]?[*:0]const u8{"USER=ada"} } };
+const test_empty_user_environ: std.process.Environ = .{ .block = .{ .slice = &[_:null]?[*:0]const u8{"USER="} } };
 
 const TestHarness = struct {
     arena: std.heap.ArenaAllocator,
@@ -4239,12 +4418,87 @@ fn testFormulaJson(h: *TestHarness, steps_json: []const u8) ![]const u8 {
     );
 }
 
+test "a formula_name step path resolves to the real directory, not the placeholder" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/share", .{h.keg}));
+    try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = try a.print("{s}/share/glow.dat", .{h.keg}), .data = "x" });
+    // An existing cluster: the step is handled only if it looks in var/glow.
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/var/glow", .{h.prefix}));
+    try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = try a.print("{s}/var/glow/PG_VERSION", .{h.prefix}), .data = "1" });
+
+    try testing.expect(execute(h.ctx(), try testFormulaJson(&h,
+        \\[{"type":"link_dir","source":{"base":"prefix","path":"share"},"target":{"base":"homebrew_prefix","path":"share/{{formula_name}}"}},
+        \\ {"type":"init_data_dir","path":{"base":"var","path":"{{formula_name}}"},"using":"postgresql_initdb"}]
+    )));
+    try testing.expect(!h.flog.hasErrors());
+    try testing.expect(pathExists(h.io, try a.print("{s}/share/glow/glow.dat", .{h.prefix})));
+    try testing.expect(!pathExists(h.io, try a.print("{s}/share/{{{{formula_name}}}}", .{h.prefix})));
+}
+
+test "path tokens resolve where brew puts them" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const c = h.ctx();
+    const a = h.arena.allocator();
+
+    // Inline tokens are keg-relative, as in brew. malt differs for a base:
+    // there `lib` names the shared prefix directory.
+    const cases = [_][2][]const u8{
+        .{ "{{prefix}}", h.keg },
+        .{ "{{lib}}", try a.print("{s}/lib", .{h.keg}) },
+        .{ "{{sbin}}", try a.print("{s}/sbin", .{h.keg}) },
+        .{ "{{share}}", try a.print("{s}/share", .{h.keg}) },
+        .{ "{{opt_prefix}}", try a.print("{s}/opt/glow", .{h.prefix}) },
+        .{ "{{HOMEBREW_CELLAR}}", try a.print("{s}/Cellar", .{h.prefix}) },
+    };
+    for (cases) |case| try testing.expectEqualStrings(case[1], try expandTemplates(c, case[0]));
+}
+
+test "inreplace finds text that a step names through a placeholder" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const conf = try a.print("{s}/etc/glow.conf", .{h.prefix});
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/etc", .{h.prefix}));
+    try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = conf, .data = try a.print("root={s}/Cellar\n", .{h.prefix}) });
+
+    // Left unexpanded, `before` matches nothing and the step still succeeds.
+    try testing.expect(execute(h.ctx(), try testFormulaJson(&h,
+        \\[{"type":"inreplace","path":{"base":"etc","path":"glow.conf"},"before":"{{HOMEBREW_CELLAR}}","after":"{{opt_prefix}}"}]
+    )));
+    try testing.expect(!h.flog.hasErrors());
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        try a.print("root={s}/opt/glow\n", .{h.prefix}),
+        try std.Io.Dir.cwd().readFile(h.io, conf, &buf),
+    );
+}
+
+test "a symlink step follows a keg placeholder in its source" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/plugins", .{h.keg}));
+    try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = try a.print("{s}/plugins/p", .{h.keg}), .data = "x" });
+
+    // Unexpanded, the source reads as a relative path and the step is refused.
+    try testing.expect(execute(h.ctx(), try testFormulaJson(&h,
+        \\[{"type":"symlink","source":{"path":"{{prefix}}/plugins"},"target":{"base":"var","path":"glow/plugins"}}]
+    )));
+    try testing.expect(!h.flog.hasErrors());
+    try testing.expect(pathExists(h.io, try a.print("{s}/var/glow/plugins/p", .{h.prefix})));
+}
+
 test "expandTemplates substitutes known tokens and leaves unknown verbatim" {
     var h = try TestHarness.init();
     defer h.deinit();
     const c = h.ctx();
 
     try testing.expectEqualStrings("glow", try expandTemplates(c, "{{name}}"));
+    try testing.expectEqualStrings("var/glow", try expandTemplates(c, "var/{{formula_name}}"));
     try testing.expectEqualStrings("v1.2.3", try expandTemplates(c, "v{{version}}"));
     try testing.expectEqualStrings("1", try expandTemplates(c, "{{version.major}}"));
     try testing.expectEqualStrings("1.2", try expandTemplates(c, "{{version.major_minor}}"));
@@ -4286,7 +4540,7 @@ test "resolveBase maps every observed upstream token into the malt prefix" {
         .{ .base = "lib", .formula = null, .want = try a.print("{s}/lib", .{h.prefix}) },
         .{ .base = "bin", .formula = null, .want = try a.print("{s}/bin", .{h.prefix}) },
         .{ .base = "pkgetc", .formula = null, .want = try a.print("{s}/etc/glow", .{h.prefix}) },
-        .{ .base = "pkgshare", .formula = null, .want = try a.print("{s}/share/glow", .{h.prefix}) },
+        .{ .base = "pkgshare", .formula = null, .want = try a.print("{s}/share/glow", .{h.keg}) },
         .{ .base = "opt_pkgshare", .formula = null, .want = try a.print("{s}/opt/glow/share/glow", .{h.prefix}) },
         .{ .base = "formula_pkgetc", .formula = "ca-certificates", .want = try a.print("{s}/etc/ca-certificates", .{h.prefix}) },
         .{ .base = "formula_opt_prefix", .formula = "ca-certificates", .want = try a.print("{s}/opt/ca-certificates", .{h.prefix}) },
@@ -4567,6 +4821,162 @@ test "execute refuses an inreplace with an empty needle" {
     _ = execute(h.ctx(), json);
     try testing.expectEqualStrings(body, try readBack(&h, path));
     try testing.expectEqual(@as(usize, 0), h.flog.handled_top_level);
+}
+
+/// A relative path trips the absolute-path assert in std, which stops malt.
+fn expectStepRefused(step: []const u8) !void {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    _ = execute(h.ctx(), try testFormulaJson(&h, try a.print("[{s}]", .{step})));
+    try testing.expectEqual(@as(usize, 0), h.flog.handled_top_level);
+    try testing.expect(h.flog.entries().len > 0);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(h.io, try a.print("{s}/var/made", .{h.prefix}), .{}));
+}
+
+test "execute refuses an if_exists guard on a relative path" {
+    try expectStepRefused(
+        \\{"type":"mkdir_p","path":{"base":"var","path":"made"},"guards":[{"condition":"if_exists","path":"nope/x"}]}
+    );
+}
+
+test "execute refuses an unless_exists guard on a relative path" {
+    try expectStepRefused(
+        \\{"type":"mkdir_p","path":{"base":"var","path":"made"},"guards":[{"condition":"unless_exists","path":"nope/x"}]}
+    );
+}
+
+test "execute refuses a move with a relative source" {
+    try expectStepRefused(
+        \\{"type":"move","source":{"path":"nope/x"},"target":{"base":"var","path":"made"}}
+    );
+}
+
+test "execute refuses a set_permissions of a relative path" {
+    try expectStepRefused(
+        \\{"type":"set_permissions","paths":[{"path":"nope/x"}],"permissions":"0755"}
+    );
+}
+
+test "execute refuses a set_ownership of a relative path" {
+    try expectStepRefused(
+        \\{"type":"set_ownership","paths":[{"path":"nope/x"}]}
+    );
+}
+
+test "execute refuses an install_gzipped_executable with a relative source" {
+    try expectStepRefused(
+        \\{"type":"install_gzipped_executable","source":{"path":"nope/x"},"target":{"base":"var","path":"made"}}
+    );
+}
+
+/// The file is unchanged with or without the refusal, so the step's own
+/// outcome is what tells "declined" from "matched nothing".
+fn expectInreplaceRefused(before: []const u8, environ: ?std.process.Environ) !void {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    if (environ) |e| h.environ = e;
+    const body = "keep=1\n";
+    const path = try seedEtc(&h, "keep.conf", body);
+    const json = try testFormulaJson(&h, try h.arena.allocator().print(
+        \\[{{"type":"inreplace","path":{{"base":"etc","path":"keep.conf"}},"before":"{s}","after":"x"}}]
+    , .{before}));
+    _ = execute(h.ctx(), json);
+    try testing.expectEqualStrings(body, try readBack(&h, path));
+    try testing.expectEqual(@as(usize, 0), h.flog.handled_top_level);
+    try testing.expect(h.flog.entries().len > 0);
+}
+
+test "execute refuses an inreplace whose needle holds an unknown token" {
+    try expectInreplaceRefused("{{nope}}", null);
+}
+
+test "execute refuses an inreplace whose needle names a user that cannot be resolved" {
+    try expectInreplaceRefused("{{user}}", null);
+}
+
+test "execute refuses an inreplace whose needle expands to nothing" {
+    try expectInreplaceRefused("{{user}}", test_empty_user_environ);
+}
+
+test "a regexp inreplace anchors on the expanded placeholder" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const path = try seedEtc(&h, "glow.conf", try a.print("{s}/Cellar/old\nkeep=1\n", .{h.prefix}));
+    const json = try testFormulaJson(&h,
+        \\[{"type":"inreplace","path":{"base":"etc","path":"glow.conf"},"regexp":true,
+        \\  "before":"^{{HOMEBREW_CELLAR}}.*","after":"new"}]
+    );
+    try testing.expect(execute(h.ctx(), json));
+    try testing.expectEqualStrings("new\nkeep=1\n", try readBack(&h, path));
+}
+
+// std asserts that a file name holds no NUL byte, so one stops malt.
+test "execute refuses a NUL byte in a step path" {
+    try expectStepRefused(
+        \\{"type":"touch","path":{"base":"var","path":"a\u0000b"}}
+    );
+}
+
+test "execute refuses a NUL byte in a guard path" {
+    try expectStepRefused(
+        \\{"type":"mkdir_p","path":{"base":"var","path":"made"},"guards":[{"condition":"if_exists","base":"var","path":"a\u0000b"}]}
+    );
+}
+
+/// `[[[ ... ]]]` under a key no step reads, deeper than any stack holds.
+fn deepStep(h: *TestHarness) ![]const std.json.Value {
+    const a = h.arena.allocator();
+    var v: std.json.Value = .{ .string = "x" };
+    for (0..200_000) |_| {
+        var arr: std.json.Array = .init(a);
+        try arr.append(v);
+        v = .{ .array = arr };
+    }
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(a, "type", .{ .string = "mkdir_p" });
+    try obj.put(a, "id", v);
+    const steps = try a.alloc(std.json.Value, 1);
+    steps[0] = .{ .object = obj };
+    return steps;
+}
+
+test "a step nested past the depth limit is refused, not recursed into" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const steps = try deepStep(&h);
+    runSteps(h.ctx(), steps);
+    checkSteps(h.ctx(), steps);
+    try testing.expectEqual(@as(usize, 2), h.flog.entries().len);
+    for (h.flog.entries()) |e| try testing.expect(std.mem.find(u8, e.detail, "nested too deeply") != null);
+}
+
+test "a path longer than the OS limit is refused, not walked" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const long = try a.alloc(u8, 200_000);
+    for (long, 0..) |*c, i| c.* = if (i % 2 == 0) 'a' else '/';
+    // Short as written, over the limit once the base is joined.
+    const edge = long[0 .. std.Io.Dir.max_path_bytes - 2];
+    for ([_][]const u8{ long, edge }) |path| {
+        const json = try a.print("[{{\"type\":\"touch\",\"path\":{{\"base\":\"var\",\"path\":\"{s}\"}}}}]", .{path});
+        const before = h.flog.entries().len;
+        runSteps(h.ctx(), try parseSteps(&h, json));
+        try testing.expect(h.flog.entries().len > before);
+        try testing.expect(std.mem.find(u8, h.flog.entries()[before].detail, "path too long") != null);
+    }
+}
+
+// Glob results and link names are built past `resolveSpec`.
+test "resolving a path longer than the OS limit does not recurse per part" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const long = try a.alloc(u8, 200_000);
+    for (long, 0..) |*c, i| c.* = if (i % 2 == 0) '/' else 'a';
+    try testing.expectEqualStrings(long, realDir(h.ctx(), long).?);
 }
 
 test "execute refuses a remove that carries no target guard" {
@@ -5338,6 +5748,274 @@ test "mkdir_p surfaces an IO failure instead of reporting success" {
     );
 }
 
+/// `<prefix>/opt/glow` pointing at `keg`, as the installer leaves it.
+fn linkOptAt(h: *TestHarness, keg: []const u8) !void {
+    const a = h.arena.allocator();
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/opt", .{h.prefix}));
+    const opt = try a.print("{s}/opt/glow", .{h.prefix});
+    std.Io.Dir.deleteFileAbsolute(h.io, opt) catch {};
+    try std.Io.Dir.symLinkAbsolute(h.io, keg, opt, .{});
+}
+
+fn seedFile(h: *TestHarness, path: []const u8, body: []const u8) !void {
+    try std.Io.Dir.cwd().createDirPath(h.io, std.Io.Dir.path.dirname(path).?);
+    try std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = path, .data = body });
+}
+
+fn linkText(h: *TestHarness, path: []const u8) ![]const u8 {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try std.Io.Dir.readLinkAbsolute(h.io, path, &buf);
+    return h.arena.allocator().dupe(u8, buf[0..n]);
+}
+
+const keg_link_steps =
+    \\[{"type":"symlink","source":{"path":"{{prefix}}/plugins/one"},"target":{"path":"{{var}}/plugins/one"}},
+    \\ {"type":"symlink","source":{"path":"{{pkgshare}}/certs"},"target":{"path":"{{var}}/certs"}},
+    \\ {"type":"symlink","source":{"path":"{{lib}}/*.dylib"},"source_glob":true,"target":{"path":"{{var}}/libs"}}]
+;
+
+test "a symlink into the keg still resolves after an upgrade or a rollback" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const next = try a.print("{s}/Cellar/glow/2.0.0", .{h.prefix});
+    for ([_][]const u8{ h.keg, next }) |keg| {
+        try seedFile(&h, try a.print("{s}/plugins/one", .{keg}), "one");
+        try seedFile(&h, try a.print("{s}/share/glow/certs", .{keg}), "certs");
+        try seedFile(&h, try a.print("{s}/lib/a.dylib", .{keg}), "lib");
+    }
+    try linkOptAt(&h, h.keg);
+    const steps = try parseSteps(&h, keg_link_steps);
+    runSteps(h.ctx(), steps);
+    try testing.expect(!h.flog.hasErrors());
+
+    // The swap `mt upgrade` and `mt rollback` make: opt moves, the old keg goes.
+    try linkOptAt(&h, next);
+    try std.Io.Dir.cwd().deleteTree(h.io, h.keg);
+    for ([_][2][]const u8{ .{ "var/plugins/one", "one" }, .{ "var/certs", "certs" }, .{ "var/libs/a.dylib", "lib" } }) |want| {
+        try testing.expectEqualStrings(want[1], try readBack(&h, try a.print("{s}/{s}", .{ h.prefix, want[0] })));
+    }
+
+    // A run for the new keg finds its own links and needs no `force`.
+    var ctx = h.ctx();
+    ctx.keg_path = next;
+    runSteps(ctx, steps);
+    try testing.expect(!h.flog.hasErrors());
+}
+
+test "a rerun moves a link written into this keg over to opt" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const link = try a.print("{s}/var/plugins/one", .{h.prefix});
+    try seedFile(&h, try a.print("{s}/plugins/one", .{h.keg}), "one");
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/var/plugins", .{h.prefix}));
+    try std.Io.Dir.symLinkAbsolute(h.io, try a.print("{s}/plugins/one", .{h.keg}), link, .{});
+    try linkOptAt(&h, h.keg);
+    runSteps(h.ctx(), try parseSteps(&h,
+        \\[{"type":"symlink","source":{"path":"{{prefix}}/plugins/one"},"target":{"path":"{{var}}/plugins/one"}}]
+    ));
+    try testing.expect(!h.flog.hasErrors());
+    try testing.expectEqualStrings(try a.print("{s}/opt/glow/plugins/one", .{h.prefix}), try linkText(&h, link));
+}
+
+test "a link in a linked directory, in opt or in a keg keeps the keg path" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const source = try a.print("{s}/plugins/one", .{h.keg});
+    try seedFile(&h, source, "one");
+    try linkOptAt(&h, h.keg);
+    // A second spelling of a linked directory, reached through a link.
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/var", .{h.prefix}));
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/etc", .{h.prefix}));
+    try std.Io.Dir.cwd().symLink(h.io, "../etc", try a.print("{s}/var/up", .{h.prefix}), .{});
+    for ([_][]const u8{
+        "{{HOMEBREW_PREFIX}}/bin/l",     "{{HOMEBREW_PREFIX}}/sbin/l",
+        "{{HOMEBREW_PREFIX}}/lib/l",     "{{HOMEBREW_PREFIX}}/include/l",
+        "{{HOMEBREW_PREFIX}}/share/x/l", "{{HOMEBREW_PREFIX}}/etc/l",
+        "{{HOMEBREW_PREFIX}}/Share/c",   "{{var}}/up/e",
+        "{{prefix}}/within",
+    }) |target| {
+        const json = try a.print(
+            "[{{\"type\":\"symlink\",\"source\":{{\"path\":\"{{{{prefix}}}}/plugins/one\"}},\"target\":{{\"path\":\"{s}\"}}}}]",
+            .{target},
+        );
+        const steps = try parseSteps(&h, json);
+        runSteps(h.ctx(), steps);
+        try testing.expect(!h.flog.hasErrors());
+        const link = resolvePathSpec(h.ctx(), steps[0].object, "target").?;
+        testing.expectEqualStrings(source, try linkText(&h, link)) catch |e| {
+            std.debug.print("target: {s}\n", .{target});
+            return e;
+        };
+    }
+}
+
+test "a source_glob into a linked directory keeps the keg path" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const source = try a.print("{s}/lib/a.dylib", .{h.keg});
+    try seedFile(&h, source, "lib");
+    try linkOptAt(&h, h.keg);
+    runSteps(h.ctx(), try parseSteps(&h,
+        \\[{"type":"symlink","source":{"path":"{{lib}}/*.dylib"},"source_glob":true,"target":{"path":"{{HOMEBREW_PREFIX}}/lib"}}]
+    ));
+    try testing.expect(!h.flog.hasErrors());
+    try testing.expectEqualStrings(source, try linkText(&h, try a.print("{s}/lib/a.dylib", .{h.prefix})));
+}
+
+// `..` never reaches the opt rule: confinement refuses it first.
+test "a link spelled with dot-dot is refused" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try seedFile(&h, try a.print("{s}/plugins/one", .{h.keg}), "one");
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/var", .{h.prefix}));
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/share", .{h.prefix}));
+    runSteps(h.ctx(), try parseSteps(&h,
+        \\[{"type":"symlink","source":{"path":"{{prefix}}/plugins/one"},"target":{"path":"{{var}}/../share/d"}}]
+    ));
+    try testing.expectEqual(fallback_log.FallbackReason.sandbox_violation, h.flog.entries()[0].reason);
+    try testing.expectError(error.FileNotFound, linkText(&h, try a.print("{s}/share/d", .{h.prefix})));
+}
+
+// Through opt this would delete `opt/<name>` and point it at itself.
+test "a step linking the keg to opt_prefix leaves the opt link alone" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try seedFile(&h, try a.print("{s}/plugins/one", .{h.keg}), "one");
+    try linkOptAt(&h, h.keg);
+    runSteps(h.ctx(), try parseSteps(&h,
+        \\[{"type":"symlink","source":{"path":"{{prefix}}"},"target":{"path":"{{opt_prefix}}"}}]
+    ));
+    try testing.expectEqualStrings(h.keg, try linkText(&h, try a.print("{s}/opt/glow", .{h.prefix})));
+}
+
+/// An `Io` whose symlink creation fails and everything else works.
+const SymLinkFailProbe = struct {
+    var vtable: std.Io.VTable = undefined;
+
+    fn wrap(inner: std.Io) std.Io {
+        vtable = inner.vtable.*;
+        vtable.dirSymLink = fail;
+        return .{ .userdata = inner.userdata, .vtable = &vtable };
+    }
+
+    fn fail(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: []const u8, _: std.Io.Dir.SymLinkFlags) std.Io.Dir.SymLinkError!void {
+        return error.NoSpaceLeft;
+    }
+};
+
+test "a link that cannot be rewritten through opt keeps its old form" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const source = try a.print("{s}/plugins/one", .{h.keg});
+    const link = try a.print("{s}/var/plugins/one", .{h.prefix});
+    try seedFile(&h, source, "one");
+    try std.Io.Dir.cwd().createDirPath(h.io, try a.print("{s}/var/plugins", .{h.prefix}));
+    try std.Io.Dir.symLinkAbsolute(h.io, source, link, .{});
+    try linkOptAt(&h, h.keg);
+    var ctx = h.ctx();
+    ctx.io = SymLinkFailProbe.wrap(h.io);
+    runSteps(ctx, try parseSteps(&h,
+        \\[{"type":"symlink","source":{"path":"{{prefix}}/plugins/one"},"target":{"path":"{{var}}/plugins/one"}}]
+    ));
+    try testing.expect(h.flog.hasErrors());
+    try testing.expectEqualStrings(source, try linkText(&h, link));
+}
+
+test "a link stays on the keg path while opt does not name this keg" {
+    const Opt = enum { absent, other_keg };
+    for ([_]Opt{ .absent, .other_keg }) |state| {
+        var h = try TestHarness.init();
+        defer h.deinit();
+        const a = h.arena.allocator();
+        const other = try a.print("{s}/Cellar/glow/9.9.9", .{h.prefix});
+        try std.Io.Dir.cwd().createDirPath(h.io, other);
+        if (state == .other_keg) try linkOptAt(&h, other);
+        runSteps(h.ctx(), try parseSteps(&h,
+            \\[{"type":"symlink","source":{"path":"{{prefix}}/plugins/one"},"target":{"path":"{{var}}/plugins/one"}}]
+        ));
+        try testing.expect(!h.flog.hasErrors());
+        try testing.expectEqualStrings(
+            try a.print("{s}/plugins/one", .{h.keg}),
+            try linkText(&h, try a.print("{s}/var/plugins/one", .{h.prefix})),
+        );
+    }
+}
+
+test "only a source inside the keg is rewritten through opt" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try linkOptAt(&h, h.keg);
+    const sibling = try a.print("{s}_1/x", .{h.keg});
+    try testing.expectEqualStrings(sibling, throughOpt(h.ctx(), sibling));
+    try testing.expectEqualStrings(try a.print("{s}/opt/glow", .{h.prefix}), throughOpt(h.ctx(), h.keg));
+    // A cask has no opt link of its own.
+    var cask = h.ctx();
+    cask.subject = .{ .cask = undefined };
+    try testing.expectEqualStrings(h.keg, throughOpt(cask, h.keg));
+}
+
+test "a cask step expands a leading tilde to its home" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+    // The published shapes: a guard on a dotdir and an ownership pass.
+    const declared = try parseSteps(&ch.h,
+        \\[{"type":"mkdir_p","path":{"path":"{{HOMEBREW_PREFIX}}/share/guarded"},
+        \\  "guards":[{"path":"~/.config/gcloud/virtenv","condition":"if_exists"}]},
+        \\ {"type":"set_ownership","paths":[{"path":"~/Library/Parsec"}]}]
+    );
+    const made = try a.print("{s}/share/guarded", .{ch.h.prefix});
+    runSteps(c, declared);
+    try testing.expect(!ch.h.flog.hasErrors());
+    try testing.expect(!pathExists(c.io, made));
+
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/.config/gcloud/virtenv", .{ch.home}));
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/Library/Parsec", .{ch.home}));
+    runSteps(c, declared);
+    try testing.expect(!ch.h.flog.hasErrors());
+    try testing.expect(pathExists(c.io, made));
+}
+
+test "a tilde path stays inside the confinement roots" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const c = ch.ctx();
+    const a = ch.h.arena.allocator();
+    try std.Io.Dir.cwd().createDirPath(c.io, try a.print("{s}/.parsec", .{ch.home}));
+    runSteps(c, try parseSteps(&ch.h,
+        \\[{"type":"set_ownership","paths":[{"path":"~/.parsec"}]}]
+    ));
+    try testing.expectEqual(fallback_log.FallbackReason.sandbox_violation, ch.h.flog.entries()[0].reason);
+}
+
+test "a tilde path is refused without a home, and for a formula" {
+    var ch = try CaskHarness.init();
+    defer ch.deinit();
+    const steps = try parseSteps(&ch.h,
+        \\[{"type":"mkdir_p","path":{"path":"{{HOMEBREW_PREFIX}}/share/guarded"},
+        \\  "guards":[{"path":"~/Library","condition":"unless_exists"}]},
+        \\ {"type":"set_ownership","paths":[{"path":"~/Library"}]}]
+    );
+    var homeless = ch.ctx();
+    homeless.subject.cask.home = "";
+    var rooted = ch.ctx();
+    rooted.subject.cask.home = "/";
+    for ([_]StepsCtx{ homeless, rooted, ch.h.ctx() }, 1..) |c, run| {
+        runSteps(c, steps);
+        try testing.expectEqual(run * 2, ch.h.flog.entries().len);
+        try testing.expect(!pathExists(c.io, try ch.h.arena.allocator().print("{s}/share/guarded", .{ch.h.prefix})));
+    }
+}
+
 test "symlink surfaces an IO failure instead of reporting success" {
     if (std.c.geteuid() == 0) return error.SkipZigTest;
     var h = try TestHarness.init();
@@ -5374,6 +6052,63 @@ test "symlink force surfaces a target it cannot clear" {
     );
     // The report names why the clear failed, not the collision it caused.
     try testing.expect(std.mem.find(u8, h.flog.entries()[0].detail, "PathAlreadyExists") == null);
+}
+
+// Link content past what a link can hold: the create fails, and the old link must survive.
+test "a forced link keeps the old link when the new one cannot be created" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const link = try a.print("{s}/etc/l", .{h.prefix});
+    try std.Io.Dir.cwd().createDirPath(h.io, std.Io.Dir.path.dirname(link).?);
+    try std.Io.Dir.cwd().symLink(h.io, "old-content", link, .{});
+
+    const long = try a.alloc(u8, 1100);
+    @memset(long, 'a');
+    try testing.expect(!placeOver(h.ctx(), long, link, true));
+    try testing.expect(h.flog.hasFatal());
+    try testing.expectEqualStrings("old-content", try linkText(&h, link));
+}
+
+test "symlink source_glob force keeps the old link when the new one cannot be created" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    // A directory path that still opens, and a match whose full path does not fit a link.
+    const part = try a.alloc(u8, 240);
+    @memset(part, 'd');
+    const name = try a.alloc(u8, 100);
+    @memset(name, 'f');
+    const src_dir = try a.print("{s}/{s}/{s}/{s}/{s}", .{ h.prefix, part, part, part, part });
+    try std.Io.Dir.cwd().createDirPath(h.io, src_dir);
+    var src = try std.Io.Dir.openDirAbsolute(h.io, src_dir, .{});
+    defer src.close(h.io);
+    try src.writeFile(h.io, .{ .sub_path = name, .data = "x" });
+    const link = try a.print("{s}/etc/g/{s}", .{ h.prefix, name });
+    try std.Io.Dir.cwd().createDirPath(h.io, std.Io.Dir.path.dirname(link).?);
+    try std.Io.Dir.cwd().symLink(h.io, "old-content", link, .{});
+
+    try expectIoFailureAborts(&h, try a.print(
+        \\{{"type":"symlink","force":true,"source_glob":true,"source":{{"base":"absolute","path":"{s}/f*"}},"target":{{"base":"etc","path":"g"}}}}
+    , .{src_dir}));
+    try testing.expectEqualStrings("old-content", try linkText(&h, link));
+}
+
+test "a rename that fails leaves the old entry and no temporary link" {
+    var h = try TestHarness.init();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    // A directory cannot be replaced by a link: the temporary link is made, then the rename fails.
+    const dir = try a.print("{s}/etc/occupied", .{h.prefix});
+    try std.Io.Dir.cwd().createDirPath(h.io, dir);
+    try testing.expect(!rewriteLink(h.ctx(), "/usr/bin/true", dir));
+    try testing.expect(h.flog.hasFatal());
+    try testing.expect(dirExists(h.io, dir));
+
+    var parent = try std.Io.Dir.openDirAbsolute(h.io, std.Io.Dir.path.dirname(dir).?, .{ .iterate = true });
+    defer parent.close(h.io);
+    var it = parent.iterate();
+    while (try it.next(h.io)) |entry| try testing.expect(!std.mem.startsWith(u8, entry.name, ".mt-link-"));
 }
 
 test "link_children surfaces a source that is not a directory" {
@@ -7702,8 +8437,9 @@ test "expandTemplates resolves the keg/prefix tokens that only existed as bases"
         try h.arena.allocator().print("{s}/etc/glow/cert.pem", .{h.prefix}),
         pkgetc,
     );
+    // Brew's `pkgshare` is in the keg; the prefix copy is missing until linked.
     try testing.expectEqualStrings(
-        try h.arena.allocator().print("{s}/share/glow", .{h.prefix}),
+        try h.arena.allocator().print("{s}/share/glow", .{h.keg}),
         try expandTemplates(c, "{{pkgshare}}"),
     );
     // dbus embeds `{{var}}` in a run argument; it resolved as a base but had
@@ -8239,7 +8975,7 @@ test "set_permissions applies symbolic modes and skips paths that do not exist" 
     defer h.deinit();
     const a = h.arena.allocator();
 
-    const file = try a.print("{s}/share/glow/save", .{h.prefix});
+    const file = try a.print("{s}/share/glow/save", .{h.keg});
     try std.Io.Dir.cwd().createDirPath(h.io, std.Io.Dir.path.dirname(file).?);
     try atomic.atomicWriteFile(h.io, file, "x\n");
     try chmodPath(h.io, file, 0o644);

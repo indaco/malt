@@ -993,15 +993,6 @@ fn upgradeFormula(
     cellar_mod.remove(ctx.io, prefix, name, old_pkg_version) catch {
         output.warn("Could not remove old cellar entry for {s} {s}", .{ name, old_pkg_version });
     };
-    // Also remove parent if empty
-    {
-        var parent_buf: [512]u8 = undefined;
-        const parent_path = std.mem.print(&parent_buf, "{s}/Cellar/{s}", .{ prefix, name }) catch "";
-        if (parent_path.len > 0) {
-            // rmdir fails if other versions still live here — that is the intended guard.
-            std.Io.Dir.cwd().deleteDir(ctx.io, parent_path) catch {};
-        }
-    }
 
     // The claim is advisory; upgrade is already complete on disk.
     store.claim(fetch.sha256) catch {};
@@ -2308,7 +2299,7 @@ fn upgradeCask(ctx: *const AppCtx, allocator: std.mem.Allocator, token: []const 
 
     // After the commit, as on install: the new version is recorded either way.
     if (!flight.runPhase(&installer, token, parsed_cask.version, parsed_cask.flight_steps.get(.postflight), .postflight, install_sink_mod.terminal)) {
-        output.warn("{s} is upgraded but its postflight steps failed; `mt uninstall {s}` and reinstall to retry them", .{ token, token });
+        flight.warnPostflightFailed(token, "upgraded", install_sink_mod.terminal);
     }
 
     output.success("{s} upgraded to {s}", .{ token, parsed_cask.version });

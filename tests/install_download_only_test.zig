@@ -881,6 +881,145 @@ test "materializeRubyFormula refuses a source archive that yields no linkable ar
     try testing.expectEqual(@as(i64, 0), try kegRowCount(prefix));
 }
 
+/// Run a tap formula with the given dependencies. `file` is the only payload. A file with the formula name is a prebuilt. Any other name
+/// makes it a source tree.
+/// Offline, so the dependency lookup never dials.
+fn materializeWithDeps(prefix: []const u8, sha: []const u8, file: []const u8, deps: []const []const u8, mode: Mode) !void {
+    return materializeNamed("deppkg", prefix, sha, file, deps, mode, malt.install_sink.terminal);
+}
+
+const Mode = enum { install, force, download_only };
+
+/// Fails one rename out of the aside copy into the Cellar.
+var unpark_fault: enum { off, armed, fired } = .off;
+var inner_rename: *const fn (?*anyopaque, std.Io.Dir, []const u8, std.Io.Dir, []const u8) std.Io.Dir.RenameError!void = undefined;
+
+fn faultyRename(userdata: ?*anyopaque, old_dir: std.Io.Dir, old: []const u8, new_dir: std.Io.Dir, new: []const u8) std.Io.Dir.RenameError!void {
+    const unpark = std.mem.find(u8, old, "/keg-aside.") != null and std.mem.find(u8, new, "/Cellar/") != null;
+    if (unpark_fault == .armed and unpark) {
+        unpark_fault = .fired;
+        return error.AccessDenied;
+    }
+    return inner_rename(userdata, old_dir, old, new_dir, new);
+}
+
+fn materializeNamed(name: []const u8, prefix: []const u8, sha: []const u8, file: []const u8, deps: []const []const u8, mode: Mode, sink: malt.install_sink.OutputSink) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const work = try allocator.print("{s}/work-{s}", .{ prefix, sha[0..2] });
+    try test_io.cwd().createDirPath(std.Options.debug_io, try allocator.print("{s}/payload", .{work}));
+    {
+        const f = try test_io.cwd().createFile(std.Options.debug_io, try allocator.print("{s}/payload/{s}", .{ work, file }), .{});
+        defer f.close(std.Options.debug_io);
+        // The payload differs for each sha, so a test can tell two kegs apart.
+        try f.writeStreamingAll(std.Options.debug_io, try allocator.print("#!{s}\n", .{sha[0..2]}));
+    }
+    const cache_dir = try allocator.print("{s}/cache", .{prefix});
+    try malt.tap_cache.ensureCacheDir(std.Options.debug_io, cache_dir);
+    var cache_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const cache_path = try malt.tap_cache.cachePath(&cache_path_buf, cache_dir, sha, ".tar.gz");
+    try runTar(&.{ "tar", "czf", cache_path, "-C", work, "payload" });
+
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var vtable = threaded.io().vtable.*;
+    inner_rename = vtable.dirRename;
+    vtable.dirRename = faultyRename;
+    const io: std.Io = .{ .userdata = threaded.io().userdata, .vtable = &vtable };
+    const ctx: malt.app_ctx.AppCtx = .{ .io = io, .environ = .empty, .offline = true };
+    var http = malt.client.HttpClient.init(ctx.io, ctx.environ, allocator);
+    defer http.deinit();
+    var db = try malt.sqlite.Database.open(try allocator.printSentinel("{s}/db/malt.db", .{prefix}, 0));
+    defer db.close();
+    try malt.schema.initSchema(&db);
+    var linker = malt.linker.Linker.init(ctx.io, allocator, &db, prefix);
+
+    try malt.install_local.materializeRubyFormula(&ctx, allocator, .{
+        .name = name,
+        .full_name = try allocator.print("user/repo/{s}", .{name}),
+        .tap_label = "user/repo",
+        .version = "1.0",
+        .url = "https://malt-deporder-test.invalid/deppkg-1.0.tar.gz",
+        .sha256 = sha,
+        .dependencies = deps,
+    }, &http, &db, &linker, prefix, cache_dir, false, mode == .force, mode == .download_only, null, sink);
+}
+
+const missing_dep: []const []const u8 = &.{"malt-no-such-dep"};
+
+test "a source archive is refused before its dependencies are looked up" {
+    const prefix = try setupPrefix("srcdep");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer _ = c.unsetenv("MALT_PREFIX");
+
+    const sha = std.mem.asBytes(&@as([32][2]u8, @splat("e1".*)));
+    try testing.expectError(
+        install_record.InstallError.BuildFromSourceUnsupported,
+        materializeWithDeps(prefix, sha, "readme.txt", missing_dep, .install),
+    );
+    const keg_dir = try testing.allocator.print("{s}/Cellar/deppkg", .{prefix});
+    defer testing.allocator.free(keg_dir);
+    try testing.expect(!pathExists(keg_dir));
+}
+
+test "a failed dependency takes back the extracted keg" {
+    const prefix = try setupPrefix("depfail");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer _ = c.unsetenv("MALT_PREFIX");
+
+    const sha = std.mem.asBytes(&@as([32][2]u8, @splat("e2".*)));
+    try testing.expectError(
+        install_record.InstallError.DependencyFailed,
+        materializeWithDeps(prefix, sha, "deppkg", missing_dep, .install),
+    );
+    const keg_dir = try testing.allocator.print("{s}/Cellar/deppkg", .{prefix});
+    defer testing.allocator.free(keg_dir);
+    try testing.expect(!pathExists(keg_dir));
+    try testing.expectEqual(@as(i64, 0), try kegRowCount(prefix));
+}
+
+test "--force with a failed dependency keeps the prior keg, link and row" {
+    const prefix = try setupPrefix("depforce");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer _ = c.unsetenv("MALT_PREFIX");
+
+    const first = std.mem.asBytes(&@as([32][2]u8, @splat("e3".*)));
+    try materializeWithDeps(prefix, first, "deppkg", &.{}, .install);
+
+    const second = std.mem.asBytes(&@as([32][2]u8, @splat("e4".*)));
+    try testing.expectError(
+        install_record.InstallError.DependencyFailed,
+        materializeWithDeps(prefix, second, "deppkg", missing_dep, .force),
+    );
+
+    // Reading through the link proves both it and the keg it names survived.
+    const linked = try testing.allocator.print("{s}/bin/deppkg", .{prefix});
+    defer testing.allocator.free(linked);
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("#!e3\n", try test_io.cwd().readFile(std.Options.debug_io, linked, &buf));
+    try testing.expectEqual(@as(i64, 1), try kegRowCount(prefix));
+    // Empty, so the staged tree went too.
+    const tmp_dir = try testing.allocator.print("{s}/tmp", .{prefix});
+    defer testing.allocator.free(tmp_dir);
+    try std.Io.Dir.deleteDirAbsolute(std.Options.debug_io, tmp_dir);
+}
+
+test "--download-only does not install the declared dependencies" {
+    const prefix = try setupPrefix("dlonlydep");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer _ = c.unsetenv("MALT_PREFIX");
+
+    const sha = std.mem.asBytes(&@as([32][2]u8, @splat("e5".*)));
+    try materializeWithDeps(prefix, sha, "deppkg", missing_dep, .download_only);
+    try testing.expectEqual(@as(i64, 0), try kegRowCount(prefix));
+}
+
 /// Sets every directory under `path` (and `path`) to 0755. A walk, not a list
 /// of known paths: a missed read-only directory would leak under /tmp.
 fn makeTreeWritable(path: []const u8) void {
@@ -2264,4 +2403,579 @@ test "a successful same-version --force reinstall replaces the keg and leaves no
     defer dir.close(std.Options.debug_io);
     var it = dir.iterate();
     while (try it.next(std.Options.debug_io)) |e| try testing.expect(!std.mem.startsWith(u8, e.name, "keg-aside"));
+}
+
+/// Looks at the prefix at the moment the dependency install starts.
+const MidInstall = struct {
+    prefix: []const u8,
+    seen: bool = false,
+    /// Act as a Ctrl-C that arrives now.
+    interrupt: bool = false,
+    plant: ?[]const u8 = null,
+    /// Make the Cellar read-only, so the keg's package dir cannot come back.
+    seal: bool = false,
+    keg_present: bool = false,
+    linked: [5]u8 = @splat(0),
+
+    fn info(ptr: ?*anyopaque, msg: []const u8) void {
+        const self: *MidInstall = @ptrCast(@alignCast(ptr.?));
+        if (!std.mem.startsWith(u8, msg, "Installing 1 dependency")) return;
+        self.seen = true;
+        // Stands in for a dependency's post_install `symlink` step.
+        if (self.plant) |target| {
+            var at: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const pkg_dir = std.mem.print(&at, "{s}/Cellar/deppkg", .{self.prefix}) catch return;
+            // The package dir is still there, empty, when the old keg did not come back.
+            test_io.cwd().deleteDir(std.Options.debug_io, pkg_dir) catch {};
+            test_io.cwd().symLink(std.Options.debug_io, target, pkg_dir, .{}) catch return;
+        }
+        if (self.seal) {
+            var at: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const cellar = std.mem.print(&at, "{s}/Cellar", .{self.prefix}) catch return;
+            setDirMode(cellar, 0o555) catch return;
+        }
+        if (self.interrupt) malt.signals.setInterruptedForTest(true);
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const keg = std.mem.print(&buf, "{s}/Cellar/deppkg/1.0", .{self.prefix}) catch return;
+        self.keg_present = pathExists(keg);
+        const link = std.mem.print(&buf, "{s}/bin/deppkg", .{self.prefix}) catch return;
+        const f = test_io.openFileAbsolute(std.Options.debug_io, link, .{}) catch return;
+        defer f.close(std.Options.debug_io);
+        _ = f.readPositionalAll(std.Options.debug_io, &self.linked, 0) catch return;
+    }
+
+    fn sink(self: *MidInstall) malt.install_sink.OutputSink {
+        var s = malt.install_sink.terminal;
+        s.ctx = self;
+        s.writeInfo = info;
+        return s;
+    }
+};
+
+test "the keg stays out of the Cellar while its dependencies install" {
+    const prefix = try setupPrefix("depstage");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer _ = c.unsetenv("MALT_PREFIX");
+
+    var probe: MidInstall = .{ .prefix = prefix };
+    const sha = std.mem.asBytes(&@as([32][2]u8, @splat("e6".*)));
+    try testing.expectError(
+        install_record.InstallError.DependencyFailed,
+        materializeNamed("deppkg", prefix, sha, "deppkg", missing_dep, .install, probe.sink()),
+    );
+    try testing.expect(probe.seen);
+    // A kill here must not leave a keg that reads as installed.
+    try testing.expect(!probe.keg_present);
+}
+
+test "--force keeps the old keg in place while dependencies install" {
+    const prefix = try setupPrefix("depstageforce");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer _ = c.unsetenv("MALT_PREFIX");
+
+    const old_sha = std.mem.asBytes(&@as([32][2]u8, @splat("e3".*)));
+    try materializeWithDeps(prefix, old_sha, "deppkg", &.{}, .install);
+
+    var probe: MidInstall = .{ .prefix = prefix };
+    const sha = std.mem.asBytes(&@as([32][2]u8, @splat("e4".*)));
+    try testing.expectError(
+        install_record.InstallError.DependencyFailed,
+        materializeNamed("deppkg", prefix, sha, "deppkg", missing_dep, .force, probe.sink()),
+    );
+    try testing.expect(probe.keg_present);
+    try testing.expectEqualStrings("#!e3\n", &probe.linked);
+}
+
+test "a formula is linked after its dependency install succeeds" {
+    const prefix = try setupPrefix("depok");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer _ = c.unsetenv("MALT_PREFIX");
+
+    const leaf_sha = std.mem.asBytes(&@as([32][2]u8, @splat("a1".*)));
+    try materializeNamed("leaf", prefix, leaf_sha, "leaf", &.{}, .install, malt.install_sink.terminal);
+    const sha = std.mem.asBytes(&@as([32][2]u8, @splat("e7".*)));
+    try materializeWithDeps(prefix, sha, "deppkg", &.{"leaf"}, .install);
+
+    const link = try testing.allocator.print("{s}/bin/deppkg", .{prefix});
+    defer testing.allocator.free(link);
+    try testing.expect(pathExists(link));
+    try testing.expectEqual(@as(i64, 2), try kegRowCount(prefix));
+}
+
+fn expectEmptyDir(path: []const u8) !void {
+    var dir = try std.Io.Dir.openDirAbsolute(std.Options.debug_io, path, .{ .iterate = true });
+    defer dir.close(std.Options.debug_io);
+    var it = dir.iterate();
+    try testing.expect(try it.next(std.Options.debug_io) == null);
+}
+
+test "a package dir linked during the dependency install does not take the keg out" {
+    const prefix = try setupPrefix("deplink");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer _ = c.unsetenv("MALT_PREFIX");
+
+    const leaf_sha = std.mem.asBytes(&@as([32][2]u8, @splat("a1".*)));
+    try materializeNamed("leaf", prefix, leaf_sha, "leaf", &.{}, .install, malt.install_sink.terminal);
+
+    const outside = try testing.allocator.print("{s}/outside", .{prefix});
+    defer testing.allocator.free(outside);
+    try test_io.cwd().createDirPath(std.Options.debug_io, outside);
+
+    var probe: MidInstall = .{ .prefix = prefix, .plant = outside };
+    const sha = std.mem.asBytes(&@as([32][2]u8, @splat("e8".*)));
+    try testing.expectError(
+        install_record.InstallError.CellarFailed,
+        materializeNamed("deppkg", prefix, sha, "deppkg", &.{"leaf"}, .install, probe.sink()),
+    );
+    try testing.expect(probe.seen);
+    try expectEmptyDir(outside);
+    const tmp_dir = try testing.allocator.print("{s}/tmp", .{prefix});
+    defer testing.allocator.free(tmp_dir);
+    try expectEmptyDir(tmp_dir);
+}
+
+/// Old keg, then a `--force` reinstall whose dependency install succeeds.
+fn forceReinstallWithDep(prefix: []const u8) !void {
+    const leaf_sha = std.mem.asBytes(&@as([32][2]u8, @splat("a1".*)));
+    try materializeNamed("leaf", prefix, leaf_sha, "leaf", &.{}, .install, malt.install_sink.terminal);
+    const old_sha = std.mem.asBytes(&@as([32][2]u8, @splat("e3".*)));
+    try materializeWithDeps(prefix, old_sha, "deppkg", &.{}, .install);
+    const sha = std.mem.asBytes(&@as([32][2]u8, @splat("e4".*)));
+    try materializeWithDeps(prefix, sha, "deppkg", &.{"leaf"}, .force);
+
+    const linked = try testing.allocator.print("{s}/bin/deppkg", .{prefix});
+    defer testing.allocator.free(linked);
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("#!e4\n", try test_io.cwd().readFile(std.Options.debug_io, linked, &buf));
+    try testing.expectEqual(@as(i64, 2), try kegRowCount(prefix));
+}
+
+test "--force replaces the keg after its dependencies install" {
+    const prefix = try setupPrefix("depforceok");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer _ = c.unsetenv("MALT_PREFIX");
+
+    try forceReinstallWithDep(prefix);
+    const tmp_dir = try testing.allocator.print("{s}/tmp", .{prefix});
+    defer testing.allocator.free(tmp_dir);
+    try expectEmptyDir(tmp_dir);
+}
+
+fn setDirMode(path: []const u8, mode: u16) !void {
+    var dir = try test_io.openDirAbsolute(std.Options.debug_io, path, .{});
+    defer dir.close(std.Options.debug_io);
+    const handle: std.Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
+    try handle.setPermissions(std.Options.debug_io, std.Io.File.Permissions.fromMode(mode));
+}
+
+test "--force stops before the prune when it cannot move the old keg aside" {
+    if (std.c.geteuid() == 0) return error.SkipZigTest; // root ignores the mode
+    const prefix = try setupPrefix("depnopark");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer makeTreeWritable(prefix);
+    defer _ = c.unsetenv("MALT_PREFIX");
+
+    const leaf_sha = std.mem.asBytes(&@as([32][2]u8, @splat("f1".*)));
+    try materializeNamed("leaf", prefix, leaf_sha, "leaf", &.{}, .install, malt.install_sink.terminal);
+    const old_sha = std.mem.asBytes(&@as([32][2]u8, @splat("e3".*)));
+    try materializeWithDeps(prefix, old_sha, "deppkg", &.{}, .install);
+    const keg = try testing.allocator.print("{s}/Cellar/deppkg/1.0", .{prefix});
+    defer testing.allocator.free(keg);
+    // Only dirs at the root, so a prune reaches the payload in any walk order.
+    {
+        var d = try test_io.openDirAbsolute(std.Options.debug_io, keg, .{ .iterate = true });
+        defer d.close(std.Options.debug_io);
+        var it = d.iterate();
+        while (try it.next(std.Options.debug_io)) |e| {
+            if (e.kind != .directory) try d.deleteFile(std.Options.debug_io, e.name);
+        }
+    }
+    // A read-only dir cannot be renamed, but its subdirs can still be emptied.
+    try setDirMode(keg, 0o555);
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    malt.output.beginStderrCapture(testing.allocator, &captured);
+    defer malt.output.endStderrCapture();
+
+    var probe: MidInstall = .{ .prefix = prefix };
+    const new_sha = std.mem.asBytes(&@as([32][2]u8, @splat("ea".*)));
+    try testing.expectError(
+        install_record.InstallError.CellarFailed,
+        materializeNamed("deppkg", prefix, new_sha, "deppkg", &.{"leaf"}, .force, probe.sink()),
+    );
+    const payload = try testing.allocator.print("{s}/bin/deppkg", .{keg});
+    defer testing.allocator.free(payload);
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("#!e3\n", try test_io.cwd().readFile(std.Options.debug_io, payload, &buf));
+    try testing.expect(!probe.seen);
+    try testing.expect(std.mem.find(u8, captured.items, "Failed to move deppkg out of the Cellar") != null);
+    try testing.expectEqual(@as(i64, 2), try kegRowCount(prefix));
+}
+
+test "--force keeps the aside copy when it cannot put the old keg back" {
+    const prefix = try setupPrefix("depunpark");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer _ = c.unsetenv("MALT_PREFIX");
+
+    const old_sha = std.mem.asBytes(&@as([32][2]u8, @splat("e3".*)));
+    try materializeWithDeps(prefix, old_sha, "deppkg", &.{}, .install);
+
+    unpark_fault = .armed;
+    defer unpark_fault = .off;
+    const new_sha = std.mem.asBytes(&@as([32][2]u8, @splat("ea".*)));
+    try testing.expectError(
+        install_record.InstallError.DependencyFailed,
+        materializeWithDeps(prefix, new_sha, "deppkg", missing_dep, .force),
+    );
+    try testing.expectEqual(.fired, unpark_fault);
+    // The failure path tries again, so the old keg comes back.
+    const payload = try testing.allocator.print("{s}/Cellar/deppkg/1.0/bin/deppkg", .{prefix});
+    defer testing.allocator.free(payload);
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("#!e3\n", try test_io.cwd().readFile(std.Options.debug_io, payload, &buf));
+    try testing.expectEqual(@as(i64, 1), try kegRowCount(prefix));
+    const tmp_dir = try testing.allocator.print("{s}/tmp", .{prefix});
+    defer testing.allocator.free(tmp_dir);
+    try expectEmptyDir(tmp_dir);
+}
+
+test "--force installs the new keg when the old one could not be put back" {
+    const prefix = try setupPrefix("depunparkok");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer _ = c.unsetenv("MALT_PREFIX");
+
+    const leaf_sha = std.mem.asBytes(&@as([32][2]u8, @splat("f1".*)));
+    try materializeNamed("leaf", prefix, leaf_sha, "leaf", &.{}, .install, malt.install_sink.terminal);
+    const old_sha = std.mem.asBytes(&@as([32][2]u8, @splat("e3".*)));
+    try materializeWithDeps(prefix, old_sha, "deppkg", &.{}, .install);
+
+    unpark_fault = .armed;
+    defer unpark_fault = .off;
+    const new_sha = std.mem.asBytes(&@as([32][2]u8, @splat("ea".*)));
+    try materializeWithDeps(prefix, new_sha, "deppkg", &.{"leaf"}, .force);
+    try testing.expectEqual(.fired, unpark_fault);
+    const payload = try testing.allocator.print("{s}/Cellar/deppkg/1.0/bin/deppkg", .{prefix});
+    defer testing.allocator.free(payload);
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("#!ea\n", try test_io.cwd().readFile(std.Options.debug_io, payload, &buf));
+    // A lost pointer to the aside copy would strand it here.
+    const tmp_dir = try testing.allocator.print("{s}/tmp", .{prefix});
+    defer testing.allocator.free(tmp_dir);
+    try expectEmptyDir(tmp_dir);
+}
+
+test "a held aside copy is not put back through a linked package dir" {
+    const prefix = try setupPrefix("depunparklink");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer _ = c.unsetenv("MALT_PREFIX");
+
+    const leaf_sha = std.mem.asBytes(&@as([32][2]u8, @splat("f1".*)));
+    try materializeNamed("leaf", prefix, leaf_sha, "leaf", &.{}, .install, malt.install_sink.terminal);
+    const old_sha = std.mem.asBytes(&@as([32][2]u8, @splat("e3".*)));
+    try materializeWithDeps(prefix, old_sha, "deppkg", &.{}, .install);
+
+    const outside = try testing.allocator.print("{s}/outside", .{prefix});
+    defer testing.allocator.free(outside);
+    const version_dir = try testing.allocator.print("{s}/1.0", .{outside});
+    defer testing.allocator.free(version_dir);
+    try test_io.cwd().createDirPath(std.Options.debug_io, version_dir);
+    const keep = try testing.allocator.print("{s}/keep", .{version_dir});
+    defer testing.allocator.free(keep);
+    (try test_io.cwd().createFile(std.Options.debug_io, keep, .{})).close(std.Options.debug_io);
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    malt.output.beginStderrCapture(testing.allocator, &captured);
+    defer malt.output.endStderrCapture();
+
+    unpark_fault = .armed;
+    defer unpark_fault = .off;
+    var probe: MidInstall = .{ .prefix = prefix, .plant = outside };
+    const new_sha = std.mem.asBytes(&@as([32][2]u8, @splat("ea".*)));
+    try testing.expectError(
+        install_record.InstallError.CellarFailed,
+        materializeNamed("deppkg", prefix, new_sha, "deppkg", &.{"leaf"}, .force, probe.sink()),
+    );
+    try testing.expectEqual(.fired, unpark_fault);
+    try testing.expect(pathExists(keep));
+    // The only copy of the old keg: say where it is.
+    try testing.expect(std.mem.find(u8, captured.items, "/tmp/keg-aside.") != null);
+}
+
+test "a name too long to stage is refused with a message" {
+    const prefix = try setupPrefix("longname");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer _ = c.unsetenv("MALT_PREFIX");
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    malt.output.beginStderrCapture(testing.allocator, &captured);
+    defer malt.output.endStderrCapture();
+
+    const name: [295]u8 = @splat('n');
+    const sha = std.mem.asBytes(&@as([32][2]u8, @splat("f2".*)));
+    try testing.expectError(
+        install_record.InstallError.CellarFailed,
+        materializeNamed(&name, prefix, sha, "deppkg", &.{}, .install, malt.install_sink.terminal),
+    );
+    try testing.expect(std.mem.find(u8, captured.items, "is too long") != null);
+}
+
+test "a package dir that cannot come back after the dependencies is reported" {
+    if (std.c.geteuid() == 0) return error.SkipZigTest; // root ignores the mode
+    const prefix = try setupPrefix("depsealed");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer makeTreeWritable(prefix);
+    defer _ = c.unsetenv("MALT_PREFIX");
+
+    const leaf_sha = std.mem.asBytes(&@as([32][2]u8, @splat("f1".*)));
+    try materializeNamed("leaf", prefix, leaf_sha, "leaf", &.{}, .install, malt.install_sink.terminal);
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    malt.output.beginStderrCapture(testing.allocator, &captured);
+    defer malt.output.endStderrCapture();
+
+    var probe: MidInstall = .{ .prefix = prefix, .seal = true };
+    const sha = std.mem.asBytes(&@as([32][2]u8, @splat("f3".*)));
+    try testing.expectError(
+        install_record.InstallError.CellarFailed,
+        materializeNamed("deppkg", prefix, sha, "deppkg", &.{"leaf"}, .install, probe.sink()),
+    );
+    try testing.expect(probe.seen);
+    try testing.expect(std.mem.find(u8, captured.items, "Failed to recreate the Cellar entry for deppkg") != null);
+    try testing.expectEqual(@as(i64, 1), try kegRowCount(prefix));
+}
+
+test "without staging, a package dir linked by the dependency install is refused" {
+    const prefix = try setupPrefix("depnostage");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer _ = c.unsetenv("MALT_PREFIX");
+
+    const leaf_sha = std.mem.asBytes(&@as([32][2]u8, @splat("f1".*)));
+    try materializeNamed("leaf", prefix, leaf_sha, "leaf", &.{}, .install, malt.install_sink.terminal);
+    // A file in place of `tmp` means nothing can wait there.
+    const tmp_path = try testing.allocator.print("{s}/tmp", .{prefix});
+    defer testing.allocator.free(tmp_path);
+    try test_io.deleteTreeAbsolute(std.Options.debug_io, tmp_path);
+    (try test_io.cwd().createFile(std.Options.debug_io, tmp_path, .{})).close(std.Options.debug_io);
+    const outside = try testing.allocator.print("{s}/outside", .{prefix});
+    defer testing.allocator.free(outside);
+    try test_io.cwd().createDirPath(std.Options.debug_io, outside);
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    malt.output.beginStderrCapture(testing.allocator, &captured);
+    defer malt.output.endStderrCapture();
+
+    var probe: MidInstall = .{ .prefix = prefix, .plant = outside };
+    const sha = std.mem.asBytes(&@as([32][2]u8, @splat("f4".*)));
+    try testing.expectError(
+        install_record.InstallError.CellarFailed,
+        materializeNamed("deppkg", prefix, sha, "deppkg", &.{"leaf"}, .install, probe.sink()),
+    );
+    try testing.expect(probe.seen);
+    try testing.expect(std.mem.find(u8, captured.items, "Cellar entry for deppkg") != null);
+    try expectEmptyDir(outside);
+}
+
+/// The other test binaries share the disk image service, so one attach can
+/// fail, and a failed attach can leave the volume mounted.
+fn attachImage(image: []const u8, mountpoint: []const u8) !void {
+    var attempt: u6 = 0;
+    while (true) : (attempt += 1) {
+        runTar(&.{ "hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", mountpoint, image }) catch |e| {
+            // Nothing is mounted as a rule, so one try is enough here.
+            runTar(&.{ "hdiutil", "detach", "-quiet", "-force", mountpoint }) catch {};
+            if (attempt == 4) return e;
+            try std.Options.debug_io.sleep(.fromMilliseconds(@as(i64, 250) << attempt), .awake);
+            continue;
+        };
+        return;
+    }
+}
+
+/// A busy service refuses a detach too, and a volume left mounted outlives the run.
+fn detachImage(mountpoint: []const u8) void {
+    var attempt: u6 = 0;
+    while (attempt < 5) : (attempt += 1) {
+        runTar(&.{ "hdiutil", "detach", "-quiet", "-force", mountpoint }) catch {
+            std.Options.debug_io.sleep(.fromMilliseconds(@as(i64, 250) << attempt), .awake) catch return;
+            continue;
+        };
+        return;
+    }
+    std.debug.print("could not detach {s}\n", .{mountpoint});
+}
+
+/// Mounts `image` on `<prefix>/tmp`. The caller detaches before it deletes the prefix.
+fn mountTmp(image: []const u8, prefix: []const u8) ![]const u8 {
+    const tmp_dir = try testing.allocator.print("{s}/tmp", .{prefix});
+    errdefer testing.allocator.free(tmp_dir);
+    try test_io.cwd().createDirPath(std.Options.debug_io, tmp_dir);
+    try attachImage(image, tmp_dir);
+    return tmp_dir;
+}
+
+test "dependencies install when <prefix>/tmp is on another volume" {
+    const prefix = try setupPrefix("depvolume");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer _ = c.unsetenv("MALT_PREFIX");
+
+    const image = try testing.allocator.print("{s}/tmp.dmg", .{prefix});
+    defer testing.allocator.free(image);
+    // runTar runs any argv; a mounted image is the only real EXDEV.
+    try runTar(&.{ "hdiutil", "create", "-quiet", "-size", "16m", "-fs", "HFS+", image });
+
+    {
+        const tmp_dir = try mountTmp(image, prefix);
+        defer testing.allocator.free(tmp_dir);
+        defer detachImage(tmp_dir);
+        try forceReinstallWithDep(prefix);
+    }
+
+    // The keg cannot wait in tmp, so the dependencies go first.
+    {
+        const fresh = try setupPrefix("depvolumefail");
+        defer testing.allocator.free(fresh);
+        defer test_io.deleteTreeAbsolute(std.Options.debug_io, fresh) catch {};
+        const tmp_dir = try mountTmp(image, fresh);
+        defer testing.allocator.free(tmp_dir);
+        defer detachImage(tmp_dir);
+
+        var probe: MidInstall = .{ .prefix = fresh };
+        const sha = std.mem.asBytes(&@as([32][2]u8, @splat("e9".*)));
+        try testing.expectError(
+            install_record.InstallError.DependencyFailed,
+            materializeNamed("deppkg", fresh, sha, "deppkg", missing_dep, .install, probe.sink()),
+        );
+        try testing.expect(probe.seen);
+        // A kill here must not leave a keg that reads as installed.
+        try testing.expect(!probe.keg_present);
+        const keg_dir = try testing.allocator.print("{s}/Cellar/deppkg", .{fresh});
+        defer testing.allocator.free(keg_dir);
+        try testing.expect(!pathExists(keg_dir));
+
+        // --force must not give up the working keg before the dependencies are in.
+        const old_sha = std.mem.asBytes(&@as([32][2]u8, @splat("e3".*)));
+        try materializeWithDeps(fresh, old_sha, "deppkg", &.{}, .install);
+        const new_sha = std.mem.asBytes(&@as([32][2]u8, @splat("ea".*)));
+        try testing.expectError(
+            install_record.InstallError.DependencyFailed,
+            materializeWithDeps(fresh, new_sha, "deppkg", missing_dep, .force),
+        );
+        const linked = try testing.allocator.print("{s}/bin/deppkg", .{fresh});
+        defer testing.allocator.free(linked);
+        var buf: [16]u8 = undefined;
+        try testing.expectEqualStrings("#!e3\n", try test_io.cwd().readFile(std.Options.debug_io, linked, &buf));
+        try testing.expectEqual(@as(i64, 1), try kegRowCount(fresh));
+    }
+
+    const looped = try setupPrefix("depvolumecycle");
+    defer testing.allocator.free(looped);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, looped) catch {};
+    const tmp_dir = try mountTmp(image, looped);
+    defer testing.allocator.free(tmp_dir);
+    defer detachImage(tmp_dir);
+    // These recipes name each other by path, so they pass without the fix too.
+    // Bare names need a sibling fetch, which has no offline seam.
+    try expectCycleRefused(looped);
+}
+
+/// Two recipes that depend on each other: refused, with no keg left.
+fn expectCycleRefused(prefix: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const cache_dir = try allocator.print("{s}/cache", .{prefix});
+    try malt.tap_cache.ensureCacheDir(std.Options.debug_io, cache_dir);
+    const shas = [_]*const [64]u8{ std.mem.asBytes(&@as([32][2]u8, @splat("c1".*))), std.mem.asBytes(&@as([32][2]u8, @splat("c2".*))) };
+    for ([_][2][]const u8{ .{ "cyca", "cycb" }, .{ "cycb", "cyca" } }, shas) |pair, sha| {
+        const name, const dep = pair;
+        const rb = try test_io.cwd().createFile(std.Options.debug_io, try allocator.print("{s}/{s}.rb", .{ prefix, name }), .{});
+        defer rb.close(std.Options.debug_io);
+        try rb.writeStreamingAll(std.Options.debug_io, try allocator.print(
+            \\class Cyc < Formula
+            \\  version "1.0"
+            \\  url "https://malt-cycle-test.invalid/{s}-1.0.tar.gz"
+            \\  sha256 "{s}"
+            \\  depends_on "{s}/{s}.rb"
+            \\end
+            \\
+        , .{ name, sha, prefix, dep }));
+
+        const work = try allocator.print("{s}/work-{s}", .{ prefix, name });
+        try test_io.cwd().createDirPath(std.Options.debug_io, try allocator.print("{s}/payload", .{work}));
+        (try test_io.cwd().createFile(std.Options.debug_io, try allocator.print("{s}/payload/{s}", .{ work, name }), .{})).close(std.Options.debug_io);
+        var cache_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const cache_path = try malt.tap_cache.cachePath(&cache_path_buf, cache_dir, sha, ".tar.gz");
+        try runTar(&.{ "tar", "czf", cache_path, "-C", work, "payload" });
+    }
+
+    var captured: std.ArrayList(u8) = .empty;
+    defer captured.deinit(testing.allocator);
+    malt.output.beginStderrCapture(testing.allocator, &captured);
+    defer malt.output.endStderrCapture();
+
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const ctx: malt.app_ctx.AppCtx = .{ .io = threaded.io(), .environ = .empty, .offline = true };
+
+    try testing.expectError(
+        install_record.InstallError.PartialFailure,
+        install.execute(&ctx, allocator, &.{try allocator.print("{s}/cyca.rb", .{prefix})}),
+    );
+    try testing.expect(std.mem.find(u8, captured.items, "Dependency cycle") != null);
+    for ([_][]const u8{ "cyca", "cycb" }) |name| {
+        try testing.expect(!pathExists(try allocator.print("{s}/Cellar/{s}/1.0", .{ prefix, name })));
+    }
+    try testing.expectEqual(@as(i64, 0), try kegRowCount(prefix));
+}
+
+test "a dependency cycle is refused and leaves no keg" {
+    const prefix = try setupPrefix("cycle");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer _ = c.unsetenv("MALT_PREFIX");
+
+    try expectCycleRefused(prefix);
+}
+
+test "Ctrl-C during the dependency install takes back the extracted keg" {
+    const prefix = try setupPrefix("depint");
+    defer testing.allocator.free(prefix);
+    defer test_io.deleteTreeAbsolute(std.Options.debug_io, prefix) catch {};
+    defer _ = c.unsetenv("MALT_PREFIX");
+    defer malt.signals.setInterruptedForTest(false);
+
+    var probe: MidInstall = .{ .prefix = prefix, .interrupt = true };
+    const sha = std.mem.asBytes(&@as([32][2]u8, @splat("e5".*)));
+    try testing.expectError(
+        install_record.InstallError.UserInterrupted,
+        materializeNamed("deppkg", prefix, sha, "deppkg", missing_dep, .install, probe.sink()),
+    );
+    try testing.expect(probe.seen);
+    const keg_dir = try testing.allocator.print("{s}/Cellar/deppkg", .{prefix});
+    defer testing.allocator.free(keg_dir);
+    try testing.expect(!pathExists(keg_dir));
+    // Empty, so the staged tree went too.
+    const tmp_dir = try testing.allocator.print("{s}/tmp", .{prefix});
+    defer testing.allocator.free(tmp_dir);
+    try std.Io.Dir.deleteDirAbsolute(std.Options.debug_io, tmp_dir);
+    try testing.expectEqual(@as(i64, 0), try kegRowCount(prefix));
 }

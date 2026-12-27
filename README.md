@@ -573,6 +573,8 @@ mt untap --force user/repo                        # remove it anyway, keeping it
 
 The install resolves taps automatically (`mt install user/repo/formula`). Thus, `mt tap` is optional. Use it if you want the explicit Homebrew-style workflow.
 
+If the Homebrew API does not have a name, malt asks the hosts of your pinned taps for it, also with `--dry-run`. It then prints the full name. It installs nothing from a tap.
+
 A tap cask can get its files from a subdirectory of a Git repository (`url_specs` with `only_path`). malt uses `/usr/bin/git` for this download, and that tool needs the Xcode Command Line Tools. If they are not installed, macOS shows the install dialog and the cask install fails. To install them, run `xcode-select --install`.
 
 #### Supported forges
