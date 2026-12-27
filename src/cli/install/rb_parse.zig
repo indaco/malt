@@ -117,7 +117,11 @@ fn parseForArch(rb_content: []const u8, is_arm: bool) ?RubyFormulaInfo {
         // Uniform skip; the sha256 kwarg continuation below thus tolerates a blank
         // line between its arm:/intel: halves rather than treating it as a reset.
         if (line.len == 0) continue;
+        const was_resource = scope.resource;
         scope.step(raw, line);
+        // A resource is a second download: none of its lines describe the
+        // formula. Its opener still runs below, to cancel a pending arch `else`.
+        if (was_resource and scope.resource) continue;
 
         // Extract version (global)
         if (version == null and !scope.inside()) {
@@ -404,10 +408,12 @@ fn validateVersionToken(s: []const u8) ?[]const u8 {
 
 /// Whether a line sits in a block that does not describe this macOS host:
 /// `on_linux`, a macOS-release block (`on_ventura :or_newer do`) or an
-/// `if MacOS.version` branch. Directives there are skipped, never guessed.
-/// The scope ends at the opener's own `end` (same indent) or at `on_macos`.
+/// `if MacOS.version` branch, or a `resource` block. Directives there are
+/// skipped, never guessed. The scope ends at the opener's own `end` (same
+/// indent). `on_macos` also ends it, except in a resource.
 const ForeignScope = struct {
     end_indent: ?usize = null,
+    resource: bool = false,
 
     fn inside(s: ForeignScope) bool {
         return s.end_indent != null;
@@ -418,13 +424,22 @@ const ForeignScope = struct {
         const indent = raw.len - std.mem.trimStart(u8, raw, " \t").len;
         if (s.end_indent) |open_indent| {
             // Nested openers stay inside the outer scope.
-            if ((indent == open_indent and std.mem.eql(u8, line, "end")) or isBlockOpener(line, "on_macos"))
-                s.end_indent = null;
+            const closes = indent == open_indent and std.mem.eql(u8, line, "end");
+            if (closes or (!s.resource and isBlockOpener(line, "on_macos"))) s.* = .{};
             return;
         }
-        if (isForeignOpener(line)) s.end_indent = indent;
+        s.resource = isResourceOpener(line);
+        if (s.resource or isForeignOpener(line)) s.end_indent = indent;
     }
 };
+
+/// A `resource ... do` declaration, not the `resource("x").stage do` call.
+fn isResourceOpener(line: []const u8) bool {
+    const code = if (std.mem.cut(u8, line, " #")) |halves| halves[0] else line;
+    return isBlockOpener(line, "resource") and
+        std.mem.endsWith(u8, std.mem.trimEnd(u8, code, " \t"), " do") and
+        std.mem.find(u8, code, ").") == null;
+}
 
 /// `name` as a whole identifier at the line start, so `on_macos_compat` or a
 /// `desc` string naming a block never counts as the block.
@@ -1743,6 +1758,107 @@ test "parseRubyFormula: a closed arch if disarms the flip for a later else" {
         \\end
     ;
     try std.testing.expect(parseRubyFormula(src) == null);
+}
+
+fn expectOwnPair(src: []const u8) !void {
+    const got = parseRubyFormula(src) orelse return error.TestUnexpectedNull;
+    try std.testing.expectEqualStrings("https://example.com/main.tar.gz", got.url);
+    try std.testing.expectEqualStrings("aaaaaaaa", got.sha256);
+    try std.testing.expectEqualStrings("1.0", got.version);
+}
+
+// A resource is a second download. Its directives must never name the
+// formula's own archive or checksum: that pair verifies and installs.
+const own_head =
+    \\class Foo < Formula
+    \\  version "1.0"
+    \\
+;
+const own_pair =
+    \\  url "https://example.com/main.tar.gz"
+    \\  sha256 "aaaaaaaa"
+    \\
+;
+const conditional_resource =
+    \\  resource "helper" do
+    \\    version "9.9"
+    \\    url on_arch_conditional(arm: "https://example.com/helper-a.tar.gz", intel: "https://example.com/helper-i.tar.gz")
+    \\    sha256 on_arch_conditional(arm: "bbbbbbbb", intel: "cccccccc")
+    \\  end
+    \\
+;
+
+test "parseRubyFormula: a conditional resource never replaces the flat url and checksum" {
+    try expectOwnPair(own_head ++ own_pair ++ conditional_resource ++ "end\n");
+    try expectOwnPair("class Foo < Formula\n" ++ conditional_resource ++
+        "  version \"1.0\"\n" ++ own_pair ++ "end\n");
+}
+
+test "parseRubyFormula: a conditional resource ahead of the arch blocks does not win" {
+    try expectOwnPair(own_head ++ conditional_resource ++
+        "  on_arm do\n" ++ own_pair ++ "  end\n" ++
+        "  on_intel do\n" ++ own_pair ++ "  end\nend\n");
+}
+
+test "parseRubyFormula: a conditional resource checksum is not paired with the main url" {
+    try expectOwnPair(own_head ++ own_pair ++
+        \\  resource "helper" do
+        \\    url "https://example.com/helper.tar.gz"
+        \\    sha256 on_arch_conditional(arm: "bbbbbbbb", intel: "cccccccc")
+        \\  end
+        \\end
+    );
+}
+
+test "parseRubyFormula: non-literal resource arguments do not refuse the formula" {
+    try expectOwnPair(own_head ++ own_pair ++
+        \\  resource "helper" do
+        \\    url on_arch_conditional(arm: ARM_URL, intel: INTEL_URL)
+        \\    sha256 on_arch_conditional(arm: ARM_SHA, intel: INTEL_SHA)
+        \\  end
+        \\end
+    );
+}
+
+test "parseRubyFormula: on_macos inside a resource does not end the resource" {
+    try expectOwnPair(own_head ++
+        \\  resource "helper" do # build helper
+        \\    on_macos do
+        \\      url on_arch_conditional(arm: "https://example.com/helper-a.tar.gz", intel: "https://example.com/helper-i.tar.gz")
+        \\      sha256 on_arch_conditional(arm: "bbbbbbbb", intel: "cccccccc")
+        \\    end
+        \\    url "https://example.com/helper.tar.gz"
+        \\    sha256 "dddddddd"
+        \\  end
+        \\
+    ++ own_pair ++ "end\n");
+}
+
+test "parseRubyFormula: arch blocks inside a resource do not arch-segment the formula" {
+    try expectOwnPair(own_head ++
+        \\  resource "helper" do
+        \\    on_arm do
+        \\      url "https://example.com/helper-a.tar.gz"
+        \\      sha256 "bbbbbbbb"
+        \\    end
+        \\    on_intel do
+        \\      url "https://example.com/helper-i.tar.gz"
+        \\      sha256 "cccccccc"
+        \\    end
+        \\  end
+        \\
+    ++ own_pair ++ "end\n");
+}
+
+test "parseRubyFormula: staging a resource opens no scope" {
+    try expectOwnPair(own_head ++
+        \\  def install
+        \\    resource("helper").stage do
+        \\      bin.install "helper"
+        \\    end
+        \\  end
+        \\
+    ++ own_pair ++ "end\n");
 }
 
 test "parseRubyFormula: a formula carrying a def install block still parses" {
