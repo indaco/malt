@@ -81,8 +81,10 @@ fn isArchBranchBody(line: []const u8) bool {
 /// casks that interpolate `#{arch}` into the URL, the per-platform arch
 /// suffix captured from the `arch arm: "...", intel: "..."` directive.
 pub fn parseRubyFormula(rb_content: []const u8) ?RubyFormulaInfo {
-    const is_arm = @import("../../macho/codesign.zig").isArm64();
+    return parseForArch(rb_content, @import("../../macho/codesign.zig").isArm64());
+}
 
+fn parseForArch(rb_content: []const u8, is_arm: bool) ?RubyFormulaInfo {
     var version: ?[]const u8 = null;
     var version_latest = false;
     var revision: i64 = 0;
@@ -90,7 +92,8 @@ pub fn parseRubyFormula(rb_content: []const u8) ?RubyFormulaInfo {
     var sum: ?Checksum = null;
     var arch_token: []const u8 = "";
 
-    // The state machine recognises two layouts:
+    // The state machine recognises three layouts:
+    //   * Formula url and sha256 using on_arch_conditional(arm: ..., intel: ...).
     //   * Classic: each platform has its own `Hardware::CPU.*` /
     //     `on_arm` / `on_intel` block carrying url + sha256 lines.
     //   * Cask DSL multi-arch: keyword-arg directives at top level or
@@ -108,12 +111,17 @@ pub fn parseRubyFormula(rb_content: []const u8) ?RubyFormulaInfo {
     var arch_if_open = false;
 
     var it = std.mem.splitScalar(u8, rb_content, '\n');
-    while (it.next()) |raw| {
+    while (it.index) |offset| {
+        const raw = it.next().?;
         const line = std.mem.trim(u8, raw, " \t\r");
         // Uniform skip; the sha256 kwarg continuation below thus tolerates a blank
         // line between its arm:/intel: halves rather than treating it as a reset.
         if (line.len == 0) continue;
+        const was_resource = scope.resource;
         scope.step(raw, line);
+        // A resource is a second download: none of its lines describe the
+        // formula. Its opener still runs below, to cancel a pending arch `else`.
+        if (was_resource and scope.resource) continue;
 
         // Extract version (global)
         if (version == null and !scope.inside()) {
@@ -168,6 +176,19 @@ pub fn parseRubyFormula(rb_content: []const u8) ?RubyFormulaInfo {
             // refusal; guessing wrong installs the other arch's binary behind
             // a checksum that matches it.
             arch_if_open = false;
+        }
+
+        // Match the call in the original buffer so arguments may span lines.
+        if (!scope.inside() and (!saw_arch_marker or in_correct_section)) {
+            const directive = std.mem.trimStart(u8, rb_content[offset..], " \t\r");
+            const url_call = "url on_arch_conditional(";
+            const sha_call = "sha256 on_arch_conditional(";
+            if (url == null and std.mem.startsWith(u8, line, url_call)) {
+                url = archLiteral(directive[url_call.len..], is_arm) orelse return null;
+            }
+            if (sum == null and std.mem.startsWith(u8, line, sha_call)) {
+                sum = .{ .pinned = archLiteral(directive[sha_call.len..], is_arm) orelse return null };
+            }
         }
 
         // arch directive — top level or on_macos only.
@@ -387,10 +408,12 @@ fn validateVersionToken(s: []const u8) ?[]const u8 {
 
 /// Whether a line sits in a block that does not describe this macOS host:
 /// `on_linux`, a macOS-release block (`on_ventura :or_newer do`) or an
-/// `if MacOS.version` branch. Directives there are skipped, never guessed.
-/// The scope ends at the opener's own `end` (same indent) or at `on_macos`.
+/// `if MacOS.version` branch, or a `resource` block. Directives there are
+/// skipped, never guessed. The scope ends at the opener's own `end` (same
+/// indent). `on_macos` also ends it, except in a resource.
 const ForeignScope = struct {
     end_indent: ?usize = null,
+    resource: bool = false,
 
     fn inside(s: ForeignScope) bool {
         return s.end_indent != null;
@@ -401,13 +424,22 @@ const ForeignScope = struct {
         const indent = raw.len - std.mem.trimStart(u8, raw, " \t").len;
         if (s.end_indent) |open_indent| {
             // Nested openers stay inside the outer scope.
-            if ((indent == open_indent and std.mem.eql(u8, line, "end")) or isBlockOpener(line, "on_macos"))
-                s.end_indent = null;
+            const closes = indent == open_indent and std.mem.eql(u8, line, "end");
+            if (closes or (!s.resource and isBlockOpener(line, "on_macos"))) s.* = .{};
             return;
         }
-        if (isForeignOpener(line)) s.end_indent = indent;
+        s.resource = isResourceOpener(line);
+        if (s.resource or isForeignOpener(line)) s.end_indent = indent;
     }
 };
+
+/// A `resource ... do` declaration, not the `resource("x").stage do` call.
+fn isResourceOpener(line: []const u8) bool {
+    const code = if (std.mem.cut(u8, line, " #")) |halves| halves[0] else line;
+    return isBlockOpener(line, "resource") and
+        std.mem.endsWith(u8, std.mem.trimEnd(u8, code, " \t"), " do") and
+        std.mem.find(u8, code, ").") == null;
+}
 
 /// `name` as a whole identifier at the line start, so `on_macos_compat` or a
 /// `desc` string naming a block never counts as the block.
@@ -440,6 +472,33 @@ fn lineStartsWithKwArg(body: []const u8) bool {
     if (std.mem.startsWith(u8, body, "arm:")) return true;
     if (std.mem.startsWith(u8, body, "intel:")) return true;
     return false;
+}
+
+/// Accept only arm: and intel: string literals, in either order. A missing
+/// branch must never fall through to another architecture's checksum.
+fn archLiteral(args: []const u8, is_arm: bool) ?[]const u8 {
+    const ws = " \t\r\n";
+    var rest = std.mem.trimStart(u8, args, ws);
+    var values: [2]?[]const u8 = .{ null, null };
+    while (!std.mem.startsWith(u8, rest, ")")) {
+        const key, const tail = std.mem.cut(u8, rest, ":") orelse return null;
+        const arm = std.mem.eql(u8, key, "arm");
+        if (!arm and !std.mem.eql(u8, key, "intel")) return null;
+        rest = std.mem.trimStart(u8, tail, ws);
+        if (rest.len == 0 or rest[0] != '"') return null;
+        const value, const after = std.mem.cut(u8, rest[1..], "\"") orelse return null;
+        if (value.len == 0 or std.mem.findAny(u8, value, "\\\r\n") != null) return null;
+        const slot = &values[@intFromBool(arm)];
+        if (slot.* != null) return null;
+        slot.* = value;
+        rest = std.mem.trimStart(u8, after, ws);
+        if (std.mem.startsWith(u8, rest, ")")) break;
+        if (rest.len == 0 or rest[0] != ',') return null;
+        rest = std.mem.trimStart(u8, rest[1..], ws);
+    }
+    const end = std.mem.trimStart(u8, rest[1..], " \t\r");
+    if (end.len != 0 and end[0] != '\n' and end[0] != '#') return null;
+    return values[@intFromBool(is_arm)];
 }
 
 /// Pick the per-platform value out of a cask DSL keyword-arg body.
@@ -876,6 +935,40 @@ fn indexOfTopLevel(s: []const u8, needle: u8) ?usize {
         }
     }
     return null;
+}
+
+test "on_arch_conditional pairs each URL with its own digest in either key order" {
+    const rb =
+        \\url on_arch_conditional(
+        \\  arm:   "https://example.invalid/releases/download/v2.0/a.tar.gz",
+        \\  intel: "https://example.invalid/releases/download/v2.0/x.tar.gz",
+        \\)
+        \\sha256 on_arch_conditional(intel: "xx", arm: "aa")
+    ;
+    const arm = parseForArch(rb, true).?;
+    const intel = parseForArch(rb, false).?;
+    try std.testing.expectEqualStrings("2.0", arm.version);
+    try std.testing.expectEqualStrings("https://example.invalid/releases/download/v2.0/a.tar.gz", arm.url);
+    try std.testing.expectEqualStrings("aa", arm.sha256);
+    try std.testing.expectEqualStrings("https://example.invalid/releases/download/v2.0/x.tar.gz", intel.url);
+    try std.testing.expectEqualStrings("xx", intel.sha256);
+}
+
+test "a missing architecture cannot borrow a checksum from the fallback" {
+    const rb =
+        \\version "1"
+        \\url "https://example.invalid/a.tar.gz"
+        \\sha256 on_arch_conditional(intel: "xx")
+        \\sha256 "another"
+    ;
+    try std.testing.expect(parseForArch(rb, true) == null);
+    try std.testing.expectEqualStrings("xx", parseForArch(rb, false).?.sha256);
+}
+
+test "an architecture selection refuses duplicate keys, expressions and unclosed calls" {
+    try std.testing.expect(archLiteral("arm: \"a\", arm: \"b\")", true) == null);
+    try std.testing.expect(archLiteral("arm: \"a\" + suffix)", true) == null);
+    try std.testing.expect(archLiteral("arm: \"a\"", true) == null);
 }
 
 test "parseRubyFormula: extracts version/url/sha256 from a flat formula" {
@@ -1665,6 +1758,116 @@ test "parseRubyFormula: a closed arch if disarms the flip for a later else" {
         \\end
     ;
     try std.testing.expect(parseRubyFormula(src) == null);
+}
+
+fn expectOwnPair(src: []const u8) !void {
+    const got = parseRubyFormula(src) orelse return error.TestUnexpectedNull;
+    try std.testing.expectEqualStrings("https://example.com/main.tar.gz", got.url);
+    try std.testing.expectEqualStrings("aaaaaaaa", got.sha256);
+    try std.testing.expectEqualStrings("1.0", got.version);
+}
+
+// A resource is a second download. Its directives must never name the
+// formula's own archive or checksum: that pair verifies and installs.
+const own_head =
+    \\class Foo < Formula
+    \\  version "1.0"
+    \\
+;
+const own_pair =
+    \\  url "https://example.com/main.tar.gz"
+    \\  sha256 "aaaaaaaa"
+    \\
+;
+const conditional_resource =
+    \\  resource "helper" do
+    \\    version "9.9"
+    \\    url on_arch_conditional(arm: "https://example.com/helper-a.tar.gz", intel: "https://example.com/helper-i.tar.gz")
+    \\    sha256 on_arch_conditional(arm: "bbbbbbbb", intel: "cccccccc")
+    \\  end
+    \\
+;
+
+test "parseRubyFormula: a conditional resource never replaces the flat url and checksum" {
+    try expectOwnPair(own_head ++ own_pair ++ conditional_resource ++ "end\n");
+    try expectOwnPair("class Foo < Formula\n" ++ conditional_resource ++
+        "  version \"1.0\"\n" ++ own_pair ++ "end\n");
+}
+
+test "parseRubyFormula: a conditional resource ahead of the arch blocks does not win" {
+    try expectOwnPair(own_head ++ conditional_resource ++
+        "  on_arm do\n" ++ own_pair ++ "  end\n" ++
+        "  on_intel do\n" ++ own_pair ++ "  end\nend\n");
+}
+
+test "parseRubyFormula: a conditional resource checksum is not paired with the main url" {
+    try expectOwnPair(own_head ++ own_pair ++
+        \\  resource "helper" do
+        \\    url "https://example.com/helper.tar.gz"
+        \\    sha256 on_arch_conditional(arm: "bbbbbbbb", intel: "cccccccc")
+        \\  end
+        \\end
+    );
+}
+
+test "parseRubyFormula: non-literal resource arguments do not refuse the formula" {
+    try expectOwnPair(own_head ++ own_pair ++
+        \\  resource "helper" do
+        \\    url on_arch_conditional(arm: ARM_URL, intel: INTEL_URL)
+        \\    sha256 on_arch_conditional(arm: ARM_SHA, intel: INTEL_SHA)
+        \\  end
+        \\end
+    );
+}
+
+test "parseRubyFormula: on_macos inside a resource does not end the resource" {
+    try expectOwnPair(own_head ++
+        \\  resource "helper" do # build helper
+        \\    on_macos do
+        \\      url on_arch_conditional(arm: "https://example.com/helper-a.tar.gz", intel: "https://example.com/helper-i.tar.gz")
+        \\      sha256 on_arch_conditional(arm: "bbbbbbbb", intel: "cccccccc")
+        \\    end
+        \\    url "https://example.com/helper.tar.gz"
+        \\    sha256 "dddddddd"
+        \\  end
+        \\
+    ++ own_pair ++ "end\n");
+}
+
+test "parseRubyFormula: arch blocks inside a resource do not arch-segment the formula" {
+    try expectOwnPair(own_head ++
+        \\  resource "helper" do
+        \\    on_arm do
+        \\      url "https://example.com/helper-a.tar.gz"
+        \\      sha256 "bbbbbbbb"
+        \\    end
+        \\    on_intel do
+        \\      url "https://example.com/helper-i.tar.gz"
+        \\      sha256 "cccccccc"
+        \\    end
+        \\  end
+        \\
+    ++ own_pair ++ "end\n");
+}
+
+test "parseRubyFormula: staging a resource opens no scope" {
+    try expectOwnPair(own_head ++
+        \\  def install
+        \\    resource("helper").stage do
+        \\      bin.install "helper"
+        \\    end
+        \\  end
+        \\
+    ++ own_pair ++ "end\n");
+}
+
+test "parseRubyFormula: text after a conditional call refuses the formula" {
+    // The call's value is not the URL then, so neither literal may be used.
+    try std.testing.expect(parseRubyFormula(own_head ++
+        \\  url on_arch_conditional(arm: "https://example.com/a", intel: "https://example.com/i") + "z.tar.gz"
+        \\  sha256 "aaaaaaaa"
+        \\end
+    ) == null);
 }
 
 test "parseRubyFormula: a formula carrying a def install block still parses" {
