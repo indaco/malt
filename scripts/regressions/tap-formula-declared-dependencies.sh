@@ -27,6 +27,7 @@ BIN="${MALT_BIN:-$ROOT/zig-out/bin/malt}"
 }
 
 # MALT_PREFIX must be ≤ 13 bytes (Mach-O in-place patching budget).
+unset MALT_CACHE MALT_OFFLINE
 PREFIX=$(mktemp -d /tmp/mt.XXX)
 export MALT_PREFIX="$PREFIX"
 export NO_COLOR=1
@@ -91,14 +92,24 @@ pass "build-only and optional dependencies stay out of the plan"
 
 # ── 3: an unresolvable dependency fails the install ─────────────────────
 #
-# The url is unreachable by construction, so without dependency handling
-# this run dies at the download instead — the assertion is specifically
-# that the dependency layer is the one that refuses, and that it refuses
-# before anything is recorded.
+# The cache already holds the archive, so the run passes the download. Only the
+# dependency layer can then refuse the formula. The keg exists at that point,
+# so the refusal must also remove it.
+mkdir -p "$PREFIX/cache/Tap" "$PREFIX/src/ghosttool-1.0.0"
+printf 'prebuilt\n' >"$PREFIX/src/ghosttool-1.0.0/ghosttool"
+chmod +x "$PREFIX/src/ghosttool-1.0.0/ghosttool"
+COPYFILE_DISABLE=1 tar -czf "$PREFIX/ghost.tgz" -C "$PREFIX/src" ghosttool-1.0.0
+SHA=$(shasum -a 256 "$PREFIX/ghost.tgz" | cut -d' ' -f1)
+cp "$PREFIX/ghost.tgz" "$PREFIX/cache/Tap/$SHA.tar.gz"
+
 RB2="$PREFIX/ghosttool.rb"
 sed -e 's/Deptool/Ghosttool/' \
   -e 's/deptool/ghosttool/g' \
-  -e 's/depends_on "flac"/depends_on "malt-no-such-dependency"/' "$RB" >"$RB2"
+  -e 's/depends_on "flac"/depends_on "malt-no-such-dependency"/' \
+  -e "s|url \".*\"|url \"https://example.invalid/ghosttool-1.0.0.tar.gz\"|" \
+  -e "s/sha256 \".*\"/sha256 \"$SHA\"/" "$RB" >"$RB2"
+
+export MALT_CACHE="$PREFIX/cache" MALT_OFFLINE=1
 
 LOG2="$PREFIX/ghost.log"
 if "$BIN" install --local "$RB2" >"$LOG2" 2>&1; then
@@ -110,6 +121,6 @@ grep -qi "depend" "$LOG2" || {
   fail "install failed without naming the dependency layer"
 }
 [[ ! -e "$PREFIX/Cellar/ghosttool" ]] || fail "refused install left a keg behind"
-pass "an unresolvable dependency fails the install before any keg lands"
+pass "an unresolvable dependency fails the install and leaves no keg"
 
 printf '\n✔ tap formula dependency regression passed\n'

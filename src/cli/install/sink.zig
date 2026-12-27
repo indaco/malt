@@ -38,6 +38,11 @@ pub const OutputSink = struct {
         const msg = std.mem.print(&buf, fmt, args) catch return;
         self.writeInfo(self.ctx, msg);
     }
+    /// False when an info line reaches no reader, so costly ones can be skipped.
+    pub fn showsInfo(self: *const OutputSink) bool {
+        if (self.writeInfo == &swallow) return false;
+        return self.writeInfo != &termInfo or !output.isQuiet();
+    }
     pub fn warn(self: *const OutputSink, comptime fmt: []const u8, args: anytype) void {
         var buf: [4096]u8 = undefined;
         const msg = std.mem.print(&buf, fmt, args) catch return;
@@ -147,6 +152,22 @@ test "silent sink swallows every human line" {
     silent.err("w", .{});
 
     try std.testing.expectEqual(@as(usize, 0), buf.items.len);
+}
+
+test "showsInfo follows the sink and --quiet" {
+    const prior = output.isQuiet();
+    defer output.setQuiet(prior);
+
+    output.setQuiet(false);
+    try std.testing.expect(terminal.showsInfo());
+    try std.testing.expect(!silent.showsInfo());
+    try std.testing.expect(!progress_only.showsInfo());
+
+    output.setQuiet(true);
+    try std.testing.expect(!terminal.showsInfo());
+    var rec: RecordingSink = .{};
+    // A custom sink does not obey the global flag.
+    try std.testing.expect(rec.sink().showsInfo());
 }
 
 test "silent sink disables progress; terminal enables it" {

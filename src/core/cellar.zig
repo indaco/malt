@@ -1274,6 +1274,9 @@ pub fn remove(io: std.Io, prefix: []const u8, name: []const u8, version: []const
     const cellar_path = std.mem.print(&buf, "{s}/Cellar/{s}/{s}", .{ prefix, name, version }) catch
         return CellarError.PathTooLong;
     std.Io.Dir.cwd().deleteTree(io, cellar_path) catch return CellarError.RemoveFailed;
+    // This fails while other versions remain. That failure is intended.
+    if (std.Io.Dir.path.dirname(cellar_path)) |package_dir|
+        std.Io.Dir.deleteDirAbsolute(io, package_dir) catch {};
 }
 
 /// One LC_LOAD_DYLIB carrying `dylib_path`. Enough for the relocation walk,
@@ -2196,6 +2199,29 @@ test "remove deletes the keg it names" {
 
     const gone = s.p("/prefix/Cellar/openssl@3/3.2.1+dfsg");
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, gone, .{}));
+}
+
+test "remove drops the package directory with its last version only" {
+    const io = std.Options.debug_io;
+
+    var s = try Scratch.init("remove_parent");
+    defer s.deinit();
+    const prefix = s.p("/prefix");
+    try std.Io.Dir.cwd().createDirPath(io, s.p("/prefix/Cellar/tool/1.0"));
+    try std.Io.Dir.cwd().createDirPath(io, s.p("/prefix/Cellar/tool/2.0"));
+    const parent = s.p("/prefix/Cellar/tool");
+
+    try remove(io, prefix, "tool", "1.0");
+    try std.Io.Dir.accessAbsolute(io, s.p("/prefix/Cellar/tool/2.0"), .{});
+
+    try remove(io, prefix, "tool", "2.0");
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, parent, .{}));
+    try std.Io.Dir.accessAbsolute(io, s.p("/prefix/Cellar"), .{});
+
+    // The call also removes an empty directory when the version is already gone.
+    try std.Io.Dir.cwd().createDirPath(io, parent);
+    try remove(io, prefix, "tool", "1.0");
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, parent, .{}));
 }
 
 /// Two prefix-linked binaries and two placeholdered configs under a keg, so

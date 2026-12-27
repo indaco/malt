@@ -8,6 +8,7 @@
 
 comptime {
     _ = @import("tap_fresh_prefix_test.zig");
+    _ = @import("install_tap_hint_test.zig");
     _ = @import("aggregate_drift_test.zig");
     _ = @import("api_test.zig");
     _ = @import("archive_extract_symlink_test.zig");

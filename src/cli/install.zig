@@ -15,9 +15,11 @@ const cask_mod = @import("../core/cask.zig");
 const artefact_cache = @import("../core/artefact_cache.zig");
 const cellar_mod = @import("../core/cellar.zig");
 const deps_mod = @import("../core/deps.zig");
+const forge = @import("../core/forge.zig");
 const formula_mod = @import("../core/formula.zig");
 const linker_mod = @import("../core/linker.zig");
 const signals = @import("../core/signals.zig");
+const tap_mod = @import("../core/tap.zig");
 const store_mod = @import("../core/store.zig");
 const tap_slug = @import("../tap_slug.zig");
 const glob = @import("../glob.zig");
@@ -325,9 +327,8 @@ pub fn pruneOtherCellarVersionsForReinstall(
     }
 }
 
-/// Probe of `<prefix>/Cellar/<name>`. uninstall tears
-/// down the parent when the last version goes; an orphan empty dir is
-/// `mt doctor --fix` territory rather than something to paper over.
+/// Is a keg version present under `<prefix>/Cellar/<name>`? An empty package
+/// dir, left by a failed install, is not an install.
 fn kegPresent(ctx: *const AppCtx, prefix: []const u8, name: []const u8) bool {
     // The gate runs before the pipeline validates anything, so a dot-entry
     // like `.` or `..` would otherwise resolve to a directory that always
@@ -340,8 +341,13 @@ fn kegPresent(ctx: *const AppCtx, prefix: []const u8, name: []const u8) bool {
     // report a keg malt never materialized and skip the install silently.
     // Answering "absent" lets the pipeline run and refuse with a message.
     if (symlink.isSymlinkOrUnreadable(ctx.io, cellar_path)) return false;
-    std.Io.Dir.accessAbsolute(ctx.io, cellar_path, .{}) catch return false;
-    return true;
+    var dir = std.Io.Dir.openDirAbsolute(ctx.io, cellar_path, .{ .iterate = true }) catch return false;
+    defer dir.close(ctx.io);
+    var it = dir.iterate();
+    while (it.next(ctx.io) catch return false) |entry| {
+        if (entry.kind != .file) return true;
+    }
+    return false;
 }
 
 /// Open `<prefix>/db/malt.db` only when it is already there. `Database.open`
@@ -819,6 +825,8 @@ fn runInstall(
     // Shared across resolution + link so a dispatch-time miss
     // surfaces the same PartialFailure the bottle phase already does.
     var failed_count: usize = 0;
+    // One dead forge costs one retry budget for all the hints of a run.
+    var tripped: tap_mod.TrippedHosts = .{};
 
     // Check for Ctrl-C before resolution phase
     if (signals.isInterrupted()) {
@@ -915,6 +923,8 @@ fn runInstall(
                         sink.err("Formula '{s}' not found", .{pkg_name});
                     }
                     failed_count += 1;
+                    if (fetch_err == error.NotFound)
+                        hintRegisteredTaps(ctx, allocator, &db, &http, &tripped, pkg_name, flags, exec_opts);
                     continue;
                 }
                 // Try cask
@@ -956,6 +966,8 @@ fn runInstall(
                         sink.err("Failed to install {s}: {s}", .{ pkg_name, @errorName(e) });
                     }
                     failed_count += 1;
+                    if (fetch_err == error.NotFound and e == InstallError.CaskNotFound and caskMissing(&api, pkg_name))
+                        hintRegisteredTaps(ctx, allocator, &db, &http, &tripped, pkg_name, flags, exec_opts);
                 };
                 continue;
             };
@@ -998,6 +1010,8 @@ fn runInstall(
                 }
                 sink.err("Failed to install {s}: {s}", .{ pkg_name, @errorName(e) });
                 failed_count += 1;
+                if (e == InstallError.CaskNotFound and caskMissing(&api, pkg_name))
+                    hintRegisteredTaps(ctx, allocator, &db, &http, &tripped, pkg_name, flags, exec_opts);
             };
         }
     }
@@ -1843,6 +1857,64 @@ pub fn printExpandedCaveats(name: []const u8, expanded: []const u8, sink: Output
     while (lines.next()) |line| sink.info("{s}", .{line});
 }
 
+/// Did the API answer "no such cask"? `CaskNotFound` alone also covers a cask
+/// that is there but does not install.
+fn caskMissing(api: *api_mod.BrewApi, token: []const u8) bool {
+    return !(api.exists(token, .cask) catch return false);
+}
+
+/// Name the registered taps that ship `name`. This is only a hint: nothing
+/// installs from a tap the user did not name. A failed probe prints nothing.
+/// A tap formula's dependency miss, or output nobody reads, probes no host.
+fn hintRegisteredTaps(
+    ctx: *const AppCtx,
+    allocator: std.mem.Allocator,
+    db: *sqlite.Database,
+    http: *client_mod.HttpClient,
+    tripped: *tap_mod.TrippedHosts,
+    name: []const u8,
+    flags: args_mod.InstallFlags,
+    exec_opts: ExecuteOpts,
+) void {
+    const sink = exec_opts.sink;
+    if (exec_opts.dep_tap != null or !sink.showsInfo()) return;
+    const subtrees: []const forge.RawKind = if (flags.force_cask)
+        tap_mod.kegRbSubtrees(.cask)
+    else if (flags.force_formula)
+        &.{ .formula, .formula_lower, .formula_root }
+    else
+        tap_mod.keg_rb_subtrees;
+    const flag = if (flags.force_cask) "--cask " else if (flags.force_formula) "--formula " else "";
+
+    const taps = tap_mod.list(allocator, db) catch return;
+    defer {
+        for (taps) |t| {
+            allocator.free(t.name);
+            allocator.free(t.url);
+            if (t.commit_sha) |sha| allocator.free(sha);
+            allocator.free(t.host);
+        }
+        allocator.free(taps);
+    }
+    for (taps) |t| {
+        if (signals.isInterrupted()) return;
+        const sha = t.commit_sha orelse continue;
+        const urls = tap_mod.resolveTapBaseUrls(allocator, db, t.name) catch continue;
+        defer urls.deinit(allocator);
+        const raw_base = ctx.tap_hint_raw_base orelse urls.raw_base;
+        var found = tap_mod.fetchRawFile(http, ctx.environ, urls.forge, raw_base, sha, name, subtrees, tripped) catch continue;
+        switch (found) {
+            .found => |*resp| {
+                // A captive portal answers 200 too.
+                const is_recipe = rb_parse_mod.parseRubyFormula(resp.body) != null;
+                resp.deinit();
+                if (is_recipe) sink.info("Found in a registered tap: mt install {s}{s}/{s}", .{ flag, t.name, name });
+            },
+            .not_found => {},
+        }
+    }
+}
+
 /// Only a miss may fall through to the cask probe; OOM or an offline gap ends
 /// the package, or it would be reported as some other kind of failure.
 const FormulaFetchMiss = enum { out_of_memory, offline, try_cask };
@@ -2483,7 +2555,7 @@ test "formatMaterializeFailure: a name that overflows the buffer still reports a
     try std.testing.expectEqualStrings("Failed to materialize <truncated>", msg);
 }
 
-test "kegPresent returns true only when <prefix>/Cellar/<name> exists" {
+test "kegPresent returns true only when <prefix>/Cellar/<name> holds a version" {
     const testing = std.testing;
 
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
@@ -2497,9 +2569,14 @@ test "kegPresent returns true only when <prefix>/Cellar/<name> exists" {
 
     try testing.expect(!kegPresent(&ctx, prefix, "ghost"));
 
-    const keg = s.p("/Cellar/ghost");
-    try std.Io.Dir.cwd().createDirPath(ctx.io, keg);
+    // A failed install can leave the package dir with no keg in it.
+    try std.Io.Dir.cwd().createDirPath(ctx.io, s.p("/Cellar/ghost"));
+    try testing.expect(!kegPresent(&ctx, prefix, "ghost"));
+    // A Finder file such as .DS_Store is not a keg.
+    (try std.Io.Dir.createFileAbsolute(ctx.io, s.p("/Cellar/ghost/.DS_Store"), .{})).close(ctx.io);
+    try testing.expect(!kegPresent(&ctx, prefix, "ghost"));
 
+    try std.Io.Dir.cwd().createDirPath(ctx.io, s.p("/Cellar/ghost/1.0"));
     try testing.expect(kegPresent(&ctx, prefix, "ghost"));
     try testing.expect(!kegPresent(&ctx, prefix, "other"));
 
